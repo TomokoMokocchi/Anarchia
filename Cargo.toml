@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = ["crates/reaper-core", "crates/reaper-media", "crates/reaper-node", "crates/reaper-cloud", "crates/reaper-tor", "apps/reaper-desktop", "xtask"]
+
+# Argon2 is intentionally slow; unoptimised it makes every test/debug unlock take many seconds.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

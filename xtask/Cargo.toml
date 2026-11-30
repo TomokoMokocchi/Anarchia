@@ -1,0 +1,8 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Build helper: tests, release build, dist folder (replaces build.bat)."
+
+[dependencies]

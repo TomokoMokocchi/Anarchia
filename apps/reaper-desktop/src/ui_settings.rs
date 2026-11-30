@@ -1,0 +1,509 @@
+//! User Settings, Discord-style: sections on the left, the section on the right.
+use crate::i18n::{tr, trf};
+use crate::theme::*;
+use crate::widgets::{self, human_size};
+use crate::{hexid, install_store, media, App, Modal, TorStatus};
+use eframe::egui::{self, Color32, Vec2};
+use reaper_cloud::Provider;
+use reaper_core::identity::PublicId;
+use reaper_core::settings::{Background, GifAutoplay};
+use reaper_node::{FriendState, Node, TransferStage};
+use std::sync::Arc;
+use std::time::Duration;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum STab { Account, Profile, Privacy, Activity, Voice, Screen, Notify, Appearance, Language, Storage, Cloud, Links }
+
+const MB: u64 = 1024 * 1024;
+
+impl App {
+    pub fn settings_window(&mut self, ctx: &egui::Context, node: &Node) {
+        let mut open = true;
+        egui::Window::new(tr("User Settings")).open(&mut open).collapsible(false).default_size([820.0, 600.0]).max_width(ctx.screen_rect().width() - 40.0).max_height(ctx.screen_rect().height() - 60.0).resizable(true).show(ctx, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(180.0);
+                    let groups: [(&str, &[(STab, &str)]); 3] = [
+                        (tr("USER SETTINGS"), &[(STab::Account, tr("My Account")), (STab::Profile, tr("Profile")), (STab::Privacy, tr("Privacy & Safety")), (STab::Activity, tr("Activity Privacy")), (STab::Cloud, tr("Cloud backups"))]),
+                        (tr("APP SETTINGS"), &[(STab::Appearance, tr("Appearance")), (STab::Language, tr("Language")), (STab::Voice, tr("Voice & Audio")), (STab::Screen, tr("Screen Share")), (STab::Notify, tr("Notifications"))]),
+                        (tr("STORAGE"), &[(STab::Storage, tr("Downloads & Cache")), (STab::Links, tr("Link previews"))]),
+                    ];
+                    for (title, items) in groups {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(title).small().strong().color(DIM));
+                        for (t, label) in items { if ui.selectable_label(self.settings_tab == *t, *label).clicked() { self.settings_tab = *t; } }
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().id_source("set-scroll").show(ui, |ui| ui.vertical(|ui| {
+                    ui.set_min_width(520.0);
+                    match self.settings_tab {
+                        STab::Account => self.s_account(ui, node),
+                        STab::Profile => self.s_profile(ui, node),
+                        STab::Privacy => self.s_privacy(ui, node),
+                        STab::Activity => self.s_activity(ui),
+                        STab::Voice => self.s_voice(ui),
+                        STab::Screen => self.s_screen(ui),
+                        STab::Notify => self.s_notify(ui),
+                        STab::Appearance => self.s_appearance(ui),
+                        STab::Language => self.s_language(ui),
+                        STab::Storage => self.s_storage(ui, node),
+                        STab::Cloud => self.cloud_settings(ui, node),
+                        STab::Links => self.s_links(ui),
+                    }
+                }));
+            });
+        });
+        if !open { self.show_settings = false; self.mic_test = None; self.cam_test = None; }
+    }
+
+    fn s_account(&mut self, ui: &mut egui::Ui, node: &Node) {
+        h(ui, tr("My Account"));
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(&self.my_name).strong().size(16.0));
+            if ui.button(format!("✏ {}", tr("Edit profile"))).clicked() { self.settings_tab = STab::Profile; }
+        });
+        ui.label(egui::RichText::new(trf("Your tag: {tag} (the name is just a label; the tag comes from your key)", &[("tag", &self.my_tag)])).small().color(MUTED));
+        if let TorStatus::Ready(o) = self.tor_status() { ui.label(egui::RichText::new(trf("Your Tor address: {addr}", &[("addr", &o)])).small().color(DIM)); }
+
+        ui.add_space(14.0);
+        h(ui, tr("Change passphrase"));
+        ui.label(egui::RichText::new(tr("Re-encrypts your data on this computer. You need the current passphrase.")).small().color(MUTED));
+        ui.add(egui::TextEdit::singleline(&mut self.pw_old).password(true).hint_text(tr("Current passphrase")));
+        ui.add(egui::TextEdit::singleline(&mut self.pw_new).password(true).hint_text(tr("New passphrase (8+ characters)")));
+        ui.add(egui::TextEdit::singleline(&mut self.pw_new2).password(true).hint_text(tr("Repeat new passphrase")));
+        if ui.button(tr("Change passphrase")).clicked() {
+            self.pw_msg = if self.pw_new != self.pw_new2 { tr("The two passphrases don't match.").into() } else {
+                match node.change_passphrase(&self.pw_old, &self.pw_new) {
+                    Ok(()) => { self.pw_old.clear(); self.pw_new.clear(); self.pw_new2.clear(); tr("Passphrase changed.").into() }
+                    Err(reaper_node::NodeError::Vault(reaper_node::VaultError::BadPassphrase)) => tr("The current passphrase is wrong.").into(),
+                    Err(e) => e.to_string(),
+                }
+            };
+        }
+        if !self.pw_msg.is_empty() { ui.label(&self.pw_msg); }
+
+        ui.add_space(14.0);
+        h(ui, tr("Move to a new device"));
+        ui.label(egui::RichText::new(tr("Moves your identity, friends, servers and message history to another computer over Tor. You'll need to type a code shown on the new device. Afterwards this computer's copy is erased (one account = one device). Files aren't copied and cloud sign-ins have to be linked again.")).small().color(MUTED));
+        if ui.button(tr("Move to a new device…")).clicked() { self.modal = Modal::Transfer; self.tr_pass.clear(); self.tr_string.clear(); self.tr_code.clear(); self.tr_msg.clear(); node.cancel_transfer(); }
+    }
+
+    pub fn transfer_modal(&mut self, ctx: &egui::Context, node: &Node) {
+        let mut open = true;
+        let stage = node.transfer_stage();
+        egui::Window::new(tr("Move to a new device")).open(&mut open).collapsible(false).default_width(480.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+            match stage {
+                None => {
+                    ui.label(tr("Enter your passphrase to continue."));
+                    ui.add(egui::TextEdit::singleline(&mut self.tr_pass).password(true).hint_text(tr("Passphrase")));
+                    if ui.button(tr("Continue")).clicked() {
+                        match node.start_transfer(&self.tr_pass) { Ok(s) => { self.tr_string = s; self.tr_msg.clear(); } Err(e) => self.tr_msg = e.to_string() }
+                        self.tr_pass.clear();
+                    }
+                }
+                Some(TransferStage::Waiting) => {
+                    ui.label(tr("On the NEW device choose 'I already have an account on another device' and paste this string (or type it from the QR code). It works once and expires in 5 minutes."));
+                    ui.horizontal(|ui| {
+                        if let Some(m) = reaper_core::friend::Invite::qr_matrix(&self.tr_string) { widgets::qr(ui, &m, 3.0); }
+                        ui.vertical(|ui| {
+                            ui.add(egui::TextEdit::multiline(&mut self.tr_string.clone()).desired_rows(4).desired_width(f32::INFINITY));
+                            if ui.button(format!("📋 {}", tr("Copy"))).clicked() { ui.ctx().copy_text(self.tr_string.clone()); }
+                            ui.horizontal(|ui| { ui.spinner(); ui.label(tr("Waiting for the new device…")); });
+                        });
+                    });
+                    ui.label(egui::RichText::new(tr("Never give this string to anyone else: with it and the code, they'd get your account.")).small().color(IDLE));
+                }
+                Some(TransferStage::EnterCode) => {
+                    ui.label(egui::RichText::new(tr("A device connected. Type the 6-digit code it shows:")).strong());
+                    ui.add(egui::TextEdit::singleline(&mut self.tr_code).hint_text("000000").font(egui::TextStyle::Monospace).desired_width(120.0));
+                    ui.label(egui::RichText::new(tr("If you don't see a code on YOUR new device, someone else has the string: cancel now.")).small().color(IDLE));
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(egui::RichText::new(tr("Send my account")).color(Color32::WHITE)).fill(accent())).clicked() {
+                            let (n, code, flash) = (node.clone(), self.tr_code.clone(), self.flash.clone());
+                            self.rt.spawn(async move { if let Err(e) = n.confirm_transfer(&code).await { *flash.lock().unwrap() = e.to_string(); } });
+                        }
+                        if ui.button(tr("Cancel")).clicked() { node.cancel_transfer(); self.modal = Modal::None; }
+                    });
+                }
+                Some(TransferStage::Sending) => { ui.horizontal(|ui| { ui.spinner(); ui.label(tr("Sending…")); }); }
+                Some(TransferStage::Done) => { ui.label(tr("Done.")); }
+                Some(TransferStage::Failed(e)) => {
+                    ui.colored_label(DND, e);
+                    if ui.button(tr("Start over")).clicked() { node.cancel_transfer(); }
+                }
+            }
+            if !self.tr_msg.is_empty() { ui.colored_label(DND, &self.tr_msg); }
+        });
+        if !open { node.cancel_transfer(); self.modal = Modal::None; }
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+
+    fn s_privacy(&mut self, ui: &mut egui::Ui, node: &Node) {
+        h(ui, tr("Privacy & Safety"));
+        ui.checkbox(&mut self.settings.send_typing, tr("Show friends when I'm typing"));
+        ui.checkbox(&mut self.settings.send_read_receipts, tr("Send read receipts"));
+        ui.add_space(8.0);
+        ui.label(egui::RichText::new(tr("Only friends you accepted can message or call you. Friend strings make requests you approve in Friends > Pending.")).small().color(MUTED));
+        let blocked = self.contacts.iter().filter(|c| c.blocked).count();
+        ui.label(trf("Blocked: {n}", &[("n", &blocked.to_string())]));
+        if ui.button(tr("Manage blocked people")).clicked() { self.view = crate::View::Blocked; self.show_settings = false; }
+        if ui.button(tr("Revoke all my unused friend strings")).clicked() { node.revoke_invites(); self.invite_str.clear(); self.toast(tr("Done.")); }
+    }
+
+    fn s_activity(&mut self, ui: &mut egui::Ui) {
+        h(ui, tr("Activity Privacy"));
+        ui.checkbox(&mut self.settings.activity_sharing, tr("Share my activity (the game I'm playing) with friends"));
+        ui.label(egui::RichText::new(tr("Off by default. When on, Anarchia looks at running programs every 15 seconds and tells online friends the game's name, over your encrypted chats. Nothing else about your computer is sent.")).small().color(MUTED));
+        if self.settings.activity_sharing {
+            if let Some(n) = self.node() { if let Some(a) = n.my_activity() { ui.label(egui::RichText::new(trf("Now: Playing {game}", &[("game", &a.name)])).color(GREEN)); } else { ui.label(egui::RichText::new(tr("No game detected right now.")).color(DIM)); } }
+        }
+        ui.add_space(10.0);
+        h(ui, tr("Your games"));
+        ui.label(egui::RichText::new(tr("Not detected? Add the program (e.g. MyGame.exe) and the name to show.")).small().color(MUTED));
+        let mut remove = None;
+        for (i, (exe, name)) in self.settings.custom_games.iter().enumerate() {
+            ui.horizontal(|ui| { ui.label(format!("{name}  ({exe})")); if ui.small_button("🗑").clicked() { remove = Some(i); } });
+        }
+        if let Some(i) = remove { self.settings.custom_games.remove(i); }
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_source("running").selected_text(if self.add_game_exe.is_empty() { tr("Pick a running program") } else { &self.add_game_exe }).width(220.0).show_ui(ui, |ui| {
+                if self.running_apps.is_empty() { self.running_apps = self.games.running(); }
+                for a in self.running_apps.clone() { if ui.selectable_label(self.add_game_exe == a, &a).clicked() { self.add_game_exe = a.clone(); if self.add_game_name.is_empty() { self.add_game_name = media::norm(&a); } } }
+            });
+            if ui.small_button("🔄").clicked() { self.running_apps = self.games.running(); }
+        });
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.add_game_name).hint_text(tr("Name to show")).desired_width(220.0));
+            if ui.add_enabled(!self.add_game_exe.is_empty() && !self.add_game_name.trim().is_empty(), egui::Button::new(tr("Add game"))).clicked() {
+                self.settings.custom_games.push((self.add_game_exe.clone(), self.add_game_name.trim().to_string()));
+                self.add_game_exe.clear(); self.add_game_name.clear();
+            }
+        });
+    }
+
+    fn s_voice(&mut self, ui: &mut egui::Ui) {
+        h(ui, tr("Voice & Audio"));
+        let v = &mut self.settings.voice;
+        let ins = media::input_devices();
+        let outs = media::output_devices();
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new(tr("INPUT DEVICE")).small().strong().color(MUTED));
+                egui::ComboBox::from_id_source("in-dev").width(240.0).selected_text(v.input_device.clone().unwrap_or_else(|| tr("Default").into())).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut v.input_device, None, tr("Default"));
+                    for d in ins { ui.selectable_value(&mut v.input_device, Some(d.clone()), d); }
+                });
+            });
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new(tr("OUTPUT DEVICE")).small().strong().color(MUTED));
+                egui::ComboBox::from_id_source("out-dev").width(240.0).selected_text(v.output_device.clone().unwrap_or_else(|| tr("Default").into())).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut v.output_device, None, tr("Default"));
+                    for d in outs { ui.selectable_value(&mut v.output_device, Some(d.clone()), d); }
+                });
+            });
+        });
+        ui.add_space(6.0);
+        ui.add(egui::Slider::new(&mut v.input_gain, 0.0..=4.0).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)).text(tr("Input volume (boosts your mic before it's sent)")));
+        ui.add(egui::Slider::new(&mut v.output_gain, 0.0..=4.0).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)).text(tr("Output volume (everything you hear)")));
+        ui.add(egui::Slider::new(&mut v.noise_gate, 0.0..=0.2).custom_formatter(|x, _| format!("{:.1}%", x * 100.0)).text(tr("Input sensitivity (quieter than this isn't sent)")));
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if self.mic_test.is_none() {
+                if ui.button(format!("🎤 {}", tr("Let's check"))).clicked() {
+                    self.mic_test_gain.set(self.settings.voice.input_gain);
+                    match media::MicTest::start(self.settings.voice.input_device.as_deref(), self.mic_test_gain.clone()) { Ok(t) => self.mic_test = Some(t), Err(e) => self.toast(e) }
+                }
+            } else if ui.button(tr("Stop testing")).clicked() { self.mic_test = None; }
+            if let Some(t) = &self.mic_test {
+                let lv = t.level.get();
+                let gate = self.settings.voice.noise_gate;
+                ui.add(egui::ProgressBar::new((lv * 6.0).clamp(0.0, 1.0)).desired_width(240.0).fill(if lv >= gate { GREEN } else { DIM }));
+                ui.ctx().request_repaint_after(Duration::from_millis(50));
+            }
+        });
+        ui.add_space(12.0);
+        h(ui, tr("Video"));
+        if self.cameras.is_empty() && ui.button(tr("Find cameras")).clicked() { self.cameras = media::list_cameras(); if self.cameras.is_empty() { self.toast(tr("No camera found (ffmpeg is needed for video).")); } }
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(tr("CAMERA")).small().strong().color(MUTED));
+            let cur = self.prefs.camera.clone().unwrap_or_else(|| tr("Default").into());
+            let mut pick = self.prefs.camera.clone();
+            egui::ComboBox::from_id_source("cam-dev").width(260.0).selected_text(cur).show_ui(ui, |ui| {
+                if self.cameras.is_empty() { self.cameras = media::list_cameras(); }
+                ui.selectable_value(&mut pick, None, tr("Default"));
+                for c in self.cameras.clone() { ui.selectable_value(&mut pick, Some(c.clone()), c); }
+            });
+            if pick != self.prefs.camera { self.prefs.camera = pick; self.prefs.save(&self.data_dir); self.cam_test = None; }
+            if ui.small_button("🔄").clicked() { self.cameras = media::list_cameras(); }
+        });
+        ui.horizontal(|ui| {
+            if self.cam_test.is_none() {
+                if ui.add_enabled(self.camera.is_none(), egui::Button::new(format!("📷 {}", tr("Test camera")))).clicked() {
+                    match media::Camera::start(None, self.prefs.camera.as_deref(), self.ctx.clone()) { Ok(c) => self.cam_test = Some(c), Err(e) => self.toast(e) }
+                }
+            } else if ui.button(tr("Stop testing")).clicked() { self.cam_test = None; self.cam_preview_tex = None; }
+        });
+        if let Some(cam) = &self.cam_test {
+            if let Some(img) = cam.preview.lock().unwrap().take() {
+                match &mut self.cam_preview_tex { Some(t) => t.set(img, egui::TextureOptions::LINEAR), None => self.cam_preview_tex = Some(ui.ctx().load_texture("cam-test", img, egui::TextureOptions::LINEAR)) }
+            }
+            if let Some(t) = &self.cam_preview_tex { ui.add(egui::Image::new((t.id(), Vec2::new(320.0, 180.0))).rounding(6.0)); } else { ui.spinner(); }
+            if let Some(e) = cam.error.lock().unwrap().clone() { ui.colored_label(DND, e); }
+        }
+        ui.label(egui::RichText::new(tr("Video is sent over Tor at 360p / 15 FPS. Turn the camera on from the call controls.")).small().color(DIM));
+        ui.add_space(12.0);
+        h(ui, tr("Per-person volume"));
+        ui.label(egui::RichText::new(tr("How loud each friend is for you in calls (100% = as they send it).")).small().color(MUTED));
+        let friends: Vec<(PublicId, String)> = self.contacts.iter().filter(|c| c.request == FriendState::Accepted && !c.blocked).map(|c| (c.id, c.name.clone())).collect();
+        for (id, name) in friends {
+            let key = hexid(&id);
+            let mut vol = self.settings.user_volume(&key);
+            if ui.add(egui::Slider::new(&mut vol, 0.0..=2.0).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)).text(&name)).changed() { self.settings.voice.user_volume.insert(key, vol); }
+        }
+    }
+
+    fn s_screen(&mut self, ui: &mut egui::Ui) {
+        h(ui, tr("Screen Share"));
+        let s = &mut self.settings.screenshare;
+        ui.label(egui::RichText::new(tr("Defaults for new screenshares (you can change them while sharing too). 420p at 20 FPS works on most Tor connections.")).small().color(MUTED));
+        ui.horizontal(|ui| {
+            ui.label(tr("Resolution"));
+            egui::ComboBox::from_id_source("s-res").selected_text(format!("{}p", s.height)).show_ui(ui, |ui| { for hh in [240, 360, 420, 480, 720, 1080, 1440] { ui.selectable_value(&mut s.height, hh, format!("{hh}p")); } });
+            ui.label(tr("Frame rate"));
+            egui::ComboBox::from_id_source("s-fps").selected_text(format!("{} FPS", s.fps)).show_ui(ui, |ui| { for f in [5, 10, 15, 20, 30, 60] { ui.selectable_value(&mut s.fps, f, format!("{f} FPS")); } });
+        });
+        ui.add(egui::Slider::new(&mut s.quality, 10..=95).text(tr("Image quality")));
+        ui.checkbox(&mut s.audio, tr("Share my computer's sound with the screen"));
+        ui.add(egui::Slider::new(&mut s.audio_volume, 0.0..=2.0).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)).text(tr("Volume of the sound I share")));
+        ui.add(egui::Slider::new(&mut s.incoming_audio_volume, 0.0..=2.0).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)).text(tr("Volume of other people's shared sound")));
+        if s.reset_button(ui) {}
+        let kbs = estimate_kbs(s.height, s.fps, s.quality);
+        ui.label(egui::RichText::new(trf("Roughly {kb} KB/s upload while sharing.", &[("kb", &kbs.to_string())])).small().color(if kbs > 600 { IDLE } else { DIM }));
+    }
+
+    fn s_notify(&mut self, ui: &mut egui::Ui) {
+        h(ui, tr("Notifications"));
+        ui.checkbox(&mut self.settings.notify.flash_taskbar, tr("Flash the taskbar for new messages"));
+        ui.checkbox(&mut self.settings.notify.sound, tr("Play a sound"));
+        ui.label(egui::RichText::new(tr("Muted conversations and servers stay quiet unless someone pings you (@your name, @everyone). Do Not Disturb silences everything except pings and calls.")).small().color(MUTED));
+        if ui.button(tr("Test sound")).clicked() { media::ding(self.settings.voice.output_device.clone()); }
+    }
+
+    fn s_appearance(&mut self, ui: &mut egui::Ui) {
+        h(ui, tr("Appearance"));
+        let a = &mut self.settings.appearance;
+        ui.horizontal(|ui| {
+            ui.label(tr("Accent colour"));
+            let mut c = [a.accent[0], a.accent[1], a.accent[2]];
+            if ui.color_edit_button_srgb(&mut c).changed() { a.accent = c; }
+            for preset in [[0x58, 0x65, 0xf2], [0x23, 0xa5, 0x5a], [0xeb, 0x45, 0x9e], [0xf0, 0xb2, 0x32], [0xe6, 0x7e, 0x22], [0x00, 0xa8, 0xfc], [0x9b, 0x59, 0xb6]] {
+                let (r, resp) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::click());
+                ui.painter().circle_filled(r.center(), 9.0, hex(preset));
+                if a.accent == preset { ui.painter().circle_stroke(r.center(), 10.0, egui::Stroke::new(2.0_f32, BRIGHT)); }
+                if resp.clicked() { a.accent = preset; }
+            }
+        });
+        ui.add_space(8.0);
+        ui.label(tr("Chat background"));
+        let mut kind = match &a.background { Background::Default => 0, Background::Color(_) => 1, Background::Image(_) => 2 };
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut kind, 0, tr("Default"));
+            ui.selectable_value(&mut kind, 1, tr("Colour"));
+            ui.selectable_value(&mut kind, 2, tr("Wallpaper image"));
+        });
+        match (kind, &a.background) {
+            (0, Background::Default) | (1, Background::Color(_)) | (2, Background::Image(_)) => {}
+            (0, _) => a.background = Background::Default,
+            (1, _) => a.background = Background::Color([0x1e, 0x21, 0x2b]),
+            _ => {
+                if let Some(p) = rfd::FileDialog::new().add_filter(tr("Images"), &["png", "jpg", "jpeg", "webp", "bmp", "gif"]).pick_file() { a.background = Background::Image(p); }
+            }
+        }
+        match &mut a.background {
+            Background::Color(c) => { ui.horizontal(|ui| { ui.label(tr("Colour")); ui.color_edit_button_srgb(c); }); }
+            Background::Image(p) => {
+                ui.label(egui::RichText::new(p.display().to_string()).small().color(DIM));
+                if ui.button(tr("Choose another image…")).clicked() { if let Some(np) = rfd::FileDialog::new().add_filter(tr("Images"), &["png", "jpg", "jpeg", "webp", "bmp", "gif"]).pick_file() { *p = np; } }
+                ui.add(egui::Slider::new(&mut a.wallpaper_dim, 0.0..=0.95).text(tr("Darken (keeps text readable)")));
+            }
+            Background::Default => {}
+        }
+        ui.add_space(8.0);
+        ui.add(egui::Slider::new(&mut a.ui_scale, 0.8..=1.5).text(tr("Zoom")));
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(tr("Animated images:"));
+            let g = &mut self.settings.gif_autoplay;
+            ui.selectable_value(g, GifAutoplay::Always, tr("Always")); ui.selectable_value(g, GifAutoplay::OnHover, tr("On hover")); ui.selectable_value(g, GifAutoplay::Never, tr("Never"));
+        });
+    }
+
+    fn s_language(&mut self, ui: &mut egui::Ui) {
+        h(ui, tr("Language"));
+        ui.label(egui::RichText::new(tr("Used in every window of Anarchia, including the unlock screen.")).small().color(MUTED));
+        for l in crate::i18n::LANGS {
+            if ui.radio(self.settings.language == l.code, l.name).clicked() { self.settings.language = l.code.to_string(); }
+        }
+        ui.add_space(12.0);
+        h(ui, tr("Message translation"));
+        ui.checkbox(&mut self.prefs.translate, tr("Translate messages written in another language"));
+        ui.label(egui::RichText::new(tr("Done entirely on this computer: messages never go to a translation service. Each language needs a small model (about 20-40 MB) that comes with Anarchia or is downloaded once over Tor.")).small().color(MUTED));
+        if self.prefs.translate {
+            let cur = self.prefs.translate_to.clone();
+            let shown = cur.as_deref().map(crate::translate::lang_name).unwrap_or_else(|| tr("Same as the app").to_string());
+            let mut pick = cur.clone();
+            ui.horizontal(|ui| {
+                ui.label(tr("Translate into"));
+                egui::ComboBox::from_id_source("tr-to").selected_text(shown).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut pick, None, tr("Same as the app"));
+                    for code in std::iter::once("en").chain(crate::translate::SUPPORTED.iter().copied()) { ui.selectable_value(&mut pick, Some(code.to_string()), crate::translate::lang_name(code)); }
+                });
+            });
+            if pick != cur { self.prefs.translate_to = pick; }
+        }
+        let p = &self.prefs;
+        if p.translate != self.prefs_saved_translate.0 || p.translate_to != self.prefs_saved_translate.1 { self.prefs.save(&self.data_dir); self.prefs_saved_translate = (self.prefs.translate, self.prefs.translate_to.clone()); }
+        if crate::i18n::LANGS.iter().any(|l| l.rtl && l.code == self.settings.language) {
+            ui.label(egui::RichText::new(tr("Arabic text is joined and shown right to left; the layout of the app itself stays left to right.")).small().color(DIM));
+        }
+        if crate::i18n::LANGS.iter().any(|l| l.cjk && l.code == self.settings.language) {
+            ui.label(egui::RichText::new(tr("This language uses a font from your system. If you see empty boxes, install a Japanese/Chinese font.")).small().color(DIM));
+        }
+    }
+
+    fn s_storage(&mut self, ui: &mut egui::Ui, node: &Node) {
+        h(ui, tr("Downloads & Cache"));
+        ui.label(egui::RichText::new(tr("Files are only ever sent peer-to-peer, and only to the person they were sent to. Your own files aren't copied: if you delete or move one, it shows as missing for both of you.")).small().color(MUTED));
+        ui.horizontal(|ui| {
+            ui.label(tr("Downloads folder:"));
+            ui.label(egui::RichText::new(self.settings.attachments_dir.display().to_string()).small().color(DIM));
+            if ui.button(tr("Change…")).clicked() { if let Some(d) = rfd::FileDialog::new().pick_folder() { self.settings.attachments_dir = d; } }
+        });
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(tr("DOWNLOAD AUTOMATICALLY UP TO")).small().strong().color(MUTED));
+        let ad = &mut self.settings.auto_download;
+        for (label, v) in [(tr("Images"), &mut ad.images), (tr("Videos"), &mut ad.video), (tr("Audio"), &mut ad.audio), (tr("Other files"), &mut ad.other)] {
+            let mut mb = (*v / MB) as u32;
+            if ui.add(egui::Slider::new(&mut mb, 0..=2048).logarithmic(true).custom_formatter(|x, _| if x < 1.0 { tr("never").into() } else { format!("{x:.0} MB") }).text(label)).changed() { *v = mb as u64 * MB; }
+        }
+        ui.label(egui::RichText::new(tr("Bigger files show a Download button; you can download them while the sender is online.")).small().color(DIM));
+        ui.add_space(10.0);
+        ui.label(egui::RichText::new(tr("IMAGE CACHE")).small().strong().color(MUTED));
+        ui.label(egui::RichText::new(tr("Pasted images and images you receive are kept in a cache and deleted after this many days.")).small().color(MUTED));
+        let mut never = self.settings.image_cache_days.is_none();
+        let mut days = self.settings.image_cache_days.unwrap_or(30);
+        ui.horizontal(|ui| {
+            ui.add_enabled(!never, egui::Slider::new(&mut days, 1..=365).text(tr("days")));
+            ui.checkbox(&mut never, tr("Never delete"));
+        });
+        self.settings.image_cache_days = if never { None } else { Some(days) };
+        let dir = node.image_cache_dir();
+        let size: u64 = std::fs::read_dir(&dir).map(|r| r.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(trf("Cache size: {size}", &[("size", &human_size(size))])).small());
+            if ui.small_button(tr("Open folder")).clicked() { let _ = std::fs::create_dir_all(&dir); crate::ui_chat::open_path(&dir); }
+        });
+    }
+
+    fn s_links(&mut self, ui: &mut egui::Ui) {
+        h(ui, tr("Link previews"));
+        let lp = &mut self.settings.link_previews;
+        ui.checkbox(&mut lp.send, tr("Build previews for links I send (fetched by me over Tor)"));
+        ui.checkbox(&mut lp.show, tr("Show previews friends send me"));
+        ui.checkbox(&mut lp.inline_video, tr("Play videos from links inline"));
+        ui.label(egui::RichText::new(tr("Videos from links are fetched straight from the site, which reveals your IP to it. You're asked before each one plays. Video files sent to you are played from your disk.")).small().color(MUTED));
+    }
+
+    pub fn cloud_settings(&mut self, ui: &mut egui::Ui, node: &Node) {
+        h(ui, tr("Cloud backups"));
+        ui.label(egui::RichText::new(tr("Optional and only a fallback. Text a friend hasn't received after ~20 seconds can wait in ONE outbox file in your own cloud storage, readable only by the friends you turn it on for (each can open only their own messages). Delivered messages are removed from it. Files never go to the cloud.")).small());
+        ui.checkbox(&mut self.settings.mailbox_enabled, tr("Allow cloud backups (master switch)"));
+        let mut auto = node.auto_backup_new();
+        if ui.checkbox(&mut auto, tr("Back up for new friends automatically")).changed() { node.set_auto_backup_new(auto); }
+        ui.label(egui::RichText::new(tr("When on, everyone you become friends with from now on gets cloud backup switched on (once a cloud account is linked). Existing friends keep their setting; change it per friend from their menu.")).small().color(MUTED));
+        let mut keep = self.settings.outbox_retention_days.unwrap_or(14);
+        if ui.add(egui::Slider::new(&mut keep, 1..=60).text(tr("days to keep undelivered text in the cloud"))).changed() { self.settings.outbox_retention_days = Some(keep); }
+        let mut poll = self.settings.mailbox_poll_secs.clamp(30, 3600);
+        if ui.add(egui::Slider::new(&mut poll, 30..=3600).text(tr("seconds between checks of friends' outboxes"))).changed() { self.settings.mailbox_poll_secs = poll; }
+        ui.separator();
+        match node.cloud_link() {
+            Some(l) => {
+                let label = Provider::from_id(&l.provider).map(|p| p.label()).unwrap_or("cloud");
+                ui.label(trf("Linked: {provider}", &[("provider", label)]));
+                if !node.has_backup_store() { ui.colored_label(DND, tr("This build can't use that provider (not configured). Link again or unlink.")); }
+                let mine: Vec<PublicId> = self.contacts.iter().filter(|c| c.backup_mine).map(|c| c.id).collect();
+                if ui.button(tr("Unlink account (turns off backups for every friend and deletes the outbox file)")).clicked() {
+                    let (n, msg) = (node.clone(), self.link_msg.clone());
+                    self.rt.spawn(async move {
+                        let mut errs = 0;
+                        for id in mine { if n.set_backup(id, false).await.is_err() { errs += 1; } }
+                        n.set_backup_store(None);
+                        n.set_cloud_link(None);
+                        *msg.lock().unwrap() = if errs == 0 { tr("Unlinked.").into() } else { tr("Unlinked. Some files couldn't be deleted; remove the Anarchia folder in your cloud drive by hand.").into() };
+                    });
+                }
+            }
+            None => {
+                // Every provider gets a sign-in button: you log in with YOUR account in your browser.
+                // A provider this build has no app ID for says so instead of disappearing.
+                let avail = self.keys.available();
+                let busy = *self.linking.lock().unwrap();
+                let tor_ok = matches!(self.tor_status(), TorStatus::Ready(_));
+                ui.horizontal_wrapped(|ui| {
+                    for p in Provider::ALL {
+                        let ready = avail.contains(&p);
+                        let r = ui.add_enabled(ready && !busy && tor_ok, egui::Button::new(trf("Sign in with {provider}", &[("provider", p.label())])));
+                        let r = if ready { r } else { r.on_disabled_hover_text(tr("This copy of Anarchia has no app ID for this provider yet. Whoever builds Anarchia adds it once in cloud-keys.json (see README); after that everyone signs in with their own account.")) };
+                        if r.clicked() { self.start_link(node, p); }
+                    }
+                });
+                if avail.is_empty() { ui.label(egui::RichText::new(tr("Sign-in isn't set up in this copy of Anarchia yet (no app IDs in cloud-keys.json).")).small().color(IDLE)); }
+                if !tor_ok { ui.label(egui::RichText::new(tr("Waiting for Tor: all cloud traffic goes through it.")).small().color(MUTED)); }
+                ui.label(egui::RichText::new(tr("Sign-in opens in your browser (that one step isn't over Tor). Anarchia can only see files it creates itself.")).small().color(MUTED));
+            }
+        }
+        let m = self.link_msg.lock().unwrap().clone();
+        if !m.is_empty() { ui.label(egui::RichText::new(m).small()); }
+    }
+
+    fn start_link(&mut self, node: &Node, p: Provider) {
+        let Some(http) = self.be.as_ref().map(|b| b.http.clone()) else { return };
+        *self.linking.lock().unwrap() = true;
+        *self.link_msg.lock().unwrap() = trf("Opening {provider} sign-in in your browser…", &[("provider", p.label())]);
+        let (n, keys, msg, busy, ctx) = (node.clone(), self.keys.clone(), self.link_msg.clone(), self.linking.clone(), self.ctx.clone());
+        self.rt.spawn(async move {
+            let res = async {
+                let pending = if p == Provider::ICloud { reaper_cloud::oauth::begin_link_icloud(&keys, http.clone()).await? } else { reaper_cloud::oauth::begin_link(p, &keys).await? };
+                ctx.open_url(egui::OpenUrl::new_tab(&pending.url));
+                let link = pending.finish(http.clone(), Duration::from_secs(300)).await?;
+                n.set_cloud_link(Some(link.clone()));
+                if !install_store(&n, &link, &keys, http as Arc<dyn reaper_node::backup::Http>) { return Err(reaper_node::backup::BackupError::msg("couldn't load the linked account")); }
+                Ok::<(), reaper_node::backup::BackupError>(())
+            }.await;
+            *msg.lock().unwrap() = match res { Ok(()) => trf("{provider} linked. Turn backups on per friend from their menu.", &[("provider", p.label())]), Err(e) => format!("{}: {e}", tr("Linking failed")) };
+            *busy.lock().unwrap() = false;
+            ctx.request_repaint();
+        });
+    }
+}
+
+fn h(ui: &mut egui::Ui, s: &str) { ui.label(egui::RichText::new(s).strong().size(17.0).color(BRIGHT)); ui.add_space(4.0); }
+
+/// Very rough JPEG size model, for the hint under the screenshare settings.
+fn estimate_kbs(height: u32, fps: u32, quality: u8) -> u32 {
+    let px = (height as f64 * height as f64 * 16.0 / 9.0) as f64;
+    let bpp = 0.06 + quality as f64 / 100.0 * 0.5;
+    ((px * bpp / 8.0 / 1024.0) * fps as f64) as u32
+}
+
+trait ResetButton { fn reset_button(&mut self, ui: &mut egui::Ui) -> bool; }
+impl ResetButton for reaper_core::settings::ScreenShareSettings {
+    fn reset_button(&mut self, ui: &mut egui::Ui) -> bool {
+        if ui.button(tr("Reset to 420p / 20 FPS")).clicked() { let keep = (self.incoming_audio_volume, self.audio); *self = Default::default(); self.incoming_audio_volume = keep.0; self.audio = keep.1; return true; }
+        false
+    }
+}
+
+#[allow(dead_code)]
+fn _c(_: Color32) {}

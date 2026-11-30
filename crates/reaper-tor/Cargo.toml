@@ -1,0 +1,27 @@
+[package]
+name = "reaper-tor"
+version = "0.1.0"
+edition = "2021"
+description = "Tor transport for Reaper: arti client + persistent onion service + HTTP-over-Tor fetcher."
+
+[dependencies]
+reaper-core = { path = "../reaper-core" }
+reaper-node = { path = "../reaper-node" }
+arti-client = { version = "0.48", features = ["tokio", "native-tls", "onion-service-client", "onion-service-service"] }
+tor-hsservice = "0.48"
+tor-cell = "0.48"
+tor-proto = "0.48"
+tor-rtcompat = "0.48"
+safelog = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-native-tls = "0.3"
+native-tls = "0.2"
+futures = "0.3"
+async-trait = "0.1"
+thiserror = "1"
+tracing = "0.1"
+# Tor's directory cache uses SQLite; compile it in so Windows needs no sqlite3.lib.
+libsqlite3-sys = { version = "0.38", features = ["bundled"] }
+
+[dev-dependencies]
+tempfile = "3"

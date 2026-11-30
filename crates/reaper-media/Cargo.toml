@@ -1,0 +1,15 @@
+[package]
+name = "reaper-media"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = []
+# Needs libopus (cmake/C toolchain). Off by default so the crate builds anywhere.
+opus = ["dep:audiopus"]
+
+[dependencies]
+reaper-core = { path = "../reaper-core" }
+jpeg-encoder = "0.6"
+jpeg-decoder = { version = "0.3", default-features = false }
+audiopus = { version = "0.2", optional = true }

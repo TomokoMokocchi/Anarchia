@@ -1,0 +1,23 @@
+[package]
+name = "reaper-node"
+version = "0.1.0"
+edition = "2021"
+description = "Reaper messaging engine: handshake, E2E send/receive, queue + retry, presence, persistence. Transport-agnostic (Tor lives in reaper-tor)."
+
+[dependencies]
+reaper-core = { path = "../reaper-core" }
+tokio = { version = "1", features = ["rt", "macros", "io-util", "sync", "time", "net"] }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["alloc"] }
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+rand = "0.8"
+thiserror = "1"
+tracing = "0.1"
+blake3 = "1"
+miniz_oxide = { version = "0.8", features = ["std"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }

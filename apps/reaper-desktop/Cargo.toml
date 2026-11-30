@@ -1,0 +1,38 @@
+[package]
+name = "reaper-desktop"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "anarchia"
+path = "src/main.rs"
+
+[dependencies]
+reaper-core = { path = "../../crates/reaper-core" }
+reaper-node = { path = "../../crates/reaper-node" }
+reaper-tor = { path = "../../crates/reaper-tor" }
+reaper-cloud = { path = "../../crates/reaper-cloud" }
+reaper-media = { path = "../../crates/reaper-media" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+eframe = { version = "0.27", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+image = { version = "0.25", default-features = false, features = ["gif", "png", "jpeg", "webp"] }
+cpal = "0.18"
+xcap = "0.9"
+rfd = "0.18"
+arboard = { version = "3", default-features = false, features = ["image-data"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+tracing = "0.1"
+ar-reshaper = "1.5"
+unicode-bidi = "0.3"
+fxtranslate = { version = "0.5", features = ["download", "net", "icu-segmenter"] }
+whatlang = "0.18"
+blake3 = "1"
+sys-locale = "0.3"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+
+[build-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+winresource = "0.1"

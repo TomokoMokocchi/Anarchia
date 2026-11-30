@@ -1,0 +1,15 @@
+# Link the C runtime statically into Anarchia itself, so anarchia.exe runs on a clean PC without
+# the Visual C++ Redistributable.
+#
+# The explicit build target matters: with it, the static-runtime flag applies ONLY to the app,
+# not to the build-time helper programs and proc-macro DLLs cargo compiles and runs. Those stay
+# exactly as a normal Rust build makes them (Bitdefender's heuristics flagged a statically linked
+# proc-macro DLL). Output: target\x86_64-pc-windows-msvc\{debug,release}\anarchia.exe
+[build]
+target = "x86_64-pc-windows-msvc"
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[alias]
+xtask = "run -q -p xtask --"

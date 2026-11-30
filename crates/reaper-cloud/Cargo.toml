@@ -1,0 +1,20 @@
+[package]
+name = "reaper-cloud"
+version = "0.1.0"
+edition = "2021"
+description = "Cloud backup providers for Reaper (Google Drive, OneDrive, Dropbox): own-storage write, read-only link share, anonymous read. All HTTP goes through an injected client (Tor in the app)."
+
+[dependencies]
+reaper-core = { path = "../reaper-core" }
+reaper-node = { path = "../reaper-node" }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.21"
+sha2 = "0.10"
+rand = "0.8"
+tokio = { version = "1", features = ["net", "io-util", "time", "sync"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
