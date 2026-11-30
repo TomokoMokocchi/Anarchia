@@ -424,8 +424,13 @@ impl App {
         ui.label(egui::RichText::new(tr("When on, everyone you become friends with from now on gets cloud backup switched on (once a cloud account is linked). Existing friends keep their setting; change it per friend from their menu.")).small().color(MUTED));
         let mut keep = self.settings.outbox_retention_days.unwrap_or(14);
         if ui.add(egui::Slider::new(&mut keep, 1..=60).text(tr("days to keep undelivered text in the cloud"))).changed() { self.settings.outbox_retention_days = Some(keep); }
-        let mut poll = self.settings.mailbox_poll_secs.clamp(30, 3600);
-        if ui.add(egui::Slider::new(&mut poll, 30..=3600).text(tr("seconds between checks of friends' outboxes"))).changed() { self.settings.mailbox_poll_secs = poll; }
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(tr("Friends' cloud files are read once each time Anarchia starts (messages, pictures and banners they left while you were away). After that everything arrives live over Tor.")).small().color(MUTED));
+        });
+        if ui.button(tr("Check friends' cloud files now")).clicked() {
+            let (n, msg) = (node.clone(), self.link_msg.clone());
+            self.rt.spawn(async move { n.sync_backups_now().await; *msg.lock().unwrap() = tr("Checked.").into(); });
+        }
         ui.separator();
         match node.cloud_link() {
             Some(l) => {

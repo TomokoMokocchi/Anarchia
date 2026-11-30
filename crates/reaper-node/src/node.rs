@@ -157,7 +157,11 @@ pub(crate) enum Kind {
 pub(crate) struct Inner {
     pub(crate) transport: Arc<dyn Transport>,
     pub(crate) identity: Identity,
-    pub(crate) vault: Mutex<Vault>,
+    pub(crate) vault: Arc<Mutex<Vault>>,
+    /// Saves go to a background writer (newest snapshot wins), so nothing waits for the disk.
+    save_tx: Mutex<std::sync::mpsc::Sender<(u64, Vec<u8>)>>,
+    save_seq: AtomicU64,
+    written_seq: Arc<AtomicU64>,
     pub(crate) dir: PathBuf,
     pub(crate) state: Mutex<State>,
     conns: Mutex<HashMap<PublicId, Arc<Conn>>>,
@@ -175,6 +179,8 @@ pub(crate) struct Inner {
     pub(crate) shutdown: watch::Sender<bool>,
     pub(crate) store: RwLock<Option<Arc<dyn BackupStore>>>,
     last_poll: Mutex<HashMap<PublicId, u64>>,
+    /// Friends whose cloud file still has to be read this session (None = the launch scan hasn't run).
+    to_scan: Mutex<Option<HashSet<PublicId>>>,
     backup_busy: AsyncMutex<()>,
     pub(crate) files: crate::files::Files,
     pub(crate) servers_rt: crate::servers::ServerRuntime,
@@ -202,13 +208,29 @@ impl Node {
 
     pub(crate) fn start(dir: &Path, vault: Vault, st: State, transport: Arc<dyn Transport>, incoming: mpsc::Receiver<BoxIo>, cfg: NodeConfig) -> (Node, mpsc::UnboundedReceiver<Event>) {
         let identity = Identity::from_secret_bytes(st.identity_secret);
+        let vault = Arc::new(Mutex::new(vault));
+        let written = Arc::new(AtomicU64::new(0));
+        let (save_tx, save_rx) = std::sync::mpsc::channel::<(u64, Vec<u8>)>();
+        {
+            let (v, w) = (vault.clone(), written.clone());
+            std::thread::Builder::new().name("vault-writer".into()).spawn(move || {
+                while let Ok(mut job) = save_rx.recv() {
+                    // A burst of saves (many messages at once) becomes one write of the newest state.
+                    while let Ok(newer) = save_rx.try_recv() { job = newer; }
+                    let g = v.lock().unwrap();
+                    if job.0 <= w.load(Ordering::SeqCst) { continue; }
+                    if let Err(e) = g.write_plain(&job.1) { tracing::error!("saving state failed: {e}"); }
+                    w.store(job.0, Ordering::SeqCst);
+                }
+            }).expect("vault writer");
+        }
         let (etx, erx) = mpsc::unbounded_channel();
         let inner = Arc::new(Inner {
-            transport, identity, vault: Mutex::new(vault), dir: dir.to_path_buf(), state: Mutex::new(st),
+            transport, identity, vault: vault.clone(), save_tx: Mutex::new(save_tx), save_seq: AtomicU64::new(0), written_seq: written.clone(), dir: dir.to_path_buf(), state: Mutex::new(st),
             conns: Default::default(), presence: Default::default(), activities: Default::default(), my_activity: Default::default(),
             locks: Default::default(), retry: Default::default(), catchup: Default::default(), typing_sent: Default::default(), events: etx, cfg,
             next_conn: AtomicU64::new(1), shutdown: watch::channel(false).0,
-            store: RwLock::new(None), last_poll: Default::default(), backup_busy: AsyncMutex::new(()),
+            store: RwLock::new(None), last_poll: Default::default(), to_scan: Mutex::new(None), backup_busy: AsyncMutex::new(()),
             files: Default::default(), servers_rt: Default::default(), calls: Default::default(), voice: Default::default(), transfer: Mutex::new(None),
             rt: tokio::runtime::Handle::current(),
         });
@@ -219,6 +241,7 @@ impl Node {
 
     /// Stop all background work and close every stream. State is already saved after each change.
     pub fn shutdown(&self) {
+        self.inner.save_now();
         let _ = self.inner.shutdown.send(true);
         self.inner.conns.lock().unwrap().clear();
         self.inner.calls.clear();
@@ -260,11 +283,13 @@ impl Node {
         let i = &self.inner;
         let (st, pres, conns, acts) = (i.st(), i.presence.lock().unwrap(), i.conns.lock().unwrap(), i.activities.lock().unwrap());
         let t = now();
+        // One pass over the history for everyone's unread counts (not one pass per friend).
+        let mut unseen: HashMap<PublicId, (usize, usize)> = HashMap::new();
+        for m in st.messages.iter().filter(|m| !m.outgoing && !m.seen) { let e = unseen.entry(m.contact).or_default(); e.0 += 1; e.1 += m.mentions_me as usize; }
         let mut v: Vec<ContactView> = st.contacts.values().map(|c| {
             let online = conns.contains_key(&c.id) && c.accepted();
             let status = if online { pres.get(&c.id).map(|(s, seen)| presence::effective(*s, *seen, t)).unwrap_or(Status::Online) } else { Status::Offline };
-            let unseen = st.messages.iter().filter(|m| m.contact == c.id && !m.outgoing && !m.seen);
-            let (unread, mentions) = unseen.fold((0, 0), |(u, p), m| (u + 1, p + m.mentions_me as usize));
+            let (unread, mentions) = unseen.get(&c.id).copied().unwrap_or((0, 0));
             ContactView {
                 id: c.id, name: c.display_name(), tag: c.tag(), bio: c.profile.bio.clone(), status, online,
                 blocked: c.blocked, verified: c.verified, queued: c.queue.len(),
@@ -667,7 +692,7 @@ impl Node {
     pub async fn sync_backups_now(&self) {
         self.inner.last_poll.lock().unwrap().clear();
         self.inner.backup_pass().await;
-        self.inner.poll_pass().await;
+        self.inner.poll_pass(None).await;
     }
 
     /// Forget reconnect backoff and try everyone now. Call when the transport becomes ready.
@@ -697,9 +722,23 @@ impl State {
 
 impl Inner {
     pub(crate) fn st(&self) -> std::sync::MutexGuard<'_, State> { self.state.lock().unwrap() }
+    /// Persist the state. Only the (fast) snapshot happens here, under the state lock; compressing,
+    /// encrypting and writing happen on the writer thread, so a burst of messages never stalls the UI.
     pub(crate) fn save(&self) {
-        let st = self.st();
-        if let Err(e) = self.vault.lock().unwrap().save(&st) { tracing::error!("saving state failed: {e}"); }
+        let snap = { let st = self.st(); Vault::encode(&st) };
+        match snap {
+            Ok(pt) => { let seq = self.save_seq.fetch_add(1, Ordering::SeqCst) + 1; let _ = self.save_tx.lock().unwrap().send((seq, pt)); }
+            Err(e) => tracing::error!("saving state failed: {e}"),
+        }
+    }
+    /// Write the current state now and wait (shutdown, before handing the account over).
+    pub(crate) fn save_now(&self) {
+        let pt = { let st = self.st(); Vault::encode(&st) };
+        let Ok(pt) = pt else { return };
+        let seq = self.save_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let g = self.vault.lock().unwrap();
+        if let Err(e) = g.write_plain(&pt) { tracing::error!("saving state failed: {e}"); }
+        self.written_seq.fetch_max(seq, Ordering::SeqCst);
     }
     pub(crate) fn emit(&self, e: Event) { let _ = self.events.send(e); if let Some(f) = &self.cfg.on_event { f(); } }
     fn push_msg(&self, m: ChatMsg) {
@@ -1418,8 +1457,28 @@ impl Inner {
             if t.saturating_sub(last_sweep) >= 60 { last_sweep = t; self.sweep_files(); self.sweep_messages(); }
             if t.saturating_sub(last_srv) >= if self.fast() { 1 } else { 20 } { last_srv = t; let i = self.clone(); tokio::spawn(async move { i.sync_all_servers(false).await; i.ensure_bulletins().await; i.poll_bulletins().await; }); }
             self.backup_pass().await;
-            self.poll_pass().await;
+            self.launch_scan(t).await;
         }
+    }
+
+    /// Read every friend's cloud file once per session, as soon as Tor is up: messages, profile
+    /// pictures and banners they left while I was offline. After that Tor delivers everything live,
+    /// so there's no polling. A friend whose file couldn't be read is retried every minute.
+    async fn launch_scan(self: &Arc<Self>, t: u64) {
+        if self.cfg.backup_reader.is_none() || self.transport.onion().is_empty() { return; }
+        let pending: Vec<PublicId> = {
+            let mut g = self.to_scan.lock().unwrap();
+            let set = g.get_or_insert_with(|| self.st().contacts.values().filter(|c| c.their_outbox.is_some() && c.accepted() && !c.blocked).map(|c| c.id).collect());
+            if set.is_empty() { return; }
+            let mut polls = self.last_poll.lock().unwrap();
+            let retry = if self.fast() { 1 } else { 60 };
+            let due: Vec<PublicId> = set.iter().copied().filter(|id| polls.get(id).map_or(true, |p| t >= p + retry)).collect();
+            for id in &due { polls.insert(*id, t); }
+            due
+        };
+        if pending.is_empty() { return; }
+        let done = self.poll_pass(Some(pending)).await;
+        if let Some(set) = self.to_scan.lock().unwrap().as_mut() { for id in done { set.remove(&id); } }
     }
 
     // ---------- cloud backup: my side (one shared outbox file) ----------
@@ -1511,27 +1570,26 @@ impl Inner {
     // ---------- cloud backup: their side ----------
     /// For friends who share a backup with me and aren't connected right now: fetch the file,
     /// and open any frames I haven't seen. Duplicates (already received over Tor) are ignored.
-    async fn poll_pass(self: &Arc<Self>) {
-        let Some(reader) = self.cfg.backup_reader.clone() else { return };
-        let t = now();
+    /// Read friends' cloud files (`only` = these friends; None = everyone who shares one) and open
+    /// whatever I haven't seen. Returns the friends whose file was read (or isn't there).
+    async fn poll_pass(self: &Arc<Self>, only: Option<Vec<PublicId>>) -> Vec<PublicId> {
+        let Some(reader) = self.cfg.backup_reader.clone() else { return vec![] };
         let targets: Vec<(PublicId, reaper_core::mailbox::Endpoint)> = {
             let st = self.st();
-            if !st.settings.mailbox_enabled { return; }
-            let every = st.settings.mailbox_poll_secs.max(1) as u64;
-            let conns = self.conns.lock().unwrap();
-            let mut polls = self.last_poll.lock().unwrap();
+            if !st.settings.mailbox_enabled { return vec![]; }
             st.contacts.values()
-                .filter(|c| !c.blocked && c.accepted() && !conns.contains_key(&c.id))
+                .filter(|c| !c.blocked && c.accepted() && only.as_ref().map_or(true, |o| o.contains(&c.id)))
                 .filter_map(|c| c.their_outbox.clone().map(|e| (c.id, e)))
-                .filter(|(id, _)| { let due = polls.get(id).map_or(true, |p| t >= p + every); if due { polls.insert(*id, t); } due })
                 .collect()
         };
+        let mut done = vec![];
         for (id, ep) in targets {
             let data = match reader.fetch(&ep, backup::MAX_BACKUP_FILE).await {
                 Ok(Some(d)) => d,
-                Ok(None) => continue,
-                Err(e) => { tracing::debug!("backup fetch failed: {e}"); continue; }
+                Ok(None) => { done.push(id); continue; }
+                Err(e) => { tracing::warn!("couldn't read a friend's cloud file: {e}"); continue; }
             };
+            done.push(id);
             let digest = *blake3::hash(&data).as_bytes();
             let (key, outer, tag) = {
                 let st = self.st();
@@ -1553,6 +1611,7 @@ impl Inner {
             if let Some(c) = self.st().contacts.get_mut(&id) { c.their_digest = Some(digest); }
             self.save();
         }
+        done
     }
 
     /// Open a frame that arrived without a stream (from a friend's backup).

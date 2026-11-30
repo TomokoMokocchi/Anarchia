@@ -13,10 +13,14 @@ rem  Output: dist\anarchia.exe (+ ffmpeg.exe / yt-dlp.exe if found)
 rem
 rem  The C runtime is linked statically (.cargo\config.toml), so dist\ runs on a clean
 rem  Windows PC: no Visual C++ Redistributable needed. Copy the whole dist\ folder.
+rem
+rem  NOTE: .cargo\config.toml sets an explicit build target, so cargo writes the exe to
+rem  target\x86_64-pc-windows-msvc\<profile>\ and NOT target\<profile>\.
 rem ============================================================
 
 set "MODE=%~1"
 if "%MODE%"=="" set "MODE=all"
+set "TRIPLE=x86_64-pc-windows-msvc"
 
 where cargo >nul 2>nul
 if errorlevel 1 (
@@ -41,22 +45,41 @@ echo === [1/4] Tests (core, media, engine, cloud, tor) ===
 cargo test -p reaper-core -p reaper-media -p reaper-node -p reaper-cloud -p reaper-tor || (echo [!] Tests failed. & exit /b 1)
 if /i "%MODE%"=="test" exit /b 0
 
-if /i "%MODE%"=="debug" (
-    echo.
-    echo === [2/4] Debug build ===
+set "PROFILE=release"
+if /i "%MODE%"=="debug" set "PROFILE=debug"
+
+echo.
+echo === [2/4] %PROFILE% build ===
+if /i "%PROFILE%"=="debug" (
     cargo build -p reaper-desktop || exit /b 1
-    set "EXE=target\debug\anarchia.exe"
 ) else (
-    echo.
-    echo === [2/4] Release build ===
     cargo build --release -p reaper-desktop || exit /b 1
-    set "EXE=target\release\anarchia.exe"
 )
+
+rem Locate the built exe: explicit-target folder first, plain folder as fallback.
+set "EXE="
+if exist "target\%TRIPLE%\%PROFILE%\anarchia.exe" set "EXE=target\%TRIPLE%\%PROFILE%\anarchia.exe"
+if not defined EXE if exist "target\%PROFILE%\anarchia.exe" set "EXE=target\%PROFILE%\anarchia.exe"
+if not defined EXE (
+    echo [!] anarchia.exe not found in target\%TRIPLE%\%PROFILE%\ or target\%PROFILE%\
+    echo     Build may have failed. Try: dir /s /b target\anarchia.exe
+    exit /b 1
+)
+echo     Built: %EXE%
 
 echo.
 echo === [3/4] dist\ folder ===
 if not exist dist mkdir dist
 copy /y "%EXE%" dist\anarchia.exe >nul
+if errorlevel 1 (
+    echo [!] Could not copy %EXE% to dist\anarchia.exe ^(is it still running?^)
+    exit /b 1
+)
+if not exist "dist\anarchia.exe" (
+    echo [!] dist\anarchia.exe vanished after copy. Antivirus may have quarantined it.
+    echo     Check Windows Security ^> Protection history.
+    exit /b 1
+)
 rem Old name from before the rename.
 if exist dist\reaper.exe del /q dist\reaper.exe
 if exist dist\vc_redist.x64.exe del /q dist\vc_redist.x64.exe

@@ -400,3 +400,39 @@ async fn voice_channels_mesh() {
     wait_until("B left", || n(0).voice_participants(sid, vc).len() == 1).await;
     for (x, _) in &nodes { x.shutdown(); }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn message_burst_never_stalls_the_ui() {
+    let net = MemNet::new();
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, _ea) = start(&net, da.path(), "Alice", "a.onion");
+    let (b, _eb) = start(&net, db.path(), "Bob", "b.onion");
+    for x in [&a, &b] { x.transport_ready(); }
+    friends(&a, &b).await;
+    // Give Alice a big history so every save is a real amount of work.
+    for i in 0..300 { b.send_text(a.my_id(), &format!("history {i} {}", "x".repeat(400)), None).await.unwrap(); }
+    wait_until("history arrived", || a.messages(b.my_id()).len() == 300).await;
+    // Now a burst, while the "UI thread" keeps reading like egui does every frame.
+    let (a2, bid) = (a.clone(), b.my_id());
+    let reader = std::thread::spawn(move || {
+        let mut worst = Duration::ZERO;
+        let end = std::time::Instant::now() + Duration::from_secs(6);
+        while std::time::Instant::now() < end {
+            let t = std::time::Instant::now();
+            let _ = a2.contacts();
+            let _ = a2.messages(bid);
+            worst = worst.max(t.elapsed());
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        worst
+    });
+    for i in 0..300 { b.send_text(a.my_id(), &format!("burst {i}"), None).await.unwrap(); }
+    wait_until("burst arrived", || a.messages(b.my_id()).len() == 600).await;
+    let worst = tokio::task::spawn_blocking(move || reader.join().unwrap()).await.unwrap();
+    assert!(worst < Duration::from_millis(250), "UI read blocked for {worst:?}");
+    a.shutdown(); b.shutdown();
+    // Everything is on disk after shutdown.
+    let (a3, _e) = start(&net, da.path(), "Alice", "a2.onion");
+    assert_eq!(a3.messages(b.my_id()).len(), 600);
+    a3.shutdown();
+}

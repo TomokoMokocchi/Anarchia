@@ -346,7 +346,7 @@ pub enum VaultError {
     Corrupt(String),
 }
 
-pub struct Vault { path: PathBuf, salt: [u8; 16], key: [u8; 32] }
+pub struct Vault { path: PathBuf, salt: [u8; 16], key: [u8; 32], destroyed: bool }
 
 fn derive(pass: &str, salt: &[u8]) -> [u8; 32] {
     // 64 MiB, 3 passes: ~0.3 s on a laptop, paid once per unlock (not per save).
@@ -364,7 +364,7 @@ impl Vault {
         if !path.exists() {
             let mut salt = [0u8; 16];
             OsRng.fill_bytes(&mut salt);
-            return Ok((Vault { key: derive(pass, &salt), salt, path }, None));
+            return Ok((Vault { key: derive(pass, &salt), salt, path, destroyed: false }, None));
         }
         let raw = std::fs::read(&path)?;
         let v1 = raw.len() >= 5 && &raw[..5] == MAGIC_V1;
@@ -391,7 +391,7 @@ impl Vault {
             st.ext = if rest.is_empty() { Ext::default() } else { postcard::from_bytes(rest).unwrap_or_default() };
             st
         };
-        let vault = Vault { path, salt, key };
+        let vault = Vault { path, salt, key, destroyed: false };
         if v1 || v2 { vault.save(&st)?; }
         Ok((vault, Some(st)))
     }
@@ -417,8 +417,9 @@ impl Vault {
         Ok(())
     }
 
-    /// Remove the data file for good (account moved to another device).
-    pub fn destroy(&self) -> Result<(), VaultError> {
+    /// Remove the data file for good (account moved to another device). Later saves do nothing.
+    pub fn destroy(&mut self) -> Result<(), VaultError> {
+        self.destroyed = true;
         if self.path.exists() {
             // Overwrite before unlinking so the old ciphertext isn't trivially recoverable.
             let len = std::fs::metadata(&self.path)?.len() as usize;
@@ -434,10 +435,20 @@ impl Vault {
     pub fn path(&self) -> &Path { &self.path }
 
     /// Atomic write (temp file + rename) with a fresh nonce every time.
-    pub fn save(&self, st: &State) -> Result<(), VaultError> {
+    pub fn save(&self, st: &State) -> Result<(), VaultError> { self.write_plain(&Vault::encode(st)?) }
+
+    /// The file's contents before compression/encryption. Fast (no crypto), so it can be taken
+    /// while holding the state lock; `write_plain` does the slow part without it.
+    pub fn encode(st: &State) -> Result<Vec<u8>, VaultError> {
         let mut pt = postcard::to_allocvec(st).map_err(|e| VaultError::Corrupt(e.to_string()))?;
         pt.extend(postcard::to_allocvec(&st.ext).map_err(|e| VaultError::Corrupt(e.to_string()))?);
-        let pt = miniz_oxide::deflate::compress_to_vec_zlib(&pt, 6);
+        Ok(pt)
+    }
+
+    /// Compress, encrypt and write `encode`d contents. Does nothing once the file was destroyed.
+    pub fn write_plain(&self, pt: &[u8]) -> Result<(), VaultError> {
+        if self.destroyed { return Ok(()); }
+        let pt = miniz_oxide::deflate::compress_to_vec_zlib(pt, 6);
         let mut nonce = [0u8; 24];
         OsRng.fill_bytes(&mut nonce);
         let ct = XChaCha20Poly1305::new((&self.key).into()).encrypt(XNonce::from_slice(&nonce), pt.as_ref()).map_err(|_| VaultError::Corrupt("encrypt".into()))?;
@@ -448,8 +459,15 @@ impl Vault {
         out.extend_from_slice(&ct);
         let tmp = self.path.with_extension("tmp");
         std::fs::write(&tmp, out)?;
-        std::fs::rename(tmp, &self.path)?;
-        Ok(())
+        // Antivirus scanners briefly lock freshly written files on Windows: retry the swap.
+        let mut tries = 0;
+        loop {
+            match std::fs::rename(&tmp, &self.path) {
+                Ok(()) => return Ok(()),
+                Err(e) if tries < 20 => { tries += 1; let _ = e; std::thread::sleep(std::time::Duration::from_millis(50)); }
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 }
 

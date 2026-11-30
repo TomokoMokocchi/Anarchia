@@ -31,6 +31,7 @@ fxtranslate = { version = "0.5", features = ["download", "net", "icu-segmenter"]
 whatlang = "0.18"
 blake3 = "1"
 sys-locale = "0.3"
+wry = "0.58"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 
 [build-dependencies]

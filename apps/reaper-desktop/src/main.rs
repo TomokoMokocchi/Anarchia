@@ -633,8 +633,54 @@ impl App {
     }
 }
 
+/// Freeze watchdog: the UI thread stamps this every frame; a helper thread notices when it stops.
+static UI_BEAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static UI_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }
+
+/// If the window stops drawing for 5+ seconds while it's visible, note it in crash.log (and again
+/// when it recovers), so a "Not responding" freeze leaves a trace.
+fn start_watchdog(dir: PathBuf) {
+    std::thread::Builder::new().name("ui-watchdog".into()).spawn(move || {
+        let mut stalled_since: Option<u64> = None;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let beat = UI_BEAT.load(std::sync::atomic::Ordering::Relaxed);
+            if beat == 0 || !UI_VISIBLE.load(std::sync::atomic::Ordering::Relaxed) { stalled_since = None; continue; }
+            let gap = now_ms().saturating_sub(beat);
+            match (gap > 5000, stalled_since) {
+                (true, None) => {
+                    stalled_since = Some(beat);
+                    let when = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z");
+                    let threads = applog::entries().into_iter().rev().take(15).map(|e| format!("  {} {:?} {}", e.at.format("%H:%M:%S"), e.level, e.text)).collect::<Vec<_>>().join("
+");
+                    let _ = append_log(&dir, &format!("==== {when} | Anarchia {} | window stopped responding (no frame for {} s) ====
+Recent log:
+{threads}
+
+", env!("CARGO_PKG_VERSION"), gap / 1000));
+                }
+                (false, Some(since)) => {
+                    stalled_since = None;
+                    let _ = append_log(&dir, &format!("     ...responding again after {} s
+
+", now_ms().saturating_sub(since) / 1000));
+                }
+                _ => {}
+            }
+        }
+    }).ok();
+}
+fn append_log(dir: &Path, text: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log"))?;
+    std::io::Write::write_all(&mut f, text.as_bytes())
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        UI_BEAT.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+        UI_VISIBLE.store(!ctx.input(|i| i.viewport().minimized.unwrap_or(false)), std::sync::atomic::Ordering::Relaxed);
         if self.be.is_none() { return self.unlock_screen(ctx); }
         self.pump();
         let Some(node) = self.node() else { return };
@@ -736,7 +782,7 @@ impl App {
                 });
             });
         });
-        if self.incoming.running { ctx.request_repaint_after(Duration::from_millis(300)); }
+        if self.incoming.running { ctx.request_repaint_after(Duration::from_millis(300)); } else { ctx.request_repaint_after(Duration::from_secs(1)); }
     }
 
     fn receive_ui(&mut self, ui: &mut egui::Ui) {
@@ -907,7 +953,11 @@ impl App {
         let msg = self.flash.lock().unwrap().clone();
         if msg.is_empty() { return; }
         let id = egui::Id::new("toast-time");
-        let t0: f64 = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id.with(&msg), || ctx.input(|i| i.time)));
+        // Read the clock BEFORE touching egui's memory: calling ctx.input() inside ctx.data_mut()
+        // takes egui's lock twice and freezes the window (this was the "stops responding when a
+        // message or friend request arrives" bug: it happened the first time each toast showed).
+        let now_t = ctx.input(|i| i.time);
+        let t0: f64 = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id.with(&msg), || now_t));
         let age = ctx.input(|i| i.time) - t0;
         if age > 5.0 { self.flash.lock().unwrap().clear(); return; }
         egui::Area::new(egui::Id::new("toast")).anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -90.0)).show(ctx, |ui| {
@@ -1009,7 +1059,8 @@ fn main() -> eframe::Result<()> {
     }
     let dir = data_dir();
     migrate_data_dir(&dir);
-    install_crash_log(dir);
+    install_crash_log(dir.clone());
+    start_watchdog(dir);
     applog::install();
     let rt = Arc::new(tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build().expect("tokio runtime"));
     // The UI thread calls engine functions that start background tasks (accept a friend, change
