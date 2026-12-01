@@ -1,4 +1,4 @@
-//! Small group servers (max 5 members). A server is a shareable FILE:
+//! Small group servers (max 20 members; group DMs are servers too). A server is a shareable FILE:
 //!   * a random 32-byte server key (holding the file = being invited),
 //!   * signed metadata: name, icon, owner, members (id + name + Tor address), channels, bans,
 //!   * the last 100 messages of every channel, in clear text inside the (encrypted) file.
@@ -17,14 +17,19 @@ use chacha20poly1305::{aead::{Aead, KeyInit}, XChaCha20Poly1305, XNonce};
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 
-pub const MAX_MEMBERS: usize = 5;
+/// Most members a server (or group DM) can have. Every member needs a version that agrees on this:
+/// an older one (5) would only count the first 5.
+pub const MAX_MEMBERS: usize = 20;
 pub const KEEP_PER_CHANNEL: usize = 100;
 pub const MAX_CHANNELS: usize = 20;
 pub const MAX_ICON: usize = 96 * 1024;
 pub const MAX_MSG: usize = 4000;
 const FILE_MAGIC: &[u8; 7] = b"RPRSRV1";
-const STR_PLAIN: &str = "reaper-srv1:";
-const STR_ENC: &str = "reaper-srv1e:";
+const STR_PLAIN: &str = "anarchia-srv1:";
+const STR_ENC: &str = "anarchia-srv1e:";
+/// From when the app was called Reaper (still accepted).
+const OLD_STR_PLAIN: &str = "reaper-srv1:";
+const OLD_STR_ENC: &str = "reaper-srv1e:";
 
 pub type ServerId = [u8; 16];
 pub type ChannelId = [u8; 8];
@@ -88,16 +93,205 @@ pub enum Packet {
     Rekey(Rekey),
     /// Where the owner's bulletin file is (in the owner's cloud) and the key that opens it. Signed by the owner.
     Bulletin { ep: crate::mailbox::Endpoint, key: [u8; 32], sig: Vec<u8> },
+    /// I opened / still have open / closed a thread (community servers). Sent to the owner and the
+    /// people who have the thread open.
+    ThreadPresence { thread: [u8; 16], open: bool },
+    /// Answer to an open: who else has the thread open (connect to them too), or `full` = 30 people
+    /// are in it already, try again when someone leaves.
+    ThreadRoster { thread: [u8; 16], open: Vec<PublicId>, full: bool },
+    /// Where my ping mailbox is (to the owner, who lists it in the bulletin).
+    Mailbox(MailboxLink),
     /// I joined / am still in / left a voice channel (sent to every member, repeated while I'm in it).
     VoiceState { channel: ChannelId, joined: bool },
     /// 20 ms of my voice in a voice channel (encoded by the app), straight to each other participant.
     Voice { channel: ChannelId, seq: u64, data: Vec<u8> },
+    // ---- appended in v4 ----
+    /// Roles, categories, extra channels and bans (signed by the owner or someone allowed to).
+    Layout(Layout),
+    /// Send me attachment `att` (one I posted, kept on my device) from byte `start`.
+    FileReq { att: [u8; 16], start: u64 },
+    /// A piece of an attachment (encrypted with the attachment's own key, see `ServerAtt`).
+    FileData { att: [u8; 16], offset: u64, total: u64, data: Vec<u8> },
+    /// I don't have that attachment (any more).
+    FileGone { att: [u8; 16] },
+    /// A member's profile picture (signed by them), for members who aren't their friends.
+    Pic(MemberPic),
+    /// The thread is full: may I read its last messages (read-only)?
+    ThreadPeek { thread: [u8; 16] },
+    /// Answer: its last (up to `PEEK_MSGS`) text messages, or `busy` = not now.
+    ThreadPeekReply { thread: [u8; 16], msgs: Vec<ServerMsg>, busy: bool },
+    /// A new thread from someone with no cloud file (sent to members directly, paced); members
+    /// who keep a cloud file list it in theirs.
+    RelayThread(ServerMsg),
+    /// A camera (`track` 1) or screen-share (2) frame in a voice channel / thread call (JPEG).
+    GroupMedia { channel: ChannelId, track: u8, seq: u64, data: Vec<u8> },
+    /// I'm closing the app: show me as disconnected now.
+    Bye,
+    /// A member's profile card (name font/colour, status text, banner), signed by them.
+    Card(MemberCard),
 }
+/// Messages a full thread's member hands out as a read-only preview.
+pub const PEEK_MSGS: usize = 30;
+
+/// A member's profile card for people who aren't their friends: name font and colour, status
+/// text, banner (empty = none). Signed by them; newest `at` wins.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct MemberCard { pub member: PublicId, pub at: u64, pub card: crate::protocol::CardInfo, pub bio: String, pub pronouns: String, pub banner: Vec<u8>, pub sig: Vec<u8> }
+fn card_bytes(member: &PublicId, at: u64, card: &crate::protocol::CardInfo, bio: &str, pronouns: &str, banner: &[u8]) -> Vec<u8> { postcard::to_allocvec(&(b"anarchia-member-card", member, at, card, bio, pronouns, blake3::hash(banner).as_bytes())).unwrap() }
+impl MemberCard {
+    pub fn new(me: &Identity, at: u64, card: crate::protocol::CardInfo, bio: String, pronouns: String, banner: Vec<u8>) -> MemberCard { let sig = me.sign(&card_bytes(&me.public(), at, &card, &bio, &pronouns, &banner)); MemberCard { member: me.public(), at, card, bio, pronouns, banner, sig } }
+    pub fn verify(&self) -> bool { self.banner.len() <= crate::protocol::MAX_CARD_IMAGE && self.card.status_text.len() <= 512 && self.bio.len() <= 4096 && self.pronouns.len() <= 160 && self.member.verify(&card_bytes(&self.member, self.at, &self.card, &self.bio, &self.pronouns, &self.banner), &self.sig).is_ok() }
+}
+
+/// A member's profile picture, signed by them, so it can travel through anyone (P2P, the host's
+/// bulletin, member files) without being forged. Empty `pic` = they removed it.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct MemberPic { pub member: PublicId, pub server: Option<ServerId>, pub at: u64, pub pic: Vec<u8>, pub sig: Vec<u8> }
+fn pic_bytes(member: &PublicId, server: &Option<ServerId>, at: u64, pic: &[u8]) -> Vec<u8> { postcard::to_allocvec(&(b"anarchia-member-pic", member, server, at, blake3::hash(pic).as_bytes())).unwrap() }
+impl MemberPic {
+    /// `server`: a picture just for that server (else my usual one).
+    pub fn new(me: &Identity, server: Option<ServerId>, at: u64, pic: Vec<u8>) -> MemberPic { let sig = me.sign(&pic_bytes(&me.public(), &server, at, &pic)); MemberPic { member: me.public(), server, at, pic, sig } }
+    pub fn verify(&self) -> bool { self.pic.len() <= crate::protocol::MAX_CARD_IMAGE && self.member.verify(&pic_bytes(&self.member, &self.server, self.at, &self.pic), &self.sig).is_ok() }
+}
+
+// ---------------- roles, permissions, categories ----------------
+
+pub type RoleId = [u8; 8];
+/// Permission bits a role can grant. The owner has all of them.
+pub mod perm {
+    /// Everything below, and edit any role ranked under theirs.
+    pub const ADMIN: u32 = 1;
+    /// Create, rename and delete channels and categories.
+    pub const MANAGE_CHANNELS: u32 = 2;
+    /// Create and edit roles ranked under theirs, give and take them.
+    pub const MANAGE_ROLES: u32 = 4;
+    /// Kick and ban members ranked under them.
+    pub const BAN: u32 = 8;
+    /// Delete other people's messages.
+    pub const MANAGE_MESSAGES: u32 = 16;
+    /// Post in announcement channels (community servers' normal channels, and channels limited to roles).
+    pub const POST: u32 = 32;
+    /// @everyone pings everyone.
+    pub const MENTION_EVERYONE: u32 = 64;
+    pub const ALL: u32 = 127;
+    pub const LIST: [(u32, &str); 7] = [
+        (ADMIN, "Administrator"), (MANAGE_CHANNELS, "Manage channels & categories"), (MANAGE_ROLES, "Manage roles"),
+        (BAN, "Kick & ban members"), (MANAGE_MESSAGES, "Delete others' messages"), (POST, "Post in announcement channels"),
+        (MENTION_EVERYONE, "Mention @everyone"),
+    ];
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct Role { pub id: RoleId, pub name: String, pub color: [u8; 3], pub perms: u32 }
+/// A channel category ("Main channels", "Personal channels"...). Channels in no category are shown first.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct Category { pub id: [u8; 8], pub name: String, pub channels: Vec<ChannelId> }
+
+/// Everything about a server that people with permissions (not just the owner) can change.
+/// Newest version wins; each version is signed by its editor, who must have been allowed to make
+/// that change under the version before it (the owner always is).
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct Layout {
+    pub server: ServerId,
+    pub version: u64,
+    /// Highest rank first.
+    pub roles: Vec<Role>,
+    pub assigned: Vec<(PublicId, Vec<RoleId>)>,
+    pub categories: Vec<Category>,
+    /// Channels made by people with "Manage channels" (the owner's own are in `ServerMeta`).
+    pub channels: Vec<Channel>,
+    /// Channels only these roles may post in (plus admins and the owner).
+    pub post_roles: Vec<(ChannelId, Vec<RoleId>)>,
+    /// Banned by moderators (the owner's own bans are in `ServerMeta`).
+    pub banned: Vec<PublicId>,
+    pub editor: PublicId,
+    pub sig: Vec<u8>,
+}
+fn layout_bytes(l: &Layout) -> Vec<u8> {
+    postcard::to_allocvec(&(b"reaper-srv-layout", &l.server, l.version, &l.roles, &l.assigned, &l.categories, &l.channels, &l.post_roles, &l.banned, &l.editor)).unwrap()
+}
+impl Layout {
+    pub fn empty(server: ServerId, owner: PublicId) -> Layout {
+        Layout { server, version: 0, roles: vec![], assigned: vec![], categories: vec![], channels: vec![], post_roles: vec![], banned: vec![], editor: owner, sig: vec![] }
+    }
+    pub fn roles_of(&self, who: &PublicId) -> Vec<RoleId> { self.assigned.iter().find(|(m, _)| m == who).map(|(_, r)| r.clone()).unwrap_or_default() }
+    /// Index of `who`'s highest role (lower = higher rank); `usize::MAX` without roles.
+    pub fn top_rank(&self, who: &PublicId) -> usize {
+        let mine = self.roles_of(who);
+        self.roles.iter().position(|r| mine.contains(&r.id)).unwrap_or(usize::MAX)
+    }
+    pub fn perms_of(&self, owner: &PublicId, who: &PublicId) -> u32 {
+        if who == owner { return perm::ALL; }
+        let mine = self.roles_of(who);
+        let p = self.roles.iter().filter(|r| mine.contains(&r.id)).fold(0, |a, r| a | r.perms);
+        if p & perm::ADMIN != 0 { perm::ALL } else { p }
+    }
+    fn sane(&self) -> bool {
+        let name_ok = |s: &str| !s.trim().is_empty() && s.chars().count() <= 48;
+        self.roles.len() <= 64 && self.categories.len() <= 64 && self.channels.len() <= 200 && self.post_roles.len() <= 264
+            && self.banned.len() <= 100_000 && self.assigned.len() <= 100_000
+            && self.roles.iter().all(|r| name_ok(&r.name) && r.perms & !perm::ALL == 0)
+            && self.categories.iter().all(|c| name_ok(&c.name) && c.channels.len() <= 264)
+            && self.channels.iter().all(|c| name_ok(&c.name))
+    }
+}
+
+/// An attachment in a server message (one line of the body, see `ServerAtt::line`). The file is
+/// encrypted with `key`. `cloud` = it's in the poster's cloud (anyone reads it there, the poster's
+/// device isn't involved); None = it stays on the poster's device and is fetched from them.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct ServerAtt { pub id: [u8; 16], pub name: String, pub size: u64, pub mime: String, pub key: [u8; 32], pub cloud: Option<crate::mailbox::Endpoint> }
+const ATT_MARK: &str = "\u{2063}📎";
+impl ServerAtt {
+    pub fn line(&self) -> String { format!("{ATT_MARK}{}", B64.encode(postcard::to_allocvec(self).unwrap())) }
+    /// Split a body into its text and its attachments.
+    pub fn split(body: &str) -> (String, Vec<ServerAtt>) {
+        let mut text = vec![];
+        let mut atts = vec![];
+        for l in body.lines() {
+            match l.strip_prefix(ATT_MARK).and_then(|b| B64.decode(b.trim()).ok()).and_then(|d| postcard::from_bytes::<ServerAtt>(&d).ok()) {
+                Some(a) => atts.push(a),
+                None => text.push(l),
+            }
+        }
+        (text.join("\n"), atts)
+    }
+    pub fn seal_chunk(&self, offset: u64, data: &[u8]) -> Vec<u8> { seal_blob(&self.chunk_key(offset), data) }
+    pub fn open_chunk(&self, offset: u64, data: &[u8]) -> Option<Vec<u8>> { open_blob(&self.chunk_key(offset), data) }
+    fn chunk_key(&self, offset: u64) -> [u8; 32] { *blake3::keyed_hash(&self.key, &[b"reaper-srv-att".as_slice(), &self.id, &offset.to_le_bytes()].concat()).as_bytes() }
+    /// Whole file (cloud copies).
+    pub fn seal_file(&self, data: &[u8]) -> Vec<u8> { seal_blob(&self.key, data) }
+    pub fn open_file(&self, data: &[u8]) -> Option<Vec<u8>> { open_blob(&self.key, data) }
+}
+
+/// Server names starting with this are communities: no member limit, only the owner posts in normal
+/// channels, everyone else talks in threads (channels starting with `THREAD_PREFIX`). Members only
+/// connect to people who have the same thread open; the owner's cloud bulletin carries the rest.
+pub const COMMUNITY_PREFIX: &str = "🌐 ";
+pub fn is_community(name: &str) -> bool { name.starts_with(COMMUNITY_PREFIX) }
+/// Channel names starting with this are thread (forum) channels: each message posted in it starts a
+/// thread (first line = title); replies go to that thread's own channel (`thread_channel`).
+pub const THREAD_PREFIX: &str = "🧵 ";
+pub fn is_thread_channel(name: &str) -> bool { name.starts_with(THREAD_PREFIX) }
+/// The channel a thread's replies live in, derived from the message that started the thread.
+pub fn thread_channel(starter: &[u8; 16]) -> ChannelId {
+    let h = blake3::keyed_hash(&[7u8; 32], &[b"reaper-thread".as_slice(), starter].concat());
+    h.as_bytes()[..8].try_into().unwrap()
+}
+/// Threads kept per thread channel, and replies kept per thread.
+pub const KEEP_THREADS: usize = 200;
+/// Most people connected to one thread at once. The 31st waits until someone closes it.
+pub const MAX_THREAD_LIVE: usize = 30;
+
+/// Server names starting with this are group DMs (shown in the DM list, created from friends).
+pub const GROUP_PREFIX: &str = "👥 ";
+pub fn is_group(name: &str) -> bool { name.starts_with(GROUP_PREFIX) }
 
 /// Channel names starting with this are voice channels (older versions just show them as text channels).
 pub const VOICE_PREFIX: &str = "🔊 ";
 pub fn is_voice_channel(name: &str) -> bool { name.starts_with(VOICE_PREFIX) }
-/// Most people in one voice channel at once (it's a mesh: everyone sends to everyone).
+/// Most people in any voice call at once: server voice channels and group-DM calls (it's a mesh:
+/// everyone sends to everyone, so this keeps each person's upload to 4 streams).
 pub const MAX_VOICE: usize = 5;
 
 /// A server key rotation, signed by the owner.
@@ -108,6 +302,115 @@ pub struct Rekey { pub server: ServerId, pub epoch: u64, pub eph: [u8; 32], pub 
 /// so members who were offline pick them up later. Sealed with the bulletin key, signed by the owner.
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct BulletinFile { pub server: ServerId, pub meta: ServerMeta, pub rekey: Option<Rekey>, pub at: u64, pub sig: Vec<u8> }
+
+/// Appended after a `BulletinFile` (older readers ignore it): everything a community member needs
+/// without connecting to anyone. Each item carries its own author signature.
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+pub struct BulletinExtra {
+    pub tickets: Vec<MemberTicket>,
+    pub msgs: Vec<ServerMsg>,
+    pub mailboxes: Vec<MailboxLink>,
+    pub layout: Option<Layout>,
+    /// The host's newest images / small GIFs from normal channels: (attachment id, file bytes).
+    /// At most `BULLETIN_IMAGES`, each at most `BULLETIN_IMAGE_MAX`. Every other file goes P2P.
+    pub images: Vec<([u8; 16], Vec<u8>)>,
+    /// Profile pictures (the host's). Written after this struct, so older readers ignore it.
+    #[serde(skip)]
+    pub pics: Vec<MemberPic>,
+    /// Deleted messages (id, who deleted it, their signature), written after the pictures, so
+    /// members who got a message from the cloud drop it too.
+    #[serde(skip)]
+    pub deletes: Vec<([u8; 16], PublicId, Vec<u8>)>,
+    /// Profile cards (the host's), written after the deletions.
+    #[serde(skip)]
+    pub cards: Vec<MemberCard>,
+}
+pub const BULLETIN_IMAGES: usize = 5;
+pub const BULLETIN_IMAGE_MAX: u64 = 2 * 1024 * 1024;
+/// A bulletin extra from before `images` existed.
+#[derive(Deserialize)]
+struct BulletinExtraV1 { tickets: Vec<MemberTicket>, msgs: Vec<ServerMsg>, mailboxes: Vec<MailboxLink>, layout: Option<Layout> }
+
+/// "My pings for server members are in this file in my cloud", signed by that member.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct MailboxLink { pub server: ServerId, pub member: PublicId, pub ep: crate::mailbox::Endpoint, pub sig: Vec<u8> }
+fn mailbox_link_bytes(server: &ServerId, member: &PublicId, ep: &crate::mailbox::Endpoint) -> Vec<u8> { postcard::to_allocvec(&(b"reaper-srv-mailbox", server, member, &ep.provider, &ep.locator)).unwrap() }
+impl MailboxLink {
+    pub fn new(me: &Identity, server: ServerId, ep: crate::mailbox::Endpoint) -> MailboxLink {
+        let sig = me.sign(&mailbox_link_bytes(&server, &me.public(), &ep));
+        MailboxLink { server, member: me.public(), ep, sig }
+    }
+    pub fn verify(&self) -> bool { self.member.verify(&mailbox_link_bytes(&self.server, &self.member, &self.ep), &self.sig).is_ok() }
+}
+
+/// A notice left as a comment on a community's bulletin: "my member file is here", sealed with
+/// the server key (so the cloud provider and outsiders can't read it) and signed by the member.
+const NOTICE: &str = "anarchia-notice:";
+/// Any notice packet as comment text (a new thread goes as `Packet::RelayThread`).
+pub fn notice_text(key: &[u8; 32], p: &Packet) -> String { format!("{NOTICE}{}", B64.encode(seal_with(key, p))) }
+pub fn notice_packet(key: &[u8; 32], text: &str) -> Option<Packet> {
+    let d = B64.decode(text.trim().strip_prefix(NOTICE)?.trim()).ok()?;
+    open_with(key, &d).ok()
+}
+impl MailboxLink {
+    pub fn to_notice(&self, key: &[u8; 32]) -> String { format!("{NOTICE}{}", B64.encode(seal_with(key, &Packet::Mailbox(self.clone())))) }
+    pub fn from_notice(key: &[u8; 32], server: &ServerId, text: &str) -> Option<MailboxLink> {
+        let d = B64.decode(text.trim().strip_prefix(NOTICE)?.trim()).ok()?;
+        match open_with(key, &d).ok()? { Packet::Mailbox(l) if &l.server == server && l.verify() => Some(l), _ => None }
+    }
+}
+
+/// A member's ping mailbox (in their cloud): pings for people they couldn't reach. Each entry is
+/// sealed to one recipient's identity key; entries carry no names, so a reader can only open its own.
+///
+/// It's also the member's feed for that server: their own recent posts (signed), their member
+/// entry, the other members' files they know of (so everyone finds everyone without asking the
+/// owner) and, if they're a moderator, the newest layout they signed.
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+pub struct MailboxFile {
+    pub server: ServerId,
+    pub entries: Vec<(u64, Vec<u8>)>,
+    pub posts: Vec<ServerMsg>,
+    pub ticket: Option<MemberTicket>,
+    pub links: Vec<MailboxLink>,
+    pub layout: Option<Layout>,
+    /// The member's profile picture (written after this struct).
+    #[serde(skip)]
+    pub pic: Option<MemberPic>,
+}
+impl MailboxFile {
+    /// Seal messages for `to`.
+    pub fn seal_for(to: &PublicId, server: &ServerId, msgs: &[ServerMsg]) -> Option<Vec<u8>> {
+        let xp = to.x25519()?;
+        let eph = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+        let eph_pub = x25519_dalek::PublicKey::from(&eph).to_bytes();
+        let shared = eph.diffie_hellman(&x25519_dalek::PublicKey::from(xp)).to_bytes();
+        let body = seal_blob(&box_key(&shared, server, u64::MAX, to), &postcard::to_allocvec(msgs).ok()?);
+        Some([&eph_pub[..], &body].concat())
+    }
+    /// Try every entry; return the messages sealed to me.
+    pub fn open_mine(&self, me: &Identity) -> Vec<ServerMsg> {
+        let mine = me.public();
+        let secret = x25519_dalek::StaticSecret::from(me.x25519_secret());
+        let mut out = vec![];
+        for (_, e) in &self.entries {
+            if e.len() < 32 { continue; }
+            let eph: [u8; 32] = e[..32].try_into().unwrap();
+            let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(eph)).to_bytes();
+            if let Some(pt) = open_blob(&box_key(&shared, &self.server, u64::MAX, &mine), &e[32..]) {
+                if let Ok(v) = postcard::from_bytes::<Vec<ServerMsg>>(&pt) { out.extend(v); }
+            }
+        }
+        out
+    }
+    pub fn seal(&self, key: &[u8; 32]) -> Vec<u8> { let mut b = postcard::to_allocvec(self).unwrap(); b.extend(postcard::to_allocvec(&self.pic).unwrap()); seal_blob(key, &b) }
+    pub fn open(key: &[u8; 32], data: &[u8]) -> Option<MailboxFile> {
+        let pt = open_blob(key, data)?;
+        let (mut f, tail): (MailboxFile, &[u8]) = postcard::take_from_bytes(&pt).ok()?;
+        f.pic = postcard::from_bytes::<Option<MemberPic>>(tail).ok().flatten().filter(|p| p.verify());
+        Some(f)
+    }
+}
 
 fn rekey_bytes(r: &Rekey) -> Vec<u8> { postcard::to_allocvec(&(b"reaper-srv-rekey", &r.server, r.epoch, &r.eph, &r.boxes)).unwrap() }
 fn bulletin_link_bytes(server: &ServerId, ep: &crate::mailbox::Endpoint, key: &[u8; 32]) -> Vec<u8> { postcard::to_allocvec(&(b"reaper-srv-bulletin", server, &ep.provider, &ep.locator, key)).unwrap() }
@@ -171,11 +474,34 @@ impl BulletinFile {
         b.sig = owner.sign(&bulletin_bytes(&b));
         b
     }
-    pub fn seal(&self, key: &[u8; 32]) -> Vec<u8> { seal_blob(key, &postcard::to_allocvec(self).unwrap()) }
+    pub fn seal(&self, key: &[u8; 32]) -> Vec<u8> { self.seal_with_extra(key, &BulletinExtra::default()) }
+    pub fn seal_with_extra(&self, key: &[u8; 32], extra: &BulletinExtra) -> Vec<u8> {
+        let mut pt = postcard::to_allocvec(self).unwrap();
+        pt.extend(postcard::to_allocvec(extra).unwrap());
+        pt.extend(postcard::to_allocvec(&extra.pics).unwrap());
+        pt.extend(postcard::to_allocvec(&extra.deletes).unwrap());
+        pt.extend(postcard::to_allocvec(&extra.cards).unwrap());
+        seal_blob(key, &pt)
+    }
     /// Open it and check it's really from the owner of `server`.
-    pub fn open(key: &[u8; 32], data: &[u8], server: &ServerId, owner: &PublicId) -> Option<BulletinFile> {
-        let b: BulletinFile = postcard::from_bytes(&open_blob(key, data)?).ok()?;
-        (b.server == *server && b.meta.owner == *owner && owner.verify(&bulletin_bytes(&b), &b.sig).is_ok() && b.meta.verify().is_ok()).then_some(b)
+    pub fn open(key: &[u8; 32], data: &[u8], server: &ServerId, owner: &PublicId) -> Option<BulletinFile> { Self::open_with_extra(key, data, server, owner).map(|x| x.0) }
+    /// Same, plus the appended extras (members, messages, mailboxes; empty for an older bulletin).
+    pub fn open_with_extra(key: &[u8; 32], data: &[u8], server: &ServerId, owner: &PublicId) -> Option<(BulletinFile, BulletinExtra)> {
+        let pt = open_blob(key, data)?;
+        let (b, rest): (BulletinFile, &[u8]) = postcard::take_from_bytes(&pt).ok()?;
+        let ok = b.server == *server && b.meta.owner == *owner && owner.verify(&bulletin_bytes(&b), &b.sig).is_ok() && b.meta.verify().is_ok();
+        if !ok { return None; }
+        let extra = if rest.is_empty() { BulletinExtra::default() } else {
+            postcard::take_from_bytes::<BulletinExtra>(rest).ok().map(|(mut e, tail)| {
+                let (pics, tail) = postcard::take_from_bytes::<Vec<MemberPic>>(tail).unwrap_or_default();
+                e.pics = pics.into_iter().filter(|p| p.verify()).collect();
+                let (dels, tail) = postcard::take_from_bytes::<Vec<([u8; 16], PublicId, Vec<u8>)>>(tail).unwrap_or_default();
+                e.deletes = dels.into_iter().filter(|(id, who, sig)| verify_delete(who, id, sig)).collect();
+                e.cards = postcard::from_bytes::<Vec<MemberCard>>(tail).unwrap_or_default().into_iter().filter(|c| c.verify()).collect();
+                e
+            }).or_else(|| postcard::from_bytes(rest).ok()).or_else(|| postcard::from_bytes::<BulletinExtraV1>(rest).ok().map(|o| BulletinExtra { tickets: o.tickets, msgs: o.msgs, mailboxes: o.mailboxes, layout: o.layout, images: vec![], pics: vec![], deletes: vec![], cards: vec![] })).unwrap_or_default()
+        };
+        Some((b, extra))
     }
 }
 
@@ -235,9 +561,69 @@ pub struct ServerFile {
     pub meta: ServerMeta,
     pub tickets: Vec<MemberTicket>,
     pub messages: Vec<ServerMsg>,
+    /// Kept outside this struct when stored (older files don't have it); travels in exports after it.
+    #[serde(skip)]
+    pub layout: Option<Layout>,
+    /// Where the owner's bulletin is (so a community invite works without asking the owner).
+    #[serde(skip)]
+    pub bulletin: Option<(crate::mailbox::Endpoint, [u8; 32], Vec<u8>)>,
 }
 
 impl ServerFile {
+    pub fn layout(&self) -> Layout { self.layout.clone().unwrap_or_else(|| Layout::empty(self.id(), self.meta.owner)) }
+    /// The owner's channels and the ones moderators made.
+    pub fn channels(&self) -> Vec<Channel> {
+        let mut v = self.meta.channels.clone();
+        if let Some(l) = &self.layout { v.extend(l.channels.iter().filter(|c| !self.meta.channels.iter().any(|x| x.id == c.id)).cloned()); }
+        v
+    }
+    pub fn is_banned(&self, id: &PublicId) -> bool { self.meta.banned.contains(id) || self.layout.as_ref().map_or(false, |l| l.banned.contains(id)) }
+    pub fn perms_of(&self, id: &PublicId) -> u32 { self.layout().perms_of(&self.meta.owner, id) }
+    pub fn can(&self, id: &PublicId, p: u32) -> bool { self.perms_of(id) & p != 0 }
+    /// A new layout, changed by me (if I'm allowed to make that change).
+    pub fn edit_layout(&self, me: &Identity, f: impl FnOnce(&mut Layout)) -> Result<Layout> {
+        let cur = self.layout();
+        let mut l = cur.clone();
+        f(&mut l);
+        l.server = self.id();
+        l.version = cur.version + 1;
+        l.editor = me.public();
+        l.sig = me.sign(&layout_bytes(&l));
+        if !self.layout_allowed(&cur, &l) { return Err(Error::FriendString("you don't have permission to do that")); }
+        Ok(l)
+    }
+    /// Should `new` replace the layout I have?
+    pub fn accept_layout(&self, new: &Layout) -> bool {
+        let cur = self.layout();
+        if new.server != self.id() { return false; }
+        if self.layout.is_some() && (new.version < cur.version || (new.version == cur.version && new.sig <= cur.sig)) { return false; }
+        new.editor.verify(&layout_bytes(new), &new.sig).is_ok() && self.layout_allowed(&cur, new)
+    }
+    fn layout_allowed(&self, cur: &Layout, new: &Layout) -> bool {
+        if !new.sane() { return false; }
+        let owner = &self.meta.owner;
+        if &new.editor == owner { return true; }
+        if self.is_banned(&new.editor) { return false; }
+        let p = cur.perms_of(owner, &new.editor);
+        if p == 0 { return false; }
+        let top = cur.top_rank(&new.editor);
+        // Roles ranked at or above mine stay exactly as they are, in place, given to the same people.
+        let keep = top.saturating_add(1).min(cur.roles.len());
+        if new.roles.len() < keep || new.roles[..keep] != cur.roles[..keep] { return false; }
+        let guarded: Vec<RoleId> = cur.roles[..keep].iter().map(|r| r.id).collect();
+        let pairs = |l: &Layout| { let mut v: Vec<([u8; 32], RoleId)> = l.assigned.iter().flat_map(|(m, rs)| rs.iter().filter(|r| guarded.contains(r)).map(move |r| (m.0, *r))).collect(); v.sort(); v.dedup(); v };
+        if pairs(cur) != pairs(new) { return false; }
+        // Nobody hands out permissions they don't have.
+        if new.roles.iter().any(|r| r.perms & !p != 0 && !cur.roles.contains(r)) { return false; }
+        if (new.roles != cur.roles || new.assigned != cur.assigned || new.post_roles != cur.post_roles) && p & perm::MANAGE_ROLES == 0 { return false; }
+        if (new.categories != cur.categories || new.channels != cur.channels) && p & perm::MANAGE_CHANNELS == 0 { return false; }
+        if new.banned != cur.banned {
+            if p & perm::BAN == 0 { return false; }
+            // Not the owner, nor anyone ranked at or above me (unbanning is fine).
+            if new.banned.iter().filter(|b| !cur.banned.contains(b)).any(|b| b == owner || cur.top_rank(b) <= top) { return false; }
+        }
+        true
+    }
     pub fn create(me: &Identity, my_name: &str, my_onion: &str, name: &str, icon: Option<Vec<u8>>) -> Result<ServerFile> {
         let mut key = [0u8; 32];
         OsRng.fill_bytes(&mut key);
@@ -247,7 +633,7 @@ impl ServerFile {
         };
         meta.sane()?;
         meta.sig = me.sign(&meta.signing_bytes());
-        let mut f = ServerFile { key, meta, tickets: vec![], messages: vec![] };
+        let mut f = ServerFile { key, meta, tickets: vec![], messages: vec![], layout: None, bulletin: None };
         let t = f.ticket(me, my_name, my_onion, 0, false);
         f.merge_tickets(vec![t]);
         Ok(f)
@@ -256,15 +642,38 @@ impl ServerFile {
 
     /// Current members: latest ticket per person, not left, not banned, first 5 by join time.
     pub fn members(&self) -> Vec<Member> {
-        let mut v: Vec<&MemberTicket> = self.tickets.iter().filter(|t| !t.left && !self.meta.banned.contains(&t.member.id)).collect();
+        let mut v: Vec<&MemberTicket> = self.tickets.iter().filter(|t| !t.left && !self.is_banned(&t.member.id)).collect();
         v.sort_by(|a, b| (a.member.id != self.meta.owner).cmp(&(b.member.id != self.meta.owner)).then(a.joined_at.cmp(&b.joined_at)).then(a.member.id.0.cmp(&b.member.id.0)));
-        v.into_iter().take(MAX_MEMBERS).map(|t| t.member.clone()).collect()
+        let cap = if self.is_community() { usize::MAX } else { MAX_MEMBERS };
+        v.into_iter().take(cap).map(|t| t.member.clone()).collect()
+    }
+    pub fn is_community(&self) -> bool { is_community(&self.meta.name) }
+    /// The thread channel a message id started, if `ch` is one of this server's threads.
+    pub fn thread_of(&self, ch: &ChannelId) -> Option<&ServerMsg> {
+        let forums: Vec<ChannelId> = self.channels().iter().filter(|c| is_thread_channel(&c.name)).map(|c| c.id).collect();
+        self.messages.iter().find(|m| forums.contains(&m.channel) && thread_channel(&m.id) == *ch)
+    }
+    /// Can `author` post in channel `ch`? Communities: in normal channels only the owner and roles
+    /// with "Post in announcement channels"; anyone in thread channels (= start a thread) and threads.
+    /// A channel limited to some roles: those roles, admins and the owner.
+    pub fn may_post(&self, author: &PublicId, ch: &ChannelId) -> bool {
+        let chans = self.channels();
+        let Some(c) = chans.iter().find(|c| &c.id == ch) else { return self.thread_of(ch).is_some() };
+        let p = self.perms_of(author);
+        if let Some((_, only)) = self.layout.as_ref().and_then(|l| l.post_roles.iter().find(|(x, _)| x == ch)) {
+            if !only.is_empty() {
+                let mine = self.layout().roles_of(author);
+                return p & perm::ADMIN != 0 || only.iter().any(|r| mine.contains(r));
+            }
+        }
+        // Voice channels: anyone (unless limited to some roles, above).
+        is_voice_channel(&c.name) || !self.is_community() || is_thread_channel(&c.name) || p & perm::POST != 0
     }
     pub fn is_member(&self, id: &PublicId) -> bool { self.members().iter().any(|m| &m.id == id) }
     pub fn member(&self, id: &PublicId) -> Option<Member> { self.members().into_iter().find(|m| &m.id == id) }
     pub fn ticket_of(&self, id: &PublicId) -> Option<&MemberTicket> { self.tickets.iter().find(|t| &t.member.id == id) }
     /// Would `id` get a seat if they joined now?
-    pub fn has_room_for(&self, id: &PublicId) -> bool { self.is_member(id) || self.members().len() < MAX_MEMBERS }
+    pub fn has_room_for(&self, id: &PublicId) -> bool { self.is_community() || self.is_member(id) || self.members().len() < MAX_MEMBERS }
 
     /// A new ticket for me (join, update, or leave). `now` = join time if this is my first.
     pub fn ticket(&self, me: &Identity, name: &str, onion: &str, now: u64, left: bool) -> MemberTicket {
@@ -305,12 +714,20 @@ impl ServerFile {
 
     /// Add messages (verified, deduped, from people who have a ticket and aren't banned),
     /// keep the newest 100 per channel. Returns the new ones.
-    pub fn merge(&mut self, msgs: Vec<ServerMsg>) -> Vec<ServerMsg> {
+    pub fn merge(&mut self, msgs: Vec<ServerMsg>) -> Vec<ServerMsg> { self.merge_with(msgs, false) }
+    /// Messages the host vouches for (its bulletin, or sent by the host itself): a banned person's
+    /// posts from before the ban are kept, like Discord (the host can still delete them). Nothing new
+    /// gets in that way: a banned person can't reach anyone, the host included.
+    pub fn merge_from_host(&mut self, msgs: Vec<ServerMsg>) -> Vec<ServerMsg> { self.merge_with(msgs, true) }
+    fn merge_with(&mut self, mut msgs: Vec<ServerMsg>, vouched: bool) -> Vec<ServerMsg> {
         let mut fresh = vec![];
+        let known: Vec<ChannelId> = self.channels().iter().map(|c| c.id).collect();
+        msgs.sort_by_key(|m| !known.contains(&m.channel)); // thread starters before their replies
         for m in msgs {
             if self.messages.iter().any(|x| x.id == m.id) { continue; }
-            if !self.meta.channels.iter().any(|c| c.id == m.channel) { continue; }
-            if self.ticket_of(&m.author).is_none() || self.meta.banned.contains(&m.author) || m.verify().is_err() { continue; }
+            if !self.may_post(&m.author, &m.channel) { continue; }
+            // Communities have too many members to always know everyone's ticket: a valid signature is enough there.
+            if (self.ticket_of(&m.author).is_none() && !self.is_community()) || (self.is_banned(&m.author) && !vouched) || m.verify().is_err() { continue; }
             fresh.push(m.clone());
             self.messages.push(m);
         }
@@ -319,24 +736,35 @@ impl ServerFile {
     }
     pub fn trim(&mut self) {
         self.messages.sort_by(|a, b| a.sent_at.cmp(&b.sent_at).then(a.id.cmp(&b.id)));
-        let chans: Vec<ChannelId> = self.meta.channels.iter().map(|c| c.id).collect();
-        self.messages.retain(|m| chans.contains(&m.channel));
-        for c in chans {
-            let n = self.messages.iter().filter(|m| m.channel == c).count();
-            if n > KEEP_PER_CHANNEL {
-                let mut drop = n - KEEP_PER_CHANNEL;
-                self.messages.retain(|m| if m.channel == c && drop > 0 { drop -= 1; false } else { true });
+        let all = self.channels();
+        let forums: Vec<ChannelId> = all.iter().filter(|c| is_thread_channel(&c.name)).map(|c| c.id).collect();
+        let mut chans: Vec<(ChannelId, usize)> = all.iter().map(|c| (c.id, if forums.contains(&c.id) { KEEP_THREADS } else { KEEP_PER_CHANNEL })).collect();
+        // Threads of the forum channels count as channels too (while their starter is kept).
+        let threads: Vec<ChannelId> = self.messages.iter().filter(|m| forums.contains(&m.channel)).map(|m| thread_channel(&m.id)).collect();
+        chans.extend(threads.into_iter().map(|t| (t, KEEP_PER_CHANNEL)));
+        for (c, keep) in &chans {
+            let n = self.messages.iter().filter(|m| m.channel == *c).count();
+            if n > *keep {
+                let mut drop = n - keep;
+                self.messages.retain(|m| if m.channel == *c && drop > 0 { drop -= 1; false } else { true });
             }
         }
+        // Replies whose thread starter is gone go too.
+        let alive: std::collections::HashSet<ChannelId> = all.iter().map(|c| c.id)
+            .chain(self.messages.iter().filter(|m| forums.contains(&m.channel)).map(|m| thread_channel(&m.id))).collect();
+        self.messages.retain(|m| alive.contains(&m.channel));
     }
     pub fn channel_msgs(&self, c: ChannelId) -> Vec<ServerMsg> { self.messages.iter().filter(|m| m.channel == c).cloned().collect() }
 
     // ---- export / import ----
     fn raw(&self, with_history: bool) -> Vec<u8> {
-        let f = ServerFile { key: self.key, meta: self.meta.clone(), tickets: self.tickets.clone(), messages: if with_history { self.messages.clone() } else { vec![] } };
-        postcard::to_allocvec(&f).unwrap()
+        let f = ServerFile { key: self.key, meta: self.meta.clone(), tickets: self.tickets.clone(), messages: if with_history { self.messages.clone() } else { vec![] }, layout: None, bulletin: None };
+        let mut b = postcard::to_allocvec(&f).unwrap();
+        // After the file (older versions ignore it): the layout and the bulletin link.
+        b.extend(postcard::to_allocvec(&(&self.layout, &self.bulletin)).unwrap());
+        b
     }
-    /// `.reaperserver` file: magic + optional passphrase layer.
+    /// `.anarchiaserver` file (older `.reaperserver` ones are the same format): magic + optional passphrase layer.
     pub fn export_file(&self, passphrase: Option<&str>) -> Vec<u8> {
         let raw = self.raw(true);
         let mut out = FILE_MAGIC.to_vec();
@@ -361,21 +789,25 @@ impl ServerFile {
         let raw = self.raw(with_history);
         match passphrase { None => format!("{STR_PLAIN}{}", B64.encode(raw)), Some(p) => format!("{STR_ENC}{}", B64.encode(seal_pass(p, &raw))) }
     }
-    pub fn string_needs_passphrase(s: &str) -> bool { s.trim().starts_with(STR_ENC) }
+    pub fn string_needs_passphrase(s: &str) -> bool { s.trim().starts_with(STR_ENC) || s.trim().starts_with(OLD_STR_ENC) }
     pub fn import_string(s: &str, passphrase: Option<&str>) -> Result<ServerFile> {
         let s = s.trim();
-        let raw = if let Some(b) = s.strip_prefix(STR_ENC) {
+        let raw = if let Some(b) = s.strip_prefix(STR_ENC).or_else(|| s.strip_prefix(OLD_STR_ENC)) {
             let d = B64.decode(b).map_err(|_| Error::FriendString("bad encoding"))?;
             open_pass(passphrase.ok_or(Error::FriendString("passphrase required"))?, &d)?
-        } else if let Some(b) = s.strip_prefix(STR_PLAIN) {
+        } else if let Some(b) = s.strip_prefix(STR_PLAIN).or_else(|| s.strip_prefix(OLD_STR_PLAIN)) {
             B64.decode(b).map_err(|_| Error::FriendString("bad encoding"))?
         } else { return Err(Error::FriendString("not an Anarchia server string")); };
         Self::from_raw(&raw)
     }
     fn from_raw(raw: &[u8]) -> Result<ServerFile> {
-        let mut f: ServerFile = postcard::from_bytes(raw).map_err(|_| Error::FriendString("corrupt server file"))?;
+        let (mut f, rest): (ServerFile, &[u8]) = postcard::take_from_bytes(raw).map_err(|_| Error::FriendString("corrupt server file"))?;
         f.meta.verify().map_err(|_| Error::FriendString("server file signature is invalid"))?;
         f.meta.sane()?;
+        if let Ok((layout, bulletin)) = postcard::from_bytes::<(Option<Layout>, Option<(crate::mailbox::Endpoint, [u8; 32], Vec<u8>)>)>(rest) {
+            if let Some(l) = layout { if f.accept_layout(&l) { f.layout = Some(l); } }
+            f.bulletin = bulletin.filter(|(ep, k, sig)| verify_bulletin_link(&f.meta.owner, &f.meta.server, ep, k, sig));
+        }
         let tickets = std::mem::take(&mut f.tickets);
         f.merge_tickets(tickets);
         let msgs = std::mem::take(&mut f.messages);
@@ -414,6 +846,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn roles_only_change_what_they_are_allowed_to() {
+        let owner = Identity::generate();
+        let (admin, mod_, user) = (Identity::generate(), Identity::generate(), Identity::generate());
+        let mut f = ServerFile::create(&owner, "O", "o.onion", "S", None).unwrap();
+        let l = f.edit_layout(&owner, |l| {
+            l.roles = vec![Role { id: [1; 8], name: "Admin".into(), color: [0; 3], perms: perm::ADMIN }, Role { id: [2; 8], name: "Mod".into(), color: [0; 3], perms: perm::BAN | perm::MANAGE_CHANNELS }];
+            l.assigned = vec![(admin.public(), vec![[1; 8]]), (mod_.public(), vec![[2; 8]])];
+        }).unwrap();
+        assert!(f.accept_layout(&l)); f.layout = Some(l);
+        assert_eq!(f.perms_of(&admin.public()), perm::ALL);
+        // A mod can make categories and ban plain users, but not ban the admin or touch roles.
+        let ok = f.edit_layout(&mod_, |l| { l.categories.push(Category { id: [3; 8], name: "Personal".into(), channels: vec![] }); l.banned.push(user.public()); }).unwrap();
+        assert!(f.accept_layout(&ok));
+        assert!(f.edit_layout(&mod_, |l| l.banned.push(admin.public())).is_err());
+        assert!(f.edit_layout(&mod_, |l| l.roles[1].perms = perm::ALL).is_err());
+        assert!(f.edit_layout(&user, |l| l.categories.clear()).is_err());
+        // The admin can't change the admin role itself, but can change the one below.
+        assert!(f.edit_layout(&admin, |l| l.roles[0].name = "Boss".into()).is_err());
+        assert!(f.edit_layout(&admin, |l| l.roles[1].perms |= perm::MANAGE_MESSAGES).is_ok());
+        // A forged editor field doesn't verify.
+        let mut fake = ok.clone(); fake.editor = owner.public(); fake.version += 5;
+        assert!(!f.accept_layout(&fake));
+        f.layout = Some(ok);
+        assert!(f.is_banned(&user.public()) && !f.is_member(&user.public()));
+        // Exports carry the layout (the owner's countersigned copy: a newcomer can't check a
+        // moderator's signature against versions it never saw).
+        let cs = f.edit_layout(&owner, |_| {}).unwrap(); f.layout = Some(cs);
+        let g = ServerFile::import_string(&f.export_string(None, false), None).unwrap();
+        assert_eq!(g.layout().categories.len(), 1);
+        // A voice channel limited to a role: no call for people without it.
+        let vc = Channel { id: [5; 8], name: format!("{VOICE_PREFIX}staff") };
+        let lim = f.edit_layout(&owner, |l| { l.channels.push(vc.clone()); l.post_roles.push((vc.id, vec![[2; 8]])); }).unwrap();
+        let mut g2 = f.clone(); g2.layout = Some(lim);
+        assert!(g2.may_post(&mod_.public(), &vc.id) && !g2.may_post(&Identity::generate().public(), &vc.id));
+        // Invites made before the rename still work.
+        let old = f.export_string(None, false).replacen("anarchia-srv1:", "reaper-srv1:", 1);
+        assert!(old.starts_with("reaper-srv1:") && ServerFile::import_string(&old, None).is_ok());
+    }
+
+    #[test]
+    fn twenty_members_then_full() {
+        let owner = Identity::generate();
+        let mut f = ServerFile::create(&owner, "Owner", "o.onion", "Big", None).unwrap();
+        let people: Vec<Identity> = (0..MAX_MEMBERS).map(|_| Identity::generate()).collect();
+        for (i, p) in people.iter().enumerate() {
+            let room = f.has_room_for(&p.public());
+            let t = f.ticket(p, &format!("p{i}"), "x.onion", 10 + i as u64, false);
+            f.merge_tickets(vec![t]);
+            assert_eq!(room, i + 1 < MAX_MEMBERS, "member {} of {MAX_MEMBERS}", i + 2);
+        }
+        assert_eq!(f.members().len(), MAX_MEMBERS);
+        assert!(!f.has_room_for(&Identity::generate().public()), "full at {MAX_MEMBERS}");
+    }
+
+    #[test]
     fn rekey_reaches_members_but_not_the_banned() {
         let owner = Identity::generate();
         let (amy, bob) = (Identity::generate(), Identity::generate());
@@ -437,21 +924,21 @@ mod tests {
     fn join_cap_leave_ban() {
         let owner = Identity::generate();
         let mut f = ServerFile::create(&owner, "Own", "own.onion", "Club", None).unwrap();
-        let ids: Vec<Identity> = (0..5).map(|_| Identity::generate()).collect();
+        let ids: Vec<Identity> = (0..MAX_MEMBERS).map(|_| Identity::generate()).collect();
         // Everyone joins "at once" from the same copy: tickets merge without conflict.
         let tickets: Vec<MemberTicket> = ids.iter().enumerate().map(|(i, id)| f.ticket(id, &format!("m{i}"), "x.onion", 100 + i as u64, false)).collect();
         f.merge_tickets(tickets.clone());
         let members = f.members();
-        assert_eq!(members.len(), 5, "cap");
+        assert_eq!(members.len(), MAX_MEMBERS, "cap");
         assert_eq!(members[0].id, owner.public());
-        assert!(!f.is_member(&ids[4].public()), "latest joiner is the one left out");
+        assert!(!f.is_member(&ids[MAX_MEMBERS - 1].public()), "latest joiner is the one left out");
         // Forged ticket (someone else's id) is ignored.
         let mut forged = tickets[0].clone(); forged.seq = 99; forged.left = true;
         assert!(!f.merge_tickets(vec![forged]));
         // Leave frees a seat.
         let leave = f.ticket(&ids[0], "m0", "x.onion", 200, true);
         f.merge_tickets(vec![leave]);
-        assert!(f.is_member(&ids[4].public()));
+        assert!(f.is_member(&ids[MAX_MEMBERS - 1].public()));
         // Only the owner edits settings; owner bans.
         assert!(f.edit(&ids[1], |m| m.name = "Hijack".into()).is_err());
         let m = f.edit(&owner, |m| m.banned.push(ids[1].public())).unwrap();
@@ -491,5 +978,252 @@ mod tests {
         assert!(h.open(&pkt).is_ok());
         let other = ServerFile::create(&owner, "Own", "o", "Other", None).unwrap();
         assert!(other.open(&pkt).is_err(), "other server's key can't open it");
+    }
+}
+
+// ---------------- locked threads ----------------
+
+/// How a thread is locked (from its starter's body).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ThreadLock {
+    Open,
+    /// Needs a key (passphrase): the opening post and replies are encrypted; the title is visible.
+    Key { salt: [u8; 16] },
+    /// Only the starter's friends see it at all; never goes through anyone's cloud.
+    Friends,
+}
+const LOCK_KEY: &str = "\u{2063}🔒k:";
+const LOCK_FRIENDS: &str = "\u{2063}👥f";
+const LOCKED_REPLY: &str = "\u{2063}🔒:";
+/// The key for a key-locked thread, from its passphrase.
+pub fn thread_key(pass: &str, salt: &[u8; 16]) -> [u8; 32] { kdf(pass.trim(), &[b"anarchia-thread".as_slice(), salt].concat()) }
+pub fn thread_lock(starter_body: &str) -> ThreadLock {
+    for l in starter_body.lines().skip(1) {
+        if let Some(b) = l.strip_prefix(LOCK_KEY) {
+            if let Some(d) = B64.decode(b.trim()).ok().filter(|d| d.len() > 16) { return ThreadLock::Key { salt: d[..16].try_into().unwrap() }; }
+        }
+        if l.starts_with(LOCK_FRIENDS) { return ThreadLock::Friends; }
+    }
+    ThreadLock::Open
+}
+/// Starter body of a key-locked thread: the title in the clear, the opening post encrypted.
+pub fn locked_starter(title: &str, opening: &str, pass: &str) -> String {
+    let mut salt = [0u8; 16];
+    OsRng.fill_bytes(&mut salt);
+    let key = thread_key(pass, &salt);
+    let sealed = seal_blob(&key, format!("anarchia-thread-ok\n{opening}").as_bytes());
+    format!("{title}\n{LOCK_KEY}{}", B64.encode([&salt[..], &sealed].concat()))
+}
+pub fn friends_starter(title: &str, opening: &str) -> String {
+    if opening.trim().is_empty() { format!("{title}\n{LOCK_FRIENDS}") } else { format!("{title}\n{LOCK_FRIENDS}\n{opening}") }
+}
+/// Does `key` open this key-locked starter? Returns the opening post.
+pub fn open_locked_starter(starter_body: &str, key: &[u8; 32]) -> Option<String> {
+    let b = starter_body.lines().skip(1).find_map(|l| l.strip_prefix(LOCK_KEY))?;
+    let d = B64.decode(b.trim()).ok()?;
+    let pt = String::from_utf8(open_blob(key, d.get(16..)?)?).ok()?;
+    pt.strip_prefix("anarchia-thread-ok\n").map(String::from)
+}
+pub fn seal_locked_reply(key: &[u8; 32], text: &str) -> String { format!("{LOCKED_REPLY}{}", B64.encode(seal_blob(key, text.as_bytes()))) }
+pub fn open_locked_reply(key: &[u8; 32], body: &str) -> Option<String> {
+    let d = B64.decode(body.trim().strip_prefix(LOCKED_REPLY)?.trim()).ok()?;
+    String::from_utf8(open_blob(key, &d)?).ok()
+}
+pub fn is_locked_reply(body: &str) -> bool { body.trim_start().starts_with(LOCKED_REPLY) }
+/// Text to show for a starter (title, plus the opening post if it's readable), without lock markers.
+pub fn starter_text(body: &str, key: Option<&[u8; 32]>) -> String {
+    let title = body.lines().next().unwrap_or("").to_string();
+    match thread_lock(body) {
+        ThreadLock::Open => body.to_string(),
+        ThreadLock::Friends => body.lines().filter(|l| !l.starts_with(LOCK_FRIENDS)).collect::<Vec<_>>().join("\n"),
+        ThreadLock::Key { .. } => match key.and_then(|k| open_locked_starter(body, k)) {
+            Some(o) if !o.trim().is_empty() => format!("{title}\n{o}"),
+            Some(_) => title,
+            None => title,
+        },
+    }
+}
+
+impl ServerFile {
+    /// The lock of the thread a message belongs to (its starter's), if it's in a thread.
+    pub fn lock_of(&self, m: &ServerMsg) -> ThreadLock {
+        let chans = self.channels();
+        if chans.iter().any(|c| c.id == m.channel && is_thread_channel(&c.name)) { return thread_lock(&m.body); }
+        self.thread_of(&m.channel).map_or(ThreadLock::Open, |s| thread_lock(&s.body))
+    }
+    /// Must this message stay off every cloud (bulletin, member files)? Friends-only threads
+    /// entirely, and the replies of key-locked threads (their starter, with only the title in the
+    /// clear, may be listed).
+    pub fn p2p_only(&self, m: &ServerMsg) -> bool {
+        match self.lock_of(m) {
+            ThreadLock::Open => false,
+            ThreadLock::Friends => true,
+            ThreadLock::Key { .. } => self.thread_of(&m.channel).is_some(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+    #[test]
+    fn key_locked_threads_need_the_key() {
+        let body = locked_starter("Secret plans", "the opening post", "hunter2");
+        let ThreadLock::Key { salt } = thread_lock(&body) else { panic!() };
+        assert!(!body.contains("opening"));
+        assert_eq!(open_locked_starter(&body, &thread_key("hunter2", &salt)).as_deref(), Some("the opening post"));
+        assert_eq!(open_locked_starter(&body, &thread_key("wrong", &salt)), None);
+        let k = thread_key("hunter2", &salt);
+        let r = seal_locked_reply(&k, "a reply");
+        assert!(is_locked_reply(&r) && !r.contains("reply"));
+        assert_eq!(open_locked_reply(&k, &r).as_deref(), Some("a reply"));
+        assert_eq!(starter_text(&body, None), "Secret plans");
+        assert_eq!(thread_lock(&friends_starter("Hi", "x")), ThreadLock::Friends);
+        assert_eq!(starter_text(&friends_starter("Hi", "x"), None), "Hi\nx");
+    }
+}
+
+// ---------------- replies and edits (server messages) ----------------
+// Both are ordinary signed messages with a marker line, so they travel and sync like any other
+// message (and stay encrypted inside key-locked threads).
+const REPLY_MARK: &str = "\u{2063}↩";
+const EDIT_MARK: &str = "\u{2063}✏";
+/// Body of a reply to message `to`.
+pub fn reply_body(to: &[u8; 16], text: &str) -> String { format!("{REPLY_MARK}{}\n{text}", B64.encode(to)) }
+/// (replied-to message, the text without the marker).
+pub fn split_reply(body: &str) -> (Option<[u8; 16]>, String) {
+    let mut lines = body.splitn(2, '\n');
+    let first = lines.next().unwrap_or("");
+    match first.strip_prefix(REPLY_MARK).and_then(|b| B64.decode(b.trim()).ok()).and_then(|d| <[u8; 16]>::try_from(d.as_slice()).ok()) {
+        Some(id) => (Some(id), lines.next().unwrap_or("").to_string()),
+        None => (None, body.to_string()),
+    }
+}
+/// Body of an edit of my message `of`.
+pub fn edit_body(of: &[u8; 16], text: &str) -> String { format!("{EDIT_MARK}{}\n{text}", B64.encode(of)) }
+pub fn parse_edit(body: &str) -> Option<([u8; 16], String)> {
+    let mut lines = body.splitn(2, '\n');
+    let id = lines.next()?.strip_prefix(EDIT_MARK).and_then(|b| B64.decode(b.trim()).ok()).and_then(|d| <[u8; 16]>::try_from(d.as_slice()).ok())?;
+    Some((id, lines.next().unwrap_or("").to_string()))
+}
+/// Apply edits (an author's own, newest wins) and drop the edit messages themselves.
+/// Returns the messages and the ids that were edited.
+pub fn apply_edits(msgs: Vec<ServerMsg>) -> (Vec<ServerMsg>, std::collections::HashSet<[u8; 16]>) {
+    let mut edits: std::collections::HashMap<[u8; 16], (u64, PublicId, String)> = Default::default();
+    for m in &msgs {
+        if let Some((of, text)) = parse_edit(&m.body) {
+            let e = edits.entry(of).or_insert((0, m.author, String::new()));
+            if m.sent_at >= e.0 && e.1 == m.author { *e = (m.sent_at, m.author, text); }
+        }
+    }
+    let mut edited = std::collections::HashSet::new();
+    let out = msgs.into_iter().filter(|m| parse_edit(&m.body).is_none()).map(|mut m| {
+        if let Some((_, who, text)) = edits.get(&m.id) {
+            if *who == m.author && !text.trim().is_empty() {
+                let (to, _) = split_reply(&m.body);
+                m.body = match to { Some(t) => reply_body(&t, text), None => text.clone() };
+                edited.insert(m.id);
+            }
+        }
+        m
+    }).collect();
+    (out, edited)
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+    #[test]
+    fn replies_and_edits() {
+        let (a, b) = (Identity::generate(), Identity::generate());
+        let ch = [1u8; 8];
+        let m1 = ServerMsg::new(&a, "A", ch, "hello", 1);
+        let r = ServerMsg::new(&b, "B", ch, &reply_body(&m1.id, "hi back"), 2);
+        assert_eq!(split_reply(&r.body), (Some(m1.id), "hi back".to_string()));
+        let e = ServerMsg::new(&a, "A", ch, &edit_body(&m1.id, "hello there"), 3);
+        let forged = ServerMsg::new(&b, "B", ch, &edit_body(&m1.id, "pwned"), 4);
+        let (out, edited) = apply_edits(vec![m1.clone(), r, e, forged]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].body, "hello there", "only the author's own edit counts");
+        assert!(edited.contains(&m1.id));
+    }
+}
+
+// ---------------- compact invite (fits in a QR code) ----------------
+
+/// A server invite small enough for a QR code: the key, the host's signed member entry and where
+/// the host's bulletin is. The joiner reads the rest (settings, icon, channels, members) from the
+/// bulletin, then connects to the host.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct QrInvite {
+    pub server: ServerId,
+    pub owner: PublicId,
+    pub key: [u8; 32],
+    pub host: MemberTicket,
+    pub bulletin: (crate::mailbox::Endpoint, [u8; 32], Vec<u8>),
+}
+const QR_PREFIX: &str = "anarchia-srvqr1:";
+impl QrInvite {
+    pub fn encode(&self) -> String { format!("{QR_PREFIX}{}", B64.encode(postcard::to_allocvec(self).unwrap())) }
+    pub fn is(s: &str) -> bool { s.trim().starts_with(QR_PREFIX) }
+    pub fn decode(s: &str) -> Result<QrInvite> {
+        let b = B64.decode(s.trim().strip_prefix(QR_PREFIX).ok_or(Error::FriendString("not an Anarchia server QR"))?.trim()).map_err(|_| Error::FriendString("bad encoding"))?;
+        let q: QrInvite = postcard::from_bytes(&b).map_err(|_| Error::FriendString("corrupt server QR"))?;
+        let (ep, k, sig) = &q.bulletin;
+        if !verify_bulletin_link(&q.owner, &q.server, ep, k, sig) { return Err(Error::FriendString("this server QR isn't signed by its host")); }
+        if q.host.member.id != q.owner || q.host.server != q.server || q.host.verify().is_err() { return Err(Error::FriendString("this server QR is damaged")); }
+        Ok(q)
+    }
+}
+impl ServerFile {
+    /// The QR invite for this server (needs the bulletin link, and the host's member entry).
+    pub fn qr_invite(&self) -> Option<QrInvite> {
+        Some(QrInvite { server: self.id(), owner: self.meta.owner, key: self.key, host: self.ticket_of(&self.meta.owner)?.clone(), bulletin: self.bulletin.clone()? })
+    }
+    /// Build the server from a QR invite and the host's bulletin.
+    pub fn from_qr(q: &QrInvite, bulletin: &[u8]) -> Result<ServerFile> {
+        let (b, extra) = BulletinFile::open_with_extra(&q.bulletin.1, bulletin, &q.server, &q.owner).ok_or(Error::FriendString("couldn't read the server's bulletin"))?;
+        b.meta.sane()?;
+        let mut f = ServerFile { key: q.key, meta: b.meta, tickets: vec![], messages: vec![], layout: None, bulletin: Some(q.bulletin.clone()) };
+        if let Some(l) = extra.layout { if f.accept_layout(&l) { f.layout = Some(l); } }
+        let mut ts = extra.tickets; ts.push(q.host.clone());
+        f.merge_tickets(ts);
+        f.merge_from_host(extra.msgs);
+        Ok(f)
+    }
+}
+
+/// A server invite shown as a card in chat (name, icon, member count, Join). `code` is the
+/// `QrInvite` text; the name/icon are just for show: joining checks everything against the host.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct InviteCard { pub name: String, pub icon: Option<Vec<u8>>, pub members: u32, pub code: String }
+const CARD_PREFIX: &str = "anarchia-invite1:";
+impl InviteCard {
+    pub fn encode(&self) -> String { format!("{CARD_PREFIX}{}", B64.encode(postcard::to_allocvec(self).unwrap())) }
+    /// The invite card in a message, if it has one.
+    pub fn find(body: &str) -> Option<InviteCard> {
+        body.lines().find_map(|l| l.trim().strip_prefix(CARD_PREFIX).and_then(|b| B64.decode(b.trim()).ok()).and_then(|d| postcard::from_bytes::<InviteCard>(&d).ok()))
+            .filter(|c| QrInvite::is(&c.code) && c.name.chars().count() <= 80 && c.icon.as_ref().map_or(true, |i| i.len() <= 64 * 1024))
+    }
+    pub fn server(&self) -> Option<ServerId> { QrInvite::decode(&self.code).ok().map(|q| q.server) }
+}
+
+#[cfg(test)]
+mod invite_tests {
+    use super::*;
+    #[test]
+    fn invite_cards_round_trip() {
+        let owner = Identity::generate();
+        let mut f = ServerFile::create(&owner, "Host", "h.onion", "Cards", None).unwrap();
+        let ep = crate::mailbox::Endpoint { provider: "gdrive".into(), locator: "FILEid_1234567890".into() };
+        let k = [3u8; 32];
+        f.bulletin = Some((ep.clone(), k, sign_bulletin_link(&owner, &f.id(), &ep, &k)));
+        let code = f.qr_invite().unwrap().encode();
+        assert_eq!(QrInvite::decode(&code).unwrap().server, f.id());
+        let card = InviteCard { name: "Cards".into(), icon: None, members: 3, code };
+        let msg = format!("join us!\n{}", card.encode());
+        assert_eq!(InviteCard::find(&msg), Some(card.clone()));
+        assert_eq!(card.server(), Some(f.id()));
+        assert!(InviteCard::find("anarchia-invite1:garbage").is_none());
     }
 }

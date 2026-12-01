@@ -203,6 +203,147 @@ pub struct State {
     /// v3 additions. NOT part of the v2 layout above: saved right after it (see `Ext`).
     #[serde(skip)]
     pub ext: Ext,
+    /// Added after `Ext` (saved right after it).
+    #[serde(skip)]
+    pub ext4: Ext4,
+    /// Added after `Ext4`.
+    #[serde(skip)]
+    pub ext5: Ext5,
+    /// Added after `Ext5`.
+    #[serde(skip)]
+    pub ext6: Ext6,
+    /// Added after `Ext6`: the open-ended section (key -> value).
+    #[serde(skip)]
+    pub ext7: Ext7,
+}
+
+/// Something for my inbox: a reply in a thread I started or wrote in, or a message that pings me.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct InboxItem {
+    pub server: ServerId,
+    pub channel: ChannelId,
+    pub msg: [u8; 16],
+    pub author: PublicId,
+    pub name: String,
+    pub snippet: String,
+    pub at: u64,
+    pub ping: bool,
+    pub read: bool,
+}
+
+/// Fifth and last appended section: named values (key -> postcard bytes). New settings go here
+/// under a new key, so the file layout never has to change again.
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct Ext7 { pub kv: HashMap<String, Vec<u8>> }
+impl Ext7 {
+    pub fn get<T: serde::de::DeserializeOwned>(&self, k: &str) -> Option<T> { self.kv.get(k).and_then(|b| postcard::from_bytes(b).ok()) }
+    pub fn set<T: Serialize>(&mut self, k: &str, v: &T) { if let Ok(b) = postcard::to_allocvec(v) { self.kv.insert(k.to_string(), b); } }
+}
+
+/// Fourth appended section: server roles/categories, attachments and transfer speed limits.
+/// FROZEN: never add, remove or reorder fields (a reader can't skip a missing field, so an older
+/// file would fail to load and this whole section would be lost). New things go in `Ext7`.
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct Ext6 {
+    /// Each server's layout (roles, categories...). Filled from `ServerFile::layout` when saving.
+    pub layouts: HashMap<ServerId, reaper_core::server::Layout>,
+    /// Attachment speed limits in KB/s (0 = unlimited).
+    pub up_kbps: u32,
+    pub down_kbps: u32,
+    /// Server attachments I posted that stay on this device: id -> (server, file, attachment).
+    pub local_atts: HashMap<[u8; 16], (ServerId, std::path::PathBuf, reaper_core::server::ServerAtt)>,
+    /// Server attachments I downloaded: id -> where.
+    pub got_atts: HashMap<[u8; 16], std::path::PathBuf>,
+    /// Last choice for posting files in servers: through my cloud (true) or from this device.
+    pub attach_cloud: Option<bool>,
+    /// Leave notices (where my member file is) as comments on community bulletins (Google Drive;
+    /// shows my Google account name to the owner). None = on.
+    pub drive_notices: Option<bool>,
+    /// When I last changed my profile picture (versions it for server members).
+    pub my_pic_at: u64,
+    /// Keys of key-locked threads I've unlocked: thread (starter id) -> key.
+    pub thread_keys: HashMap<[u8; 16], [u8; 32]>,
+    /// DM messages that were edited (mine or theirs).
+    pub edited: std::collections::HashSet<[u8; 16]>,
+    /// My name / picture just for one server (else my usual ones). Picture: (when set, bytes).
+    pub server_names: HashMap<ServerId, String>,
+    pub server_pics: HashMap<ServerId, (u64, Vec<u8>)>,
+    /// Thread starters I list in my member file for members who have no cloud file: server -> ids.
+    pub relayed: HashMap<ServerId, Vec<[u8; 16]>>,
+    /// Communities whose bulletin I may comment on (I gave the app access to it with Google's picker).
+    pub notice_ok: std::collections::HashSet<ServerId>,
+}
+
+/// Second appended section (after `Ext`). Same rule: never change it, append another one.
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct Ext4 {
+    /// Friends I switched cloud backup OFF for myself: "back up automatically" leaves them alone.
+    pub backup_opt_out: std::collections::HashSet<PublicId>,
+}
+
+/// Third appended section: community servers and server-member cloud sharing.
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct Ext5 {
+    /// Read the ping mailboxes of server members (None = on).
+    pub member_cloud_check: Option<bool>,
+    /// Keep a ping mailbox in my cloud for server members I can't reach (None = on, once a cloud account is linked).
+    pub member_cloud_share: Option<bool>,
+    /// Known ping mailboxes per server (from the owner's bulletin; the owner collects them).
+    pub mailboxes: HashMap<ServerId, Vec<reaper_core::server::MailboxLink>>,
+    /// My own mailbox per server: its link once shared, and the sealed pings in it (time, entry).
+    pub my_mailbox: HashMap<ServerId, (Option<Endpoint>, Vec<(u64, Vec<u8>)>)>,
+}
+impl Ext5 {
+    pub fn check(&self) -> bool { self.member_cloud_check.unwrap_or(true) }
+    pub fn share(&self) -> bool { self.member_cloud_share.unwrap_or(true) }
+}
+
+/// The appended sections (`Ext`, `Ext4`, `Ext5`) as bytes, written after the v2 `State`.
+pub fn encode_ext(st: &State) -> Result<Vec<u8>, postcard::Error> {
+    let mut b = postcard::to_allocvec(&st.ext)?;
+    b.extend(postcard::to_allocvec(&st.ext4)?);
+    b.extend(postcard::to_allocvec(&st.ext5)?);
+    let mut e6 = st.ext6.clone();
+    e6.layouts = st.servers.iter().filter_map(|s| s.file.layout.clone().map(|l| (s.file.id(), l))).collect();
+    b.extend(postcard::to_allocvec(&e6)?);
+    b.extend(postcard::to_allocvec(&st.ext7)?);
+    Ok(b)
+}
+/// Read the appended sections; anything missing (an older file) stays at its default.
+pub fn decode_ext(st: &mut State, rest: &[u8]) {
+    st.ext = Ext::default();
+    st.ext4 = Ext4::default();
+    st.ext5 = Ext5::default();
+    st.ext6 = Ext6::default();
+    st.ext7 = Ext7::default();
+    if rest.is_empty() { return; }
+    let Ok((ext, rest)) = postcard::take_from_bytes::<Ext>(rest) else { return };
+    st.ext = ext;
+    let Ok((e4, rest)) = postcard::take_from_bytes::<Ext4>(rest) else { return };
+    st.ext4 = e4;
+    let Ok((e5, rest)) = postcard::take_from_bytes::<Ext5>(rest) else { return };
+    st.ext5 = e5;
+    let Ok((e6, rest)) = postcard::take_from_bytes::<Ext6>(rest) else { return };
+    for s in st.servers.iter_mut() { s.file.layout = e6.layouts.get(&s.file.id()).cloned(); }
+    st.ext6 = e6;
+    if let Ok(e7) = postcard::from_bytes::<Ext7>(rest) { st.ext7 = e7; }
+    // Once: the image cache used to be cleared after 30 days by default. Nothing in the local
+    // cache is deleted unless the user turns that on, so the old default goes back to "never".
+    if st.ext7.get::<bool>("cache_kept") != Some(true) {
+        if st.settings.image_cache_days == Some(30) { st.settings.image_cache_days = None; }
+        st.ext7.set("cache_kept", &true);
+    }
+}
+
+#[cfg(test)]
+mod layout_guard {
+    /// `Ext6` is frozen (see its doc). If this fails, a field was added/removed: put it in `Ext7`.
+    #[test]
+    fn ext6_layout_is_frozen() {
+        let b = postcard::to_allocvec(&super::Ext6::default()).unwrap();
+        assert_eq!(b.len(), EXT6_DEFAULT_LEN, "Ext6 changed: old account files would lose this section");
+    }
+    const EXT6_DEFAULT_LEN: usize = 14;
 }
 
 /// Everything added after the v2 file layout. It's written AFTER the v2 `State` in the same
@@ -274,6 +415,10 @@ impl State {
             outbox_ep: None,
             my_onion: String::new(),
             ext: Ext::default(),
+            ext4: Ext4::default(),
+            ext5: Ext5::default(),
+            ext6: Ext6::default(),
+            ext7: Ext7::default(),
         }
     }
 }
@@ -326,6 +471,15 @@ pub struct ServerView {
     pub unread: usize,
     pub mentions: usize,
     pub banned: Vec<PublicId>,
+    /// A group DM (lives in the DM list), not a server.
+    pub is_group: bool,
+    /// Newest message (sorts groups among DMs).
+    pub last_activity: u64,
+    /// Roles, categories, moderator channels and bans.
+    pub layout: reaper_core::server::Layout,
+    /// My permission bits (`perm::*`).
+    pub my_perms: u32,
+    pub is_community: bool,
 }
 
 // ---------------- encrypted file ----------------
@@ -356,11 +510,26 @@ fn derive(pass: &str, salt: &[u8]) -> [u8; 32] {
     k
 }
 
+/// The vault's file in `dir`. It used to be `reaper.vault` (from when the app was called Reaper):
+/// an old one (and its backups) is renamed the first time this is asked.
+pub fn vault_path(dir: &Path) -> std::path::PathBuf {
+    let new = dir.join("anarchia.vault");
+    let old = dir.join("reaper.vault");
+    if !new.exists() && old.exists() && std::fs::rename(&old, &new).is_ok() {
+        for ext in ["v1-backup", "v2-backup"] {
+            let (o, n) = (dir.join(format!("reaper.vault.{ext}")), dir.join(format!("anarchia.vault.{ext}")));
+            if o.exists() && !n.exists() { let _ = std::fs::rename(o, n); }
+        }
+    }
+    if new.exists() { new } else if old.exists() { old } else { new }
+}
+pub fn vault_exists(dir: &Path) -> bool { vault_path(dir).exists() }
+
 impl Vault {
     /// Open (or prepare to create) the vault. `Ok((vault, None))` = first run.
     pub fn open(dir: &Path, pass: &str) -> Result<(Vault, Option<State>), VaultError> {
         std::fs::create_dir_all(dir)?;
-        let path = dir.join("reaper.vault");
+        let path = vault_path(dir);
         if !path.exists() {
             let mut salt = [0u8; 16];
             OsRng.fill_bytes(&mut salt);
@@ -388,7 +557,7 @@ impl Vault {
         } else {
             // v2 layout, then (v3+) the `Ext` section. A file from an older build simply has no Ext.
             let (mut st, rest): (State, &[u8]) = postcard::take_from_bytes(&pt).map_err(|e| VaultError::Corrupt(e.to_string()))?;
-            st.ext = if rest.is_empty() { Ext::default() } else { postcard::from_bytes(rest).unwrap_or_default() };
+            decode_ext(&mut st, rest);
             st
         };
         let vault = Vault { path, salt, key, destroyed: false };
@@ -441,7 +610,7 @@ impl Vault {
     /// while holding the state lock; `write_plain` does the slow part without it.
     pub fn encode(st: &State) -> Result<Vec<u8>, VaultError> {
         let mut pt = postcard::to_allocvec(st).map_err(|e| VaultError::Corrupt(e.to_string()))?;
-        pt.extend(postcard::to_allocvec(&st.ext).map_err(|e| VaultError::Corrupt(e.to_string()))?);
+        pt.extend(encode_ext(st).map_err(|e| VaultError::Corrupt(e.to_string()))?);
         Ok(pt)
     }
 

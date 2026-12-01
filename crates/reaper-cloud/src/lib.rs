@@ -18,6 +18,7 @@
 //! the app. Only the one-time sign-in page is opened in the normal browser.
 pub mod icloud;
 pub mod oauth;
+pub mod picker;
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine};
@@ -62,6 +63,10 @@ pub struct AppKeys {
     pub icloud_api_token: Option<String>,
     /// `production` (default) or `development`.
     pub icloud_environment: Option<String>,
+    /// Google Picker (one click to give the app access to a server's file): a browser API key
+    /// and the Cloud project number. Optional.
+    pub google_api_key: Option<String>,
+    pub google_project_number: Option<String>,
 }
 
 impl AppKeys {
@@ -79,19 +84,24 @@ impl AppKeys {
         if let Some(v) = s("icloud_container") { k.icloud_container = Some(v); }
         if let Some(v) = s("icloud_api_token") { k.icloud_api_token = Some(v); }
         if let Some(v) = s("icloud_environment") { k.icloud_environment = Some(v); }
+        if let Some(v) = s("google_api_key") { k.google_api_key = Some(v); }
+        if let Some(v) = s("google_project_number") { k.google_project_number = Some(v); }
         k
     }
 
     pub fn from_env() -> AppKeys {
-        let get = |k: &str, built: Option<&'static str>| std::env::var(k).ok().filter(|v| !v.trim().is_empty()).or(built.map(String::from)).filter(|v| !v.is_empty());
+        // `ANARCHIA_*` (older builds used `REAPER_*`, still read).
+        let get = |k: &str, built: Option<&'static str>| std::env::var(format!("ANARCHIA_{k}")).or_else(|_| std::env::var(format!("REAPER_{k}"))).ok().filter(|v| !v.trim().is_empty()).or(built.map(String::from)).filter(|v| !v.is_empty());
         AppKeys {
-            google_client_id: get("REAPER_GOOGLE_CLIENT_ID", option_env!("REAPER_GOOGLE_CLIENT_ID")),
-            google_client_secret: get("REAPER_GOOGLE_CLIENT_SECRET", option_env!("REAPER_GOOGLE_CLIENT_SECRET")),
-            microsoft_client_id: get("REAPER_MICROSOFT_CLIENT_ID", option_env!("REAPER_MICROSOFT_CLIENT_ID")),
-            dropbox_app_key: get("REAPER_DROPBOX_APP_KEY", option_env!("REAPER_DROPBOX_APP_KEY")),
-            icloud_container: get("REAPER_ICLOUD_CONTAINER", option_env!("REAPER_ICLOUD_CONTAINER")),
-            icloud_api_token: get("REAPER_ICLOUD_API_TOKEN", option_env!("REAPER_ICLOUD_API_TOKEN")),
-            icloud_environment: get("REAPER_ICLOUD_ENV", option_env!("REAPER_ICLOUD_ENV")),
+            google_client_id: get("GOOGLE_CLIENT_ID", option_env!("ANARCHIA_GOOGLE_CLIENT_ID").or(option_env!("REAPER_GOOGLE_CLIENT_ID"))),
+            google_client_secret: get("GOOGLE_CLIENT_SECRET", option_env!("ANARCHIA_GOOGLE_CLIENT_SECRET").or(option_env!("REAPER_GOOGLE_CLIENT_SECRET"))),
+            microsoft_client_id: get("MICROSOFT_CLIENT_ID", option_env!("ANARCHIA_MICROSOFT_CLIENT_ID").or(option_env!("REAPER_MICROSOFT_CLIENT_ID"))),
+            dropbox_app_key: get("DROPBOX_APP_KEY", option_env!("ANARCHIA_DROPBOX_APP_KEY").or(option_env!("REAPER_DROPBOX_APP_KEY"))),
+            icloud_container: get("ICLOUD_CONTAINER", option_env!("ANARCHIA_ICLOUD_CONTAINER").or(option_env!("REAPER_ICLOUD_CONTAINER"))),
+            icloud_api_token: get("ICLOUD_API_TOKEN", option_env!("ANARCHIA_ICLOUD_API_TOKEN").or(option_env!("REAPER_ICLOUD_API_TOKEN"))),
+            icloud_environment: get("ICLOUD_ENV", option_env!("ANARCHIA_ICLOUD_ENV").or(option_env!("REAPER_ICLOUD_ENV"))),
+            google_api_key: get("GOOGLE_API_KEY", option_env!("ANARCHIA_GOOGLE_API_KEY")),
+            google_project_number: get("GOOGLE_PROJECT_NUMBER", option_env!("ANARCHIA_GOOGLE_PROJECT_NUMBER")),
         }
     }
     /// (client_id, client_secret)
@@ -180,6 +190,12 @@ impl CloudStore {
         Ok(())
     }
 
+    /// A current access token (refreshed first if it's about to expire), e.g. for Google's file picker.
+    pub async fn fresh_token(&self) -> Result<String, BackupError> {
+        let stale = self.secret.lock().unwrap().expires_at <= now() + 120;
+        if stale { self.refresh().await?; }
+        Ok(self.secret.lock().unwrap().access.clone())
+    }
     /// Authenticated request; refreshes the token when it's (nearly) expired or rejected, once.
     async fn call(&self, build: impl Fn() -> HttpRequest + Send + Sync, max: usize) -> Result<HttpResponse, BackupError> {
         if self.secret.lock().unwrap().expires_at <= now() + 60 { self.refresh().await?; }
@@ -240,6 +256,41 @@ impl BackupStore for CloudStore {
                 if r.ok() { Ok(()) } else { Err(fail("upload", &r)) }
             }
         }
+    }
+
+    async fn share_commentable(&self, name: &str) -> Result<Endpoint, BackupError> {
+        if self.p != Provider::GoogleDrive { return self.share(name).await; }
+        let name = checked(name)?;
+        let id = self.file_id(name).ok_or_else(|| BackupError::msg("file not uploaded yet"))?;
+        let url = format!("https://www.googleapis.com/drive/v3/files/{id}/permissions?fields=id");
+        let body = json!({ "role": "commenter", "type": "anyone", "allowFileDiscovery": false }).to_string();
+        let r = self.call(|| HttpRequest::new("POST", url.clone()).header("Content-Type", "application/json").body(body.clone()), MAX_JSON).await?;
+        if !r.ok() { return Err(fail("share", &r)); }
+        Ok(Endpoint { provider: self.p.id().into(), locator: id })
+    }
+    async fn comments(&self, name: &str) -> Result<Vec<(String, String)>, BackupError> {
+        if self.p != Provider::GoogleDrive { return Ok(vec![]); }
+        let Some(id) = self.file_id(checked(name)?) else { return Ok(vec![]) };
+        let url = format!("https://www.googleapis.com/drive/v3/files/{id}/comments?fields=comments(id,content)&pageSize=100");
+        let r = self.call(|| HttpRequest::new("GET", url.clone()), 4 * MAX_JSON).await?;
+        if !r.ok() { return Err(fail("read comments", &r)); }
+        Ok(json_of(&r)["comments"].as_array().map(|a| a.iter().filter_map(|c| Some((c["id"].as_str()?.to_string(), c["content"].as_str()?.to_string()))).collect()).unwrap_or_default())
+    }
+    async fn delete_comment(&self, name: &str, cid: &str) -> Result<(), BackupError> {
+        if self.p != Provider::GoogleDrive { return Ok(()); }
+        let Some(id) = self.file_id(checked(name)?) else { return Ok(()) };
+        if !cid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { return Ok(()); }
+        let url = format!("https://www.googleapis.com/drive/v3/files/{id}/comments/{cid}");
+        let r = self.call(|| HttpRequest::new("DELETE", url.clone()), MAX_JSON).await?;
+        if r.ok() || r.status == 404 { Ok(()) } else { Err(fail("delete comment", &r)) }
+    }
+    async fn comment_on(&self, ep: &Endpoint, text: &str) -> Result<(), BackupError> {
+        if self.p != Provider::GoogleDrive || ep.provider != Provider::GoogleDrive.id() { return Err(BackupError::msg("comments need Google Drive on both sides")); }
+        if !ep.locator.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { return Err(BackupError::msg("bad link")); }
+        let url = format!("https://www.googleapis.com/drive/v3/files/{}/comments?fields=id", ep.locator);
+        let body = json!({ "content": text }).to_string();
+        let r = self.call(|| HttpRequest::new("POST", url.clone()).header("Content-Type", "application/json").body(body.clone()), MAX_JSON).await?;
+        if r.ok() { Ok(()) } else { Err(fail("comment (re-link Google Drive to allow it)", &r)) }
     }
 
     async fn share(&self, name: &str) -> Result<Endpoint, BackupError> {
@@ -389,7 +440,7 @@ pub(crate) mod testutil {
         CloudLink { provider: p.id().into(), account_label: "me".into(), secret: serde_json::to_vec(&s).unwrap() }
     }
     pub fn keys() -> AppKeys {
-        AppKeys { google_client_id: Some("gid".into()), google_client_secret: Some("gsec".into()), microsoft_client_id: Some("mid".into()), dropbox_app_key: Some("dkey".into()),
+        AppKeys { google_api_key: None, google_project_number: None, google_client_id: Some("gid".into()), google_client_secret: Some("gsec".into()), microsoft_client_id: Some("mid".into()), dropbox_app_key: Some("dkey".into()),
             icloud_container: Some("iCloud.com.example.reaper".into()), icloud_api_token: Some("apitok".into()), icloud_environment: None }
     }
 }

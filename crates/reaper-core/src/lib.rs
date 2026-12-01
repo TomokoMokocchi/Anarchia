@@ -1,4 +1,4 @@
-//! Reaper core. Everything here is platform-neutral so desktop, iOS and Android
+//! Anarchia core. Everything here is platform-neutral so desktop, iOS and Android
 //! frontends can share it. Networking (Tor) and media live in other crates.
 pub mod attachments;
 pub mod call;

@@ -1,4 +1,4 @@
-//! Tor transport for Reaper, built on arti (pure-Rust Tor).
+//! Tor transport for Anarchia, built on arti (pure-Rust Tor).
 //!
 //!  * [`TorTransport::start`] bootstraps a `TorClient` (state/cache under the data
 //!    dir) and launches ONE onion service. Its keys live in arti's keystore, so the

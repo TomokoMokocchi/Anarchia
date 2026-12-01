@@ -162,7 +162,7 @@ impl Settings {
             mailbox_enabled: true, mailbox_poll_secs: 60, outbox_retention_days: Some(14), calls_allow_direct: false,
             link_previews: LinkPreviewSettings { send: true, show: true, inline_video: true, autoplay_limit: 0 },
             language: "en".into(), appearance: Appearance::default(), activity_sharing: false, custom_games: vec![],
-            image_cache_days: Some(30), voice: VoiceSettings::default(), screenshare: ScreenShareSettings::default(),
+            image_cache_days: None, voice: VoiceSettings::default(), screenshare: ScreenShareSettings::default(),
             notify: NotifySettings::default(),
         }
     }
@@ -182,7 +182,7 @@ impl Settings {
             send_read_receipts: v.send_read_receipts, mailbox_enabled: v.mailbox_enabled, mailbox_poll_secs: v.mailbox_poll_secs,
             outbox_retention_days: v.outbox_retention_days, calls_allow_direct: v.calls_allow_direct, link_previews: v.link_previews,
             language: "en".into(), appearance: Appearance::default(), activity_sharing: false, custom_games: vec![],
-            image_cache_days: Some(30), voice: VoiceSettings::default(), screenshare: ScreenShareSettings::default(), notify: NotifySettings::default(),
+            image_cache_days: None, voice: VoiceSettings::default(), screenshare: ScreenShareSettings::default(), notify: NotifySettings::default(),
         }
     }
 }

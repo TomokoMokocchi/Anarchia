@@ -19,6 +19,12 @@ pub struct PendingLink {
     pub provider: Provider,
     /// Open this in the browser.
     pub url: String,
+    /// A short address that sends the browser on to `url` (useful when the browser runs on another
+    /// machine, e.g. the computer hosting a VM, with this port forwarded).
+    pub start_url: String,
+    /// The user pastes the address their browser ended on here (when the redirect can't reach us).
+    pub paste: tokio::sync::mpsc::UnboundedSender<String>,
+    pasted: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<String>>,
     listener: TcpListener,
     verifier: String,
     state: String,
@@ -27,6 +33,11 @@ pub struct PendingLink {
     /// iCloud: wait for `ckWebAuthToken` instead of an OAuth code.
     icloud: bool,
 }
+
+/// Where to listen for the sign-in redirect: 127.0.0.1, or `ANARCHIA_OAUTH_BIND` (the VM image
+/// sets 0.0.0.0 so the host's forwarded port reaches it).
+fn bind_addr() -> String { std::env::var("ANARCHIA_OAUTH_BIND").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "127.0.0.1".into()) }
+fn paste_pair() -> (tokio::sync::mpsc::UnboundedSender<String>, tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<String>>) { let (t, r) = tokio::sync::mpsc::unbounded_channel(); (t, tokio::sync::Mutex::new(r)) }
 
 fn enc(s: &str) -> String { String::from_utf8(form(&[("", s)])[1..].to_vec()).unwrap() }
 fn rand_b64(n: usize) -> String { let mut b = vec![0u8; n]; rand::rngs::OsRng.fill_bytes(&mut b); B64URL.encode(b) }
@@ -37,7 +48,7 @@ pub async fn begin_link(p: Provider, keys: &AppKeys) -> Result<PendingLink, Back
 pub async fn begin_link_on(p: Provider, keys: &AppKeys, port: u16) -> Result<PendingLink, BackupError> {
     if p == Provider::ICloud { return Err(BackupError::msg("use begin_link_icloud")); }
     let (cid, _) = keys.client(p).ok_or_else(|| BackupError::msg(format!("{} isn't configured in this build (no client id)", p.label())))?;
-    let listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(|e| BackupError::msg(format!("can't listen on 127.0.0.1:{port} for the sign-in redirect: {e}")))?;
+    let listener = TcpListener::bind((bind_addr().as_str(), port)).await.map_err(|e| BackupError::msg(format!("can't listen on port {port} for the sign-in redirect: {e}")))?;
     let port = listener.local_addr().map_err(|e| BackupError::msg(e.to_string()))?.port();
     let host = if p == Provider::OneDrive { "localhost" } else { "127.0.0.1" };
     let redirect = format!("http://{host}:{port}/");
@@ -51,7 +62,8 @@ pub async fn begin_link_on(p: Provider, keys: &AppKeys, port: u16) -> Result<Pen
         Provider::Dropbox => format!("https://www.dropbox.com/oauth2/authorize?{common}&token_access_type=offline&scope={}", enc("files.content.write files.content.read sharing.write sharing.read")),
         Provider::ICloud => unreachable!(),
     };
-    Ok(PendingLink { provider: p, url, listener, verifier, state, redirect, keys: keys.clone(), icloud: false })
+    let (paste, pasted) = paste_pair();
+    Ok(PendingLink { provider: p, url, start_url: format!("http://127.0.0.1:{port}/start"), paste, pasted, listener, verifier, state, redirect, keys: keys.clone(), icloud: false })
 }
 
 /// iCloud: ask CloudKit (over `http`) for its Apple ID sign-in page. The API token's sign-in
@@ -59,11 +71,13 @@ pub async fn begin_link_on(p: Provider, keys: &AppKeys, port: u16) -> Result<Pen
 pub async fn begin_link_icloud(keys: &AppKeys, http: Arc<dyn Http>) -> Result<PendingLink, BackupError> { begin_link_icloud_on(keys, http, REDIRECT_PORT).await }
 pub async fn begin_link_icloud_on(keys: &AppKeys, http: Arc<dyn Http>, port: u16) -> Result<PendingLink, BackupError> {
     let ck = keys.icloud().ok_or_else(|| BackupError::msg("iCloud isn't configured in this build (no CloudKit container/API token)"))?;
-    let listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(|e| BackupError::msg(format!("can't listen on 127.0.0.1:{port} for the sign-in redirect: {e}")))?;
+    let listener = TcpListener::bind((bind_addr().as_str(), port)).await.map_err(|e| BackupError::msg(format!("can't listen on port {port} for the sign-in redirect: {e}")))?;
+    let port = listener.local_addr().map_err(|e| BackupError::msg(e.to_string()))?.port();
     let r = http.send(HttpRequest::new("GET", ck.users_current(None)), 64 * 1024).await?;
     let j = json_of(&r);
     let url = j["redirectURL"].as_str().filter(|u| u.starts_with("https://")).ok_or_else(|| BackupError::msg(format!("iCloud sign-in isn't available (HTTP {})", r.status)))?.to_string();
-    Ok(PendingLink { provider: Provider::ICloud, url, listener, verifier: String::new(), state: String::new(), redirect: String::new(), keys: keys.clone(), icloud: true })
+    let (paste, pasted) = paste_pair();
+    Ok(PendingLink { provider: Provider::ICloud, url, start_url: format!("http://127.0.0.1:{port}/start"), paste, pasted, listener, verifier: String::new(), state: String::new(), redirect: String::new(), keys: keys.clone(), icloud: true })
 }
 
 impl PendingLink {
@@ -95,9 +109,27 @@ impl PendingLink {
         Ok(CloudLink { provider: self.provider.id().into(), account_label: self.provider.label().into(), secret: serde_json::to_vec(&secret).unwrap() })
     }
 
+    /// The code from an address the user pasted (the one their browser ended on).
+    fn code_from(&self, pasted: &str) -> Option<Result<String, BackupError>> {
+        let q: HashMap<String, String> = pasted.trim().split_once('?').map(|(_, q)| q).unwrap_or("").split(['&', '#']).filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.to_string(), decode(v))).collect();
+        if self.icloud { return q.get("ckWebAuthToken").filter(|t| !t.is_empty()).cloned().map(Ok); }
+        match (q.get("state"), q.get("code"), q.get("error")) {
+            (Some(s), Some(c), _) if *s == self.state => Some(Ok(c.clone())),
+            (Some(s), _, Some(_)) if *s == self.state => Some(Err(BackupError::msg("sign-in was cancelled"))),
+            _ => None,
+        }
+    }
+
     async fn accept_code(&self) -> Result<String, BackupError> {
+        let mut pasted = self.pasted.lock().await;
         loop {
-            let (mut sock, _) = self.listener.accept().await.map_err(|e| BackupError::msg(e.to_string()))?;
+            let accepted = tokio::select! {
+                a = self.listener.accept() => a,
+                p = pasted.recv() => {
+                    match p.and_then(|p| self.code_from(&p)) { Some(r) => return r, None => continue }
+                }
+            };
+            let (mut sock, _) = accepted.map_err(|e| BackupError::msg(e.to_string()))?;
             let mut buf = vec![0u8; 8192];
             let mut n = 0;
             while n < buf.len() {
@@ -108,6 +140,11 @@ impl PendingLink {
             }
             let req = String::from_utf8_lossy(&buf[..n]).into_owned();
             let path = req.split_whitespace().nth(1).unwrap_or("");
+            // The short address: send the browser on to the sign-in page.
+            if path == "/start" || path == "/start/" {
+                let _ = sock.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", self.url).as_bytes()).await;
+                continue;
+            }
             let q: HashMap<String, String> = path.split_once('?').map(|(_, q)| q).unwrap_or("").split('&')
                 .filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.to_string(), decode(v))).collect();
             if self.icloud {
@@ -150,6 +187,32 @@ fn decode(s: &str) -> String {
 mod tests {
     use super::*;
     use crate::testutil::{keys, MockHttp};
+
+    /// The browser runs elsewhere (a VM's host): /start forwards to the sign-in page, and the
+    /// address the browser ended on can be pasted back instead of reaching us.
+    #[tokio::test]
+    async fn start_redirect_and_paste_back() {
+        let pending = begin_link_on(Provider::Dropbox, &keys(), 0).await.unwrap();
+        let port: u16 = pending.redirect.rsplit(':').next().unwrap().trim_end_matches('/').parse().unwrap();
+        assert_eq!(pending.start_url, format!("http://127.0.0.1:{port}/start"));
+        let state = pending.url.split("state=").nth(1).unwrap().split('&').next().unwrap().to_string();
+        let http = MockHttp::new();
+        http.on("POST", "https://api.dropboxapi.com/oauth2/token", 200, r#"{"access_token":"A","refresh_token":"R","expires_in":14400}"#);
+        let paste = pending.paste.clone();
+        let url = pending.url.clone();
+        let h2 = http.clone();
+        let task = tokio::spawn(async move { pending.finish(h2, Duration::from_secs(5)).await });
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s.write_all(b"GET /start HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 302") && resp.contains(&url));
+        paste.send("http://127.0.0.1:53682/?code=bad&state=wrong".into()).unwrap();
+        paste.send(format!("http://127.0.0.1:53682/?code=the%2Bcode&state={state}")).unwrap();
+        let link = task.await.unwrap().unwrap();
+        assert_eq!(link.provider, "dropbox");
+        assert!(String::from_utf8_lossy(&http.requests()[0].body).contains("code=the%2Bcode"));
+    }
 
     #[tokio::test]
     async fn pkce_loopback_flow() {

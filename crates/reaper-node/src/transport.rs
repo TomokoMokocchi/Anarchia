@@ -23,7 +23,7 @@ pub enum TransportError {
 pub trait Transport: Send + Sync + 'static {
     /// This node's own address (`xxxx.onion`), embedded in invites. Empty = not ready yet.
     fn onion(&self) -> String;
-    /// Open a stream to a friend's address on the Reaper port.
+    /// Open a stream to a friend's address on the Anarchia port.
     async fn connect(&self, onion: &str) -> Result<BoxIo, TransportError>;
 }
 

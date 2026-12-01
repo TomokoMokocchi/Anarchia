@@ -120,6 +120,10 @@ impl Node {
     /// (video keeps only the newest; voice tolerates a short backlog). Safe to call from any thread.
     pub fn send_media(&self, track: Track, data: Vec<u8>) -> bool {
         let i = &self.inner;
+        // No 1:1 call but in a voice channel / thread call: camera and screen go to the group.
+        if i.calls.cur.lock().unwrap().is_none() {
+            return match track { Track::Video => self.send_group_media(1, data), Track::Screen => self.send_group_media(2, data), _ => false };
+        }
         let tx = {
             let mut g = i.calls.cur.lock().unwrap();
             let Some(c) = g.as_mut() else { return false };
@@ -226,4 +230,9 @@ impl Inner {
             break; // sender dropped: track stopped or call ended
         }
     }
+}
+
+impl Inner {
+    /// Who I'm in a 1:1 call with, if anyone.
+    pub(crate) fn call_peer(&self) -> Option<PublicId> { self.calls.cur.lock().unwrap().as_ref().map(|c| c.info.peer) }
 }

@@ -2,7 +2,7 @@
 name = "reaper-cloud"
 version = "0.1.0"
 edition = "2021"
-description = "Cloud backup providers for Reaper (Google Drive, OneDrive, Dropbox): own-storage write, read-only link share, anonymous read. All HTTP goes through an injected client (Tor in the app)."
+description = "Cloud backup providers for Anarchia (Google Drive, Dropbox): own-storage write, read-only link share, anonymous read. All HTTP goes through an injected client (Tor in the app)."
 
 [dependencies]
 reaper-core = { path = "../reaper-core" }

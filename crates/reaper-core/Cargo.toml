@@ -2,7 +2,7 @@
 name = "reaper-core"
 version = "0.1.0"
 edition = "2021"
-description = "Reaper core: identity, E2E crypto, friend strings, mailboxes, attachments, settings. No UI, no OS deps."
+description = "Anarchia core: identity, E2E crypto, friend strings, mailboxes, attachments, settings. No UI, no OS deps."
 
 [dependencies]
 ed25519-dalek = { version = "2", features = ["rand_core"] }

@@ -46,6 +46,14 @@ pub trait BackupStore: Send + Sync {
     async fn share(&self, name: &str) -> Result<Endpoint, BackupError>;
     /// Delete the file, which also kills its share link.
     async fn remove(&self, name: &str) -> Result<(), BackupError>;
+    /// Like `share`, but whoever has the link may also leave comments (Google Drive). Providers
+    /// without comments just share read-only.
+    async fn share_commentable(&self, name: &str) -> Result<Endpoint, BackupError> { self.share(name).await }
+    /// Comments left on my file `name`: (comment id, text).
+    async fn comments(&self, _name: &str) -> Result<Vec<(String, String)>, BackupError> { Ok(vec![]) }
+    async fn delete_comment(&self, _name: &str, _id: &str) -> Result<(), BackupError> { Ok(()) }
+    /// Leave a comment on someone else's shared file.
+    async fn comment_on(&self, _ep: &Endpoint, _text: &str) -> Result<(), BackupError> { Err(BackupError::msg("this cloud can't comment on files")) }
 }
 
 /// Read side: fetch a friend's shared file. Has no write methods by design.
@@ -131,7 +139,7 @@ pub mod mem {
     use std::sync::Mutex;
 
     #[derive(Default)]
-    pub struct MemCloud { files: Mutex<HashMap<String, Vec<u8>>>, shared: Mutex<HashMap<String, String>>, pub puts: Mutex<u32> }
+    pub struct MemCloud { files: Mutex<HashMap<String, Vec<u8>>>, shared: Mutex<HashMap<String, String>>, pub puts: Mutex<u32>, comments: Mutex<HashMap<String, Vec<(String, String)>>>, commentable: Mutex<std::collections::HashSet<String>>, pub comment_count: Mutex<u32>, pub broken: Mutex<bool> }
     pub struct MemStore { pub cloud: Arc<MemCloud>, pub owner: String }
 
     impl MemCloud {
@@ -144,6 +152,7 @@ pub mod mem {
     impl BackupStore for MemStore {
         fn provider(&self) -> String { "mem".into() }
         async fn put(&self, name: &str, data: &[u8]) -> Result<(), BackupError> {
+            if *self.cloud.broken.lock().unwrap() { return Err(BackupError::msg("cloud is down")); }
             *self.cloud.puts.lock().unwrap() += 1;
             self.cloud.files.lock().unwrap().insert(format!("{}/{name}", self.owner), data.to_vec());
             Ok(())
@@ -152,6 +161,26 @@ pub mod mem {
             let link = format!("link-{}-{name}", self.owner);
             self.cloud.shared.lock().unwrap().insert(link.clone(), format!("{}/{name}", self.owner));
             Ok(Endpoint { provider: "mem".into(), locator: link })
+        }
+        async fn share_commentable(&self, name: &str) -> Result<Endpoint, BackupError> {
+            let ep = self.share(name).await?;
+            self.cloud.commentable.lock().unwrap().insert(ep.locator.clone());
+            Ok(ep)
+        }
+        async fn comments(&self, name: &str) -> Result<Vec<(String, String)>, BackupError> {
+            Ok(self.cloud.comments.lock().unwrap().get(&format!("{}/{name}", self.owner)).cloned().unwrap_or_default())
+        }
+        async fn delete_comment(&self, name: &str, id: &str) -> Result<(), BackupError> {
+            if let Some(v) = self.cloud.comments.lock().unwrap().get_mut(&format!("{}/{name}", self.owner)) { v.retain(|c| c.0 != id); }
+            Ok(())
+        }
+        async fn comment_on(&self, ep: &Endpoint, text: &str) -> Result<(), BackupError> {
+            if !self.cloud.commentable.lock().unwrap().contains(&ep.locator) { return Err(BackupError::msg("not commentable")); }
+            let path = self.cloud.shared.lock().unwrap().get(&ep.locator).cloned().ok_or(BackupError::msg("no such file"))?;
+            let mut n = self.cloud.comment_count.lock().unwrap();
+            *n += 1;
+            self.cloud.comments.lock().unwrap().entry(path).or_default().push((format!("c{n}"), text.to_string()));
+            Ok(())
         }
         async fn remove(&self, name: &str) -> Result<(), BackupError> {
             let key = format!("{}/{name}", self.owner);

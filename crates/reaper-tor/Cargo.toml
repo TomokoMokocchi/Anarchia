@@ -2,7 +2,7 @@
 name = "reaper-tor"
 version = "0.1.0"
 edition = "2021"
-description = "Tor transport for Reaper: arti client + persistent onion service + HTTP-over-Tor fetcher."
+description = "Tor transport for Anarchia: arti client + persistent onion service + HTTP-over-Tor fetcher."
 
 [dependencies]
 reaper-core = { path = "../reaper-core" }

@@ -26,14 +26,30 @@ pub enum TState {
     Failed(String),
 }
 
-/// Languages that have Firefox Translations models (to/from English), as ISO 639-1 codes.
+/// Languages that have Firefox Translations models (to/from English), as the app's codes (mostly
+/// ISO 639-1). All models in Mozilla's `translations-models-v2` collection that this engine can run
+/// (major version 3), checked 2026-11; there is no separate experimental collection (the preview
+/// bucket lists the same models). `ary` (Moroccan Darija) runs on the Arabic model, `fil` on the
+/// Tagalog one and `zh` on Simplified Chinese: see [`model_code`]. `nn` only has a model into English.
 pub const SUPPORTED: &[&str] = &[
-    "ar", "az", "be", "bg", "bn", "bs", "ca", "cs", "da", "de", "el", "es", "et", "fa", "fi", "fr", "gu", "he", "hi", "hr", "hu", "id",
-    "is", "it", "ja", "kn", "ko", "lt", "lv", "ml", "ms", "mt", "nb", "nl", "nn", "pl", "pt", "ro", "ru", "sk", "sl", "sq", "sr", "sv",
-    "ta", "te", "th", "tr", "uk", "vi", "zh",
+    "af", "ar", "ary", "az", "be", "bg", "bn", "bs", "ca", "cs", "da", "de", "el", "es", "et", "eu", "fa", "fi", "fil", "fr", "gl", "gu",
+    "he", "hi", "hr", "hu", "id", "is", "it", "ja", "kn", "ko", "lt", "lv", "ml", "mr", "ms", "nb", "nl", "nn", "pl", "pt", "ro", "ru",
+    "sk", "sl", "sq", "sr", "sv", "ta", "te", "th", "tr", "ug", "uk", "ur", "vi", "zh",
 ];
 
-/// whatlang's ISO 639-3 -> the 2-letter codes the models use.
+/// The code Mozilla's models use for one of ours.
+pub fn model_code(code: &str) -> &str {
+    match code {
+        "zh" => "zh-Hans",
+        "ary" => "ar",
+        "fil" => "tl",
+        c => c,
+    }
+}
+
+/// whatlang's ISO 639-3 -> our codes. whatlang can't tell Icelandic, Malay (it says Indonesian),
+/// Albanian, Bosnian (Croatian / Serbian), Basque, Galician or Uyghur apart, so those are only
+/// translation targets, never detected sources.
 fn iso1(l: whatlang::Lang) -> Option<&'static str> {
     use whatlang::Lang::*;
     Some(match l {
@@ -41,7 +57,8 @@ fn iso1(l: whatlang::Lang) -> Option<&'static str> {
         Ukr => "uk", Ara => "ar", Hin => "hi", Jpn => "ja", Cmn => "zh", Kor => "ko", Nld => "nl", Ces => "cs", Swe => "sv", Dan => "da",
         Fin => "fi", Ell => "el", Hun => "hu", Ron => "ro", Bul => "bg", Heb => "he", Vie => "vi", Tha => "th", Est => "et", Lav => "lv",
         Lit => "lt", Slk => "sk", Slv => "sl", Hrv => "hr", Srp => "sr", Cat => "ca", Nob => "nb", Pes => "fa", Ben => "bn", Tam => "ta",
-        Mal => "ml", Tel => "te", Kan => "kn", Guj => "gu", Bel => "be", Aze => "az", _ => return None,
+        Mal => "ml", Tel => "te", Kan => "kn", Guj => "gu", Bel => "be", Aze => "az", Mar => "mr", Urd => "ur", Afr => "af", Tgl => "fil",
+        _ => return None,
     })
 }
 
@@ -54,7 +71,9 @@ pub fn lang_name(code: &str) -> String {
         "el" => "Ελληνικά", "hu" => "Magyar", "ro" => "Română", "bg" => "Български", "he" => "עברית", "vi" => "Tiếng Việt", "th" => "ไทย",
         "et" => "Eesti", "lv" => "Latviešu", "lt" => "Lietuvių", "sk" => "Slovenčina", "sl" => "Slovenščina", "hr" => "Hrvatski", "sr" => "Српски",
         "ca" => "Català", "nb" => "Norsk", "fa" => "فارسی", "bn" => "বাংলা", "ta" => "தமிழ்", "ml" => "മലയാളം", "te" => "తెలుగు", "kn" => "ಕನ್ನಡ",
-        "gu" => "ગુજરાતી", "be" => "Беларуская", "az" => "Azərbaycan", _ => code,
+        "gu" => "ગુજરાતી", "be" => "Беларуская", "az" => "Azərbaycan", "ary" => "الدارجة المغربية", "ur" => "اردو", "ms" => "Bahasa Melayu",
+        "fil" => "Filipino", "sw" => "Kiswahili", "is" => "Íslenska", "sq" => "Shqip", "bs" => "Bosanski", "nn" => "Nynorsk", "af" => "Afrikaans",
+        "eu" => "Euskara", "gl" => "Galego", "mr" => "मराठी", "ug" => "ئۇيغۇرچە", _ => code,
     };
     crate::i18n::display(n).into_owned()
 }
@@ -65,12 +84,27 @@ pub fn detect(text: &str) -> Option<&'static str> {
     let letters = t.chars().filter(|c| c.is_alphabetic()).count();
     let cjk = t.chars().any(|c| matches!(c as u32, 0x3040..=0x30FF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF));
     if letters < if cjk { 2 } else { 8 } { return None; }
+    // Darija often isn't recognised by whatlang at all (or looks like Persian/Urdu to it).
+    if t.chars().any(|c| matches!(c as u32, 0x0621..=0x064A)) && is_darija(&t) { return Some("ary"); }
     let info = whatlang::detect(&t)?;
     // Short texts are often guessed wrong: only act when whatlang is fairly sure.
     if !info.is_reliable() && info.confidence() < 0.5 { return None; }
     // Japanese written in kanji only is detected as Chinese; kana decides it.
     if info.lang() == whatlang::Lang::Cmn && t.chars().any(|c| matches!(c as u32, 0x3040..=0x30FF)) { return Some("ja"); }
     iso1(info.lang())
+}
+
+/// Arabic-script text that uses words typical of Moroccan Darija (and rare in Standard Arabic).
+/// Only changes the label: Darija is translated with the Arabic model.
+fn is_darija(t: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "ديال", "ديالي", "ديالك", "ديالو", "ديالها", "ديالنا", "ديالكم", "بزاف", "واش", "دابا", "شنو", "اشنو", "علاش", "فين", "كيفاش",
+        "مزيان", "مزيانة", "بغيت", "بغا", "كاين", "كاينة", "ماكاينش", "شحال", "غادي", "غادا", "خويا", "صافي", "والو", "حيت", "ماشي",
+        "عافاك", "بلاتي", "دغيا", "زوين", "زوينة", "كنبغيك", "سير", "نتا", "نتي", "هادشي", "داكشي", "مابغيتش", "ماعرفتش", "كيدير",
+    ];
+    let hits = t.split(|c: char| !c.is_alphabetic()).filter(|w| WORDS.contains(w)).count();
+    let words = t.split_whitespace().count().max(1);
+    hits >= 2 || (hits == 1 && words <= 6)
 }
 
 enum Job { Translate { key: u64, text: String, src: String, trg: String }, Download { src: String, trg: String } }
@@ -88,6 +122,7 @@ fn bundled_dir() -> Option<PathBuf> { std::env::current_exe().ok()?.parent().map
 /// Model files for one direct pair, from the bundled folder or the downloaded one.
 fn find_model(dl: &PathBuf, src: &str, trg: &str) -> Option<fxtranslate::cache::ModelFiles> {
     use fxtranslate::cache::Cache;
+    let (src, trg) = (model_code(src), model_code(trg));
     bundled_dir().and_then(|d| Cache::with_root(d).cached_model(src, trg)).or_else(|| Cache::with_root(dl.clone()).cached_model(src, trg))
 }
 /// The model legs a translation needs (pivot through English when neither side is English).
@@ -112,7 +147,7 @@ impl Translator {
                             let records = fxtranslate::remote::fetch_records(fetch.as_ref())?;
                             let cache = fxtranslate::cache::Cache::with_root(models.clone());
                             for (a, b) in legs(&src, &trg) {
-                                if find_model(&models, &a, &b).is_none() { fxtranslate::cache::ensure_model(fetch.as_ref(), &cache, &records, &a, &b)?; }
+                                if find_model(&models, &a, &b).is_none() { fxtranslate::cache::ensure_model(fetch.as_ref(), &cache, &records, model_code(&a), model_code(&b))?; }
                             }
                             Ok(())
                         })();
@@ -153,7 +188,7 @@ impl Translator {
         let Some(src) = detect(text) else { self.results.lock().unwrap().insert(key, TState::Skip); return TState::Skip };
         let base = |c: &str| c.split(['-', '_']).next().unwrap_or(c).to_lowercase();
         let trg = base(trg);
-        if src == trg || !SUPPORTED.contains(&src) && src != "en" || !SUPPORTED.contains(&trg.as_str()) && trg != "en" {
+        if src == trg || model_code(src) == model_code(&trg) || !SUPPORTED.contains(&src) && src != "en" || !SUPPORTED.contains(&trg.as_str()) && trg != "en" {
             self.results.lock().unwrap().insert(key, TState::Skip);
             return TState::Skip;
         }
@@ -213,7 +248,10 @@ pub fn bundle_models(dir: &str, langs: &[String]) -> Result<(), String> {
     let fetch = fxtranslate::fetch::NetworkFetch::new();
     let cache = fxtranslate::cache::Cache::with_root(PathBuf::from(dir)).with_progress(true);
     let records = fxtranslate::remote::fetch_records(&fetch)?;
-    let want: Vec<String> = if langs.is_empty() { crate::i18n::LANGS.iter().map(|l| l.code.to_string()).filter(|c| c != "en").collect() } else { langs.to_vec() };
+    let mut want: Vec<String> = if langs.is_empty() { crate::i18n::LANGS.iter().map(|l| l.code.to_string()).filter(|c| c != "en").collect() } else { langs.to_vec() };
+    // Several of our codes share a model (ar / ary); UI languages without a model are skipped below.
+    want.iter_mut().for_each(|l| *l = model_code(l).to_string());
+    want.dedup();
     for l in want {
         for (a, b) in [(l.clone(), "en".to_string()), ("en".to_string(), l.clone())] {
             match fxtranslate::cache::ensure_model(&fetch, &cache, &records, &a, &b) {
@@ -234,4 +272,24 @@ pub fn cli_translate(src: &str, trg: &str, text: &str) -> Result<String, String>
         out = fxtranslate::engine::Engine::load_mmapped(&f.model, &f.src_vocab, &f.trg_vocab)?.translate_long(&out);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_codes() {
+        assert_eq!(model_code("zh"), "zh-Hans");
+        assert_eq!(model_code("ary"), "ar");
+        assert_eq!(model_code("fil"), "tl");
+        assert_eq!(model_code("de"), "de");
+        for c in SUPPORTED { assert!(!lang_name(c).is_empty() && lang_name(c) != *c, "no name for {c}"); }
+    }
+
+    #[test]
+    fn darija_is_told_apart_from_standard_arabic() {
+        assert_eq!(detect("واش نتا مزيان؟ بغيت نشوفك دابا فالدار ديالي"), Some("ary"));
+        assert_eq!(detect("مرحبا، كيف حالك اليوم؟ أتمنى أن تكون بخير وسعيدا"), Some("ar"));
+    }
 }

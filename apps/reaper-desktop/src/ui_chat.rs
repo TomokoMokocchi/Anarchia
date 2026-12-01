@@ -31,7 +31,7 @@ pub fn open_path(p: &Path) {
     #[cfg(target_os = "macos")] { let _ = std::process::Command::new("open").arg(p).spawn(); }
     #[cfg(all(unix, not(target_os = "macos")))] { let _ = std::process::Command::new("xdg-open").arg(p).spawn(); }
 }
-fn show_in_folder(p: &Path) {
+pub fn show_in_folder(p: &Path) {
     #[cfg(windows)] { let _ = std::process::Command::new("explorer").arg(format!("/select,{}", p.display())).spawn(); }
     #[cfg(not(windows))] { if let Some(d) = p.parent() { open_path(d); } }
 }
@@ -52,7 +52,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(egui::RichText::new(format!("📶 {}", tr("Voice Connected"))).strong().color(GREEN));
-                let label = format!("{chan} / {}", s.map(|s| s.name).unwrap_or_default());
+                let label = match &s { Some(s) if s.is_group => crate::ui_home::group_title(&s.name), Some(s) => format!("{chan} / {}", s.name), None => chan.clone() };
                 if ui.link(egui::RichText::new(label).small().color(MUTED)).clicked() { self.view = View::Server(sid, ch); }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -382,11 +382,19 @@ impl App {
                             if !grouped {
                                 ui.horizontal(|ui| {
                                     let nr = ui.add(egui::Label::new(crate::ui_profile::styled_name(&who, &who_card, 15.0, BRIGHT).strong()).sense(Sense::click()));
+                                    crate::ui_roles::underline_on_hover(ui, &nr, BRIGHT);
                                     if nr.clicked() || nr.secondary_clicked() { self.open_profile(who_id, nr.rect.right_top()); }
                                     ui.label(egui::RichText::new(widgets::when(m.sent_at)).small().color(DIM)).on_hover_text(widgets::when_full(m.sent_at));
                                 });
                             }
-                            if !m.body.is_empty() {
+                            if let Some(to) = m.reply_to {
+                                let target = msgs.iter().find(|x| x.id == to);
+                                let (n, t) = match target { Some(x) => (if x.outgoing { self.my_name.clone() } else { c.name.clone() }, x.body.clone()), None => (String::new(), tr("(a message that's no longer here)").to_string()) };
+                                if crate::ui_roles::quote_line(ui, &n, &t).clicked() { self.jump_to = Some(to); self.highlight = Some((to, std::time::Instant::now())); }
+                            }
+                            if let Some(card) = reaper_core::server::InviteCard::find(&m.body) {
+                                self.invite_card_ui(ui, node, &card, if m.outgoing { None } else { Some(id) });
+                            } else if !m.body.is_empty() {
                                 if count > 1 {
                                     ui.horizontal_top(|ui| {
                                         ui.vertical(|ui| self.message_body(ui, m.id, &m.body, !m.outgoing));
@@ -394,14 +402,23 @@ impl App {
                                     });
                                 } else { self.message_body(ui, m.id, &m.body, !m.outgoing); }
                             }
+                            if node.is_edited(&m.id) { ui.label(egui::RichText::new(tr("(edited)")).small().color(DIM)); }
                             for a in &m.attachments { self.attachment_ui(ui, node, &c, m, a, online); }
                             if self.settings.link_previews.show {
                                 for (i, p) in m.previews.iter().enumerate() {
+                                    if let (true, Some((site, embed))) = (self.settings.link_previews.inline_video, crate::embed::trusted_embed(&p.url)) {
+                                        let card = self.cards.entry((m.id, i)).or_insert_with(|| widgets::card_from(&ctx, p));
+                                        let thumb = card.thumb.as_ref().map(|t| t.texture(&ctx, false).clone());
+                                        let (url, title) = (p.url.clone(), p.title.clone());
+                                        self.video_embed_card(ui, crate::FsKey::Card(m.id, i), &url, site, &embed, title.as_deref(), thumb);
+                                        continue;
+                                    }
                                     let card = self.cards.entry((m.id, i)).or_insert_with(|| widgets::card_from(&ctx, p));
                                     let fs = self.fullscreen == Some(crate::FsKey::Card(m.id, i));
                                     if widgets::card_ui(ui, card, &self.settings, fs) { self.fullscreen = Some(crate::FsKey::Card(m.id, i)); }
                                 }
                             }
+                            self.local_video_cards(ui, m.id, &m.body, &m.previews);
                             if m.outgoing && msgs.last().map(|l| l.id) == Some(m.id) {
                                 let (t, col) = if m.backed_up && matches!(m.state, MsgState::Queued | MsgState::Sent) { (tr("in your cloud outbox"), accent()) } else { state_label(m.state) };
                                 ui.label(egui::RichText::new(t).small().color(col));
@@ -411,18 +428,21 @@ impl App {
                 }); });
                 if lit && self.jump_to.is_some() { resp.scroll_to_me(Some(egui::Align::Center)); self.jump_to = None; }
                 let out = m.outgoing;
-                resp.context_menu(|ui| {
-                    if !m.body.is_empty() && ui.button(tr("Copy text")).clicked() { ui.ctx().copy_text(m.body.clone()); ui.close_menu(); }
-                    let label = match (out, count > 1) {
-                        (true, false) => tr("Delete for everyone").to_string(), (false, false) => tr("Delete for me").to_string(),
-                        (true, true) => trf("Delete all {n} for everyone", &[("n", &count.to_string())]), (false, true) => trf("Delete all {n} for me", &[("n", &count.to_string())]),
-                    };
-                    if ui.button(egui::RichText::new(label).color(DND)).clicked() {
-                        let n = node.clone(); let ids = all_ids.clone();
-                        self.rt.spawn(async move { for mid in ids { let _ = n.delete_message(id, mid).await; } });
-                        ui.close_menu();
-                    }
-                });
+                let label = match (out, count > 1) {
+                    (true, false) => tr("Delete for everyone").to_string(), (false, false) => tr("Delete for me").to_string(),
+                    (true, true) => trf("Delete all {n} for everyone", &[("n", &count.to_string())]), (false, true) => trf("Delete all {n} for me", &[("n", &count.to_string())]),
+                };
+                let can_edit = out && !m.body.is_empty();
+                let can_reply = c.request == FriendState::Accepted && !c.blocked;
+                let mut act = None;
+                if let Some(a) = crate::ui_roles::more_button(ui, &resp, egui::Id::new(("dm-more", m.id)), can_reply, can_edit, true, count, &label) { act = Some(a); }
+                match act {
+                    Some(crate::ui_roles::MsgAction::Reply) => { self.reply_to = Some((m.id, who.clone(), m.body.clone())); self.editing = None; ui.ctx().memory_mut(|x| x.request_focus(egui::Id::new("dm-input"))); }
+                    Some(crate::ui_roles::MsgAction::Edit) => { self.editing = Some(m.id); self.reply_to = None; self.input = m.body.clone(); ui.ctx().memory_mut(|x| x.request_focus(egui::Id::new("dm-input"))); }
+                    Some(crate::ui_roles::MsgAction::Copy) => ui.ctx().copy_text(m.body.clone()),
+                    Some(crate::ui_roles::MsgAction::Delete) => { let n = node.clone(); let ids = all_ids.clone(); self.rt.spawn(async move { for mid in ids { let _ = n.delete_message(id, mid).await; } }); }
+                    None => {}
+                }
             }
         });
         self.after_scroll(&out, start);
@@ -432,6 +452,18 @@ impl App {
         let ctx = ui.ctx().clone();
         let path = a.path.clone().filter(|_| a.available());
         let max_w = ui.available_width().min(400.0);
+        // A server file: offer to join from it.
+        let lower = a.offer.safe_name().to_lowercase();
+        if (lower.ends_with(".anarchiaserver") || lower.ends_with(".reaperserver")) && path.is_some() {
+            let p = path.clone().unwrap();
+            if ui.add(egui::Button::new(egui::RichText::new(format!("🌐 {}", tr("Join this server"))).color(Color32::WHITE)).fill(GREEN)).clicked() {
+                match std::fs::read(&p) {
+                    Ok(data) if reaper_core::server::ServerFile::file_needs_passphrase(&data) => { self.toast(tr("This server file has a passphrase: open it from \"Join a server\" and type the passphrase.").to_string()); }
+                    Ok(data) => match node.import_server_file(&data, None) { Ok(id) => { if !m.outgoing { let n = node.clone(); let f = c.id; let _g = self.rt.enter(); n.hello_friend_in(id, f); } let ch = node.servers().into_iter().find(|s| s.id == id).and_then(|s| s.channels.first().map(|c| c.0.id)).unwrap_or_default(); self.view = View::Server(id, ch); self.dirty = true; self.open_server_profile(node, id); } Err(e) => self.toast(e.to_string()) },
+                    Err(e) => self.toast(e.to_string()),
+                }
+            }
+        }
         // Inline image
         if let (true, Some(p)) = (a.is_image(), path.as_ref()) {
             let play = self.settings.gif_autoplay != reaper_core::settings::GifAutoplay::Never;
@@ -516,9 +548,8 @@ impl App {
             let how = if c.backup_mine { tr("They'll get text from your cloud outbox, or over Tor when you're both online.") } else { tr("They'll get it over Tor when you're both online.") };
             ui.label(egui::RichText::new(format!("{} {how}", trf("{name} is offline.", &[("name", &c.name)]))).small().color(MUTED));
         }
-        // Files dropped onto the window
-        let dropped: Vec<PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-        if can_send { for p in dropped { self.send_file(node, id, p); } }
+        // (Files dropped onto the window are handled in one place: `App::drop_files`.)
+        self.compose_bar(ui);
         egui::Frame::none().fill(ACTIVE).rounding(8.0).inner_margin(egui::Margin::symmetric(8.0, 6.0)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui.add_enabled(can_send, egui::Button::new(egui::RichText::new("➕").size(16.0)).frame(false)).on_hover_text(tr("Attach a file (sent straight from where it is, peer-to-peer)")).clicked() {
@@ -526,7 +557,9 @@ impl App {
                 }
                 let hint = if can_send { trf("Message @{name}", &[("name", &c.name)]) } else { tr("You can't send messages here").to_string() };
                 let emoji_w = 30.0;
-                let r = ui.add_enabled(can_send, egui::TextEdit::singleline(&mut self.input).id(egui::Id::new("dm-input")).hint_text(hint).frame(false).desired_width(ui.available_width() - emoji_w));
+                // Enter sends, Shift+Enter starts a new line (taken before the box sees it).
+                let send = ui.ctx().memory(|m| m.has_focus(egui::Id::new("dm-input"))) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                let r = ui.add_enabled(can_send, egui::TextEdit::multiline(&mut self.input).id(egui::Id::new("dm-input")).hint_text(hint).frame(false).desired_rows(1).desired_width(ui.available_width() - emoji_w));
                 if can_send { if let Some(e) = crate::emoji::picker_button(ui, "dm-emoji") { crate::emoji::insert_at_cursor(ui.ctx(), egui::Id::new("dm-input"), &mut self.input, e); } }
                 if r.changed() && !self.input.is_empty() { let n = node.clone(); self.rt.spawn(async move { n.send_typing(id).await; }); }
                 // Ctrl+V with an image on the clipboard sends the image.
@@ -536,17 +569,22 @@ impl App {
                         self.rt.spawn(async move { if let Err(e) = n.send_pasted_image(id, &png).await { *flash.lock().unwrap() = e.to_string(); } });
                     }
                 }
-                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.input.trim().is_empty() {
+                if send && can_send && !self.input.trim().is_empty() {
                     let text = std::mem::take(&mut self.input);
                     let (n, ctx, flash) = (node.clone(), self.ctx.clone(), self.flash.clone());
-                    self.rt.spawn(async move { if let Err(e) = n.send_text(id, &text, None).await { *flash.lock().unwrap() = e.to_string(); } ctx.request_repaint(); });
+                    if let Some(e) = self.editing.take() {
+                        if let Err(err) = node.edit_message(id, e, &text) { self.toast(err.to_string()); }
+                    } else {
+                        let reply = self.reply_to.take().map(|r| r.0);
+                        self.rt.spawn(async move { if let Err(e) = n.send_text(id, &text, reply).await { *flash.lock().unwrap() = e.to_string(); } ctx.request_repaint(); });
+                    }
                     r.request_focus();
                 }
             });
         });
     }
 
-    fn send_file(&mut self, node: &Node, to: PublicId, p: PathBuf) {
+    pub(crate) fn send_file(&mut self, node: &Node, to: PublicId, p: PathBuf) {
         let (n, flash) = (node.clone(), self.flash.clone());
         self.rt.spawn(async move { if let Err(e) = n.send_file(to, &p).await { *flash.lock().unwrap() = format!("{}: {e}", p.display()); } });
     }
@@ -610,7 +648,7 @@ impl App {
         *self.backup_msg.lock().unwrap() = if on { tr("Setting up your outbox file…").into() } else { tr("Removing…").into() };
         let (n, msg, ctx) = (node.clone(), self.backup_msg.clone(), self.ctx.clone());
         self.rt.spawn(async move {
-            *msg.lock().unwrap() = match n.set_backup(id, on).await {
+            *msg.lock().unwrap() = match n.set_backup_choice(id, on).await {
                 Ok(()) if on => tr("On. They'll get the link the next time you're both online.").into(),
                 Ok(()) => tr("Off.").into(),
                 Err(e) => format!("{}: {e}", tr("Couldn't change it")),

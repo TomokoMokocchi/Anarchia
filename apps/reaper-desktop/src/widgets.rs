@@ -53,10 +53,10 @@ pub fn status_label(s: Status) -> &'static str {
 
 pub fn qr(ui: &mut egui::Ui, m: &[Vec<bool>], px: f32) {
     let n = m.len() as f32;
-    let (r, _) = ui.allocate_exact_size(Vec2::splat((n + 4.0) * px), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(Vec2::splat((n + 8.0) * px), Sense::hover());
     ui.painter().rect_filled(r, 4.0, Color32::WHITE);
     for (y, row) in m.iter().enumerate() { for (x, &d) in row.iter().enumerate() {
-        if d { ui.painter().rect_filled(egui::Rect::from_min_size(r.min + Vec2::new((x as f32 + 2.0) * px, (y as f32 + 2.0) * px), Vec2::splat(px)), 0.0, Color32::BLACK); }
+        if d { ui.painter().rect_filled(egui::Rect::from_min_size(r.min + Vec2::new((x as f32 + 4.0) * px, (y as f32 + 4.0) * px), Vec2::splat(px)), 0.0, Color32::BLACK); }
     } }
 }
 
@@ -136,21 +136,34 @@ pub fn repeat_badge(ui: &mut egui::Ui, n: usize, first: u64, last: u64) {
 /// Run `add` with a click-sensing background behind it (for right-click menus on a whole row).
 /// The background is registered BEFORE the contents, so links, buttons and images inside stay
 /// clickable (egui gives clicks to whatever was added last). Uses last frame's size.
-pub fn row_behind(ui: &mut egui::Ui, id: egui::Id, add: impl FnOnce(&mut egui::Ui)) -> egui::Response {
+pub fn row_behind(ui: &mut egui::Ui, id: egui::Id, add: impl FnOnce(&mut egui::Ui)) -> egui::Response { row_impl(ui, id, add, false) }
+/// A row whose right-click menu opens anywhere on it, names and labels included (selectable
+/// labels would otherwise take the click). For user lists.
+pub fn row_behind_menu(ui: &mut egui::Ui, id: egui::Id, add: impl FnOnce(&mut egui::Ui)) -> egui::Response { row_impl(ui, id, add, true) }
+fn row_impl(ui: &mut egui::Ui, id: egui::Id, add: impl FnOnce(&mut egui::Ui), menu_anywhere: bool) -> egui::Response {
     let key = id.with("row-rect");
     let prev: Option<egui::Rect> = ui.ctx().data(|d| d.get_temp(key));
     let top = ui.next_widget_position();
-    let bg = prev.map(|r| ui.interact(egui::Rect::from_min_size(top, r.size()), id, Sense::click()));
+    // The row spans the whole list width (highlight and click area), not just its contents.
+    let full = |r: egui::Rect, ui: &egui::Ui| egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), r.y_range());
+    let bg = prev.map(|r| ui.interact(full(egui::Rect::from_min_size(top, r.size()), ui), id, Sense::click()));
+    // Hover highlight, like Discord: a slot reserved BEFORE the row (so it's behind it), filled in
+    // after with the row's real size this frame (last frame's size is wrong when a row grows).
+    let slot = ui.painter().add(egui::Shape::Noop);
     let r = ui.scope(add).response;
+    let row = full(r.rect, ui);
+    if ui.rect_contains_pointer(row) { ui.painter().set(slot, egui::Shape::rect_filled(row, 4.0, Color32::from_white_alpha(9))); }
     ui.ctx().data_mut(|d| d.insert_temp(key, r.rect));
-    bg.unwrap_or(r)
+    let mut out = bg.unwrap_or(r);
+    if menu_anywhere && ui.rect_contains_pointer(row) && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)) { out.clicked = true; }
+    out
 }
 
 pub fn language_picker(ui: &mut egui::Ui, code: &mut String, on_change: impl FnOnce(&str)) {
-    let cur = crate::i18n::LANGS.iter().find(|l| l.code == code.as_str()).map(|l| l.name).unwrap_or("English");
+    let cur = crate::i18n::LANGS.iter().find(|l| l.code == code.as_str()).map(|l| l.label()).unwrap_or("English".into());
     let mut changed = None;
     egui::ComboBox::from_id_source("lang-pick").selected_text(format!("🌐 {cur}")).show_ui(ui, |ui| {
-        for l in crate::i18n::LANGS { if ui.selectable_label(code.as_str() == l.code, l.name).clicked() { changed = Some(l.code); } }
+        for l in crate::i18n::LANGS { if ui.selectable_label(code.as_str() == l.code, l.label()).clicked() { changed = Some(l.code); } }
     });
     if let Some(c) = changed { *code = c.to_string(); on_change(c); }
 }

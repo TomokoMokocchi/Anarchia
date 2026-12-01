@@ -52,6 +52,12 @@ pub enum Payload {
     /// Catch-up: ids of the messages I have from you since `since` (plus the ones I deleted on
     /// purpose). You resend anything of yours that's missing.
     Have { since: u64, ids: Vec<MsgId> },
+    /// "You're in this group DM": the group's file (a server string, see `server::GROUP_PREFIX`).
+    GroupInvite { file: String },
+    /// I edited my message `id` (its new text).
+    Edit { id: MsgId, body: String },
+    /// My pronouns (empty = none).
+    Pronouns(String),
 }
 
 /// Extra profile fields (v3). Sent in `Payload::Card` and kept per friend.

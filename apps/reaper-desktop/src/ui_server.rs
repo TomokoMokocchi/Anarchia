@@ -1,9 +1,10 @@
-//! Servers (max 5 members): channel list, channel chat, members, and the create / import / export /
+//! Servers (max 20 members): channel list, channel chat, members, and the create / import / export /
 //! settings popups. Also the generic popups (image viewer, share picker, account transfer).
 use crate::i18n::{tr, trf};
 use crate::theme::*;
 use crate::widgets::{self, badge};
 use crate::{App, Modal, View};
+use crate::ui_roles::{more_button, quote_line, MsgAction};
 use eframe::egui::{self, Color32, Sense, Vec2};
 use reaper_core::server::{ChannelId, ServerFile, ServerId, MAX_MEMBERS};
 use reaper_node::{Node, ServerView};
@@ -27,7 +28,215 @@ impl App {
         self.srv_tex.insert(*id, (h, t.clone()));
         Some(t)
     }
-    fn server(&self, id: ServerId) -> Option<ServerView> { self.servers.iter().find(|s| s.id == id).cloned() }
+    pub fn server(&self, id: ServerId) -> Option<ServerView> { self.servers.iter().find(|s| s.id == id).cloned() }
+    pub fn is_group(&self, id: ServerId) -> bool { self.servers.iter().any(|s| s.id == id && s.is_group) }
+
+    /// Header of a thread: back to the list, title, and whether I'm connected (max 30 people).
+    fn thread_header(&mut self, ui: &mut egui::Ui, node: &Node, sid: ServerId, starter: &reaper_core::server::ServerMsg, live: &reaper_node::ThreadLive) {
+        ui.horizontal(|ui| {
+            if ui.button(format!("← {}", tr("Threads"))).clicked() { self.view = View::Server(sid, starter.channel); }
+            let can_del = starter.author == node.my_id() || self.server(sid).map_or(false, |s| s.my_perms & reaper_core::server::perm::MANAGE_MESSAGES != 0);
+            if can_del && ui.small_button("🗑").on_hover_text(tr("Delete this thread (and its replies) for everyone")).clicked() { node.delete_server_message(sid, starter.id); self.view = View::Server(sid, starter.channel); }
+            ui.label(egui::RichText::new(format!("🧵 {}", starter.body.lines().next().unwrap_or(""))).strong().size(16.0).color(BRIGHT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.selectable_label(self.search_open, "🔍").on_hover_text(tr("Search messages (Ctrl+F)")).clicked() { self.search_open = !self.search_open; }
+                let max = reaper_core::server::MAX_THREAD_LIVE;
+                match live {
+                    reaper_node::ThreadLive::Live(n) => { ui.label(egui::RichText::new(trf("● Connected · {n} of {max} here", &[("n", &n.to_string()), ("max", &max.to_string())])).small().color(GREEN)); }
+                    reaper_node::ThreadLive::Connecting => { ui.spinner(); ui.label(egui::RichText::new(tr("Connecting to the people in this thread…")).small().color(MUTED)); }
+                    reaper_node::ThreadLive::Full => { ui.label(egui::RichText::new(trf("Full ({max}/{max})", &[("max", &max.to_string())])).small().color(IDLE)); }
+                    reaper_node::ThreadLive::Closed => {}
+                }
+            });
+        });
+        // A call in this thread (communities): up to 5 people, only the people in the thread hear about it.
+        let ch = reaper_core::server::thread_channel(&starter.id);
+        // Locked out (key-locked and not unlocked, or no access): no call bar.
+        if matches!(node.thread_lock(sid, starter.id), reaper_core::server::ThreadLock::Key { .. }) && !node.thread_unlocked(starter.id) { return; }
+        if !node.may_post(sid, ch) { return; }
+        let in_call = node.voice_channel() == Some((sid, ch));
+        let people = node.voice_participants(sid, ch);
+        let community = self.server(sid).map_or(false, |s| s.is_community);
+        if !community { return; }
+        ui.horizontal(|ui| {
+            if in_call {
+                if ui.add(egui::Button::new(egui::RichText::new(format!("📞 {}", tr("Leave call"))).color(Color32::WHITE)).fill(DND)).clicked() { node.leave_voice(); }
+            } else if people.len() < reaper_core::server::MAX_VOICE {
+                let label = if people.is_empty() { tr("Start a call").to_string() } else { trf("Join call ({n}/{max})", &[("n", &people.len().to_string()), ("max", &reaper_core::server::MAX_VOICE.to_string())]) };
+                if ui.add(egui::Button::new(egui::RichText::new(format!("📞 {label}")).color(Color32::WHITE)).fill(GREEN)).on_hover_text(tr("Voice goes straight to each person in the call over Tor.")).clicked() {
+                    if let Err(e) = node.join_voice(sid, ch) { self.toast(e.to_string()); }
+                }
+            } else { ui.label(egui::RichText::new(trf("Call full ({max}/{max})", &[("max", &reaper_core::server::MAX_VOICE.to_string())])).small().color(IDLE)); }
+            let members = self.server(sid).map(|s| s.members).unwrap_or_default();
+            for id in &people {
+                let name = members.iter().find(|(m, _)| m.id == *id).map(|(m, _)| m.name.clone()).unwrap_or_else(|| if *id == node.my_id() { self.my_name.clone() } else { "?".into() });
+                let speaking = self.speaking(node, *id);
+                let r = self.face_plain(ui, node, *id, &name, 24.0, None, CHAT);
+                if speaking { ui.painter().circle_stroke(r.rect.center(), 13.5, egui::Stroke::new(2.0_f32, GREEN)); }
+                r.on_hover_text(&name);
+            }
+        });
+        if in_call { self.group_video(ui, node, sid, ch); }
+    }
+
+    /// Camera / screen-share buttons and everyone's video in a voice channel or thread call.
+    fn group_video(&mut self, ui: &mut egui::Ui, node: &Node, sid: ServerId, ch: ChannelId) {
+        ui.horizontal(|ui| {
+            let cam = self.camera.is_some();
+            if ui.selectable_label(cam, format!("📷 {}", if cam { tr("Stop camera") } else { tr("Camera") })).clicked() { self.toggle_camera(node); }
+            let sharing = self.share.is_some();
+            if ui.selectable_label(sharing, format!("🖥 {}", if sharing { tr("Stop sharing") } else { tr("Share screen") })).clicked() { self.toggle_share(node); }
+        });
+        let ctx = ui.ctx().clone();
+        let frames = node.group_frames(sid, ch);
+        let members = self.server(sid).map(|s| s.members).unwrap_or_default();
+        let mut tiles: Vec<(String, egui::TextureHandle)> = vec![];
+        // My own camera, as a preview.
+        if let Some(img) = self.camera.as_ref().and_then(|c| c.preview.lock().unwrap().clone()) {
+            let t = ctx.load_texture("my-cam", img, egui::TextureOptions::LINEAR);
+            tiles.push((tr("You").to_string(), t));
+        }
+        for (who, track, seq, jpg) in frames {
+            let key = (who, track);
+            let fresh = self.group_tex.get(&key).map_or(true, |(s, _)| *s != seq);
+            if fresh {
+                if let Ok(im) = image::load_from_memory(&jpg) {
+                    let im = im.to_rgba8();
+                    let ci = egui::ColorImage::from_rgba_unmultiplied([im.width() as usize, im.height() as usize], im.as_raw());
+                    let t = ctx.load_texture(format!("gv-{}-{track}", crate::hexid(&who)), ci, egui::TextureOptions::LINEAR);
+                    self.group_tex.insert(key, (seq, t));
+                }
+            }
+            if let Some((_, t)) = self.group_tex.get(&key) {
+                let name = members.iter().find(|(m, _)| m.id == who).map(|(m, _)| m.name.clone()).unwrap_or_else(|| "?".into());
+                tiles.push((if track == 2 { format!("🖥 {name}") } else { name }, t.clone()));
+            }
+        }
+        if tiles.is_empty() { return; }
+        let w = ((ui.available_width() - 16.0) / 2.0).clamp(160.0, 480.0);
+        ui.horizontal_wrapped(|ui| {
+            for (name, t) in tiles {
+                ui.vertical(|ui| {
+                    let sz = t.size_vec2();
+                    let k = (w / sz.x).min(1.0);
+                    ui.add(egui::Image::new((t.id(), sz * k)).rounding(6.0));
+                    ui.label(egui::RichText::new(name).small().color(MUTED));
+                });
+            }
+        });
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+
+    /// A thread channel: its threads as cards (newest activity first) and "New Post".
+    fn forum_view(&mut self, ui: &mut egui::Ui, node: &Node, s: &ServerView, chan: &reaper_core::server::Channel) {
+        let name = chan.name.trim_start_matches(reaper_core::server::THREAD_PREFIX);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(format!("🧵 {name}")).strong().size(16.0).color(BRIGHT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(egui::Button::new(egui::RichText::new(format!("💬 {}", tr("New Post"))).color(Color32::WHITE)).fill(accent())).clicked() { self.new_thread = !self.new_thread; }
+                ui.add(egui::TextEdit::singleline(&mut self.search).hint_text(tr("Search")).desired_width(220.0));
+            });
+        });
+        ui.separator();
+        if self.new_thread {
+            egui::Frame::none().fill(SIDEBAR).rounding(8.0).inner_margin(10.0).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(egui::TextEdit::singleline(&mut self.thread_title).hint_text(tr("Title")).desired_width(f32::INFINITY).char_limit(100));
+                ui.add(egui::TextEdit::multiline(&mut self.thread_body).hint_text(tr("What's it about?")).desired_rows(3).desired_width(f32::INFINITY));
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut self.thread_lock_kind, 0, tr("Open"));
+                    ui.radio_value(&mut self.thread_lock_kind, 1, format!("🔒 {}", tr("Key"))).on_hover_text(tr("People need the key to read it. The title stays visible; the post and replies are encrypted and replies only go directly between the people in the thread."));
+                    ui.radio_value(&mut self.thread_lock_kind, 2, format!("👥 {}", tr("Friends only"))).on_hover_text(tr("Only your friends see this thread at all. It never goes through anyone's cloud, the host's included: it goes directly to your friends."));
+                    if self.thread_lock_kind == 1 { ui.add(egui::TextEdit::singleline(&mut self.thread_pass).password(true).hint_text(tr("Key")).desired_width(160.0)); }
+                });
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!self.thread_title.trim().is_empty(), egui::Button::new(egui::RichText::new(tr("Post")).color(Color32::WHITE)).fill(accent())).clicked() {
+                        let lock = match self.thread_lock_kind { 1 => Some(reaper_node::ThreadLockChoice::Key(self.thread_pass.clone())), 2 => Some(reaper_node::ThreadLockChoice::Friends), _ => None };
+                        match node.start_thread_locked(s.id, chan.id, &self.thread_title, &self.thread_body, lock) {
+                            Ok(t) => { self.thread_title.clear(); self.thread_body.clear(); self.thread_pass.clear(); self.thread_lock_kind = 0; self.new_thread = false; self.view = View::Server(s.id, reaper_core::server::thread_channel(&t)); self.dirty = true; }
+                            Err(e) => self.toast(e.to_string()),
+                        }
+                    }
+                    if ui.button(tr("Cancel")).clicked() { self.new_thread = false; }
+                });
+            });
+            ui.add_space(6.0);
+        }
+        let q = self.search.to_lowercase();
+        let threads: Vec<_> = node.threads(s.id, chan.id).into_iter().filter(|t| q.is_empty() || t.0.body.to_lowercase().contains(&q)).collect();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if threads.is_empty() { ui.add_space(20.0); ui.label(egui::RichText::new(tr("No threads yet. Start one with New Post.")).color(MUTED)); }
+            for (m, replies, last) in threads {
+                let badge = match node.thread_lock(s.id, m.id) { reaper_core::server::ThreadLock::Key { .. } => if node.thread_unlocked(m.id) { "🔓 " } else { "🔒 " }, reaper_core::server::ThreadLock::Friends => "👥 ", reaper_core::server::ThreadLock::Open => "" };
+                let title = format!("{badge}{}", m.body.lines().next().unwrap_or(""));
+                let preview: String = m.body.lines().skip(1).collect::<Vec<_>>().join(" ").chars().take(180).collect();
+                let resp = widgets::row_behind(ui, egui::Id::new(("thread", m.id)), |ui| {
+                    egui::Frame::none().fill(SIDEBAR).rounding(8.0).inner_margin(12.0).stroke(egui::Stroke::new(1.0_f32, RAIL)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(egui::RichText::new(&title).strong().size(17.0).color(BRIGHT));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(egui::RichText::new(format!("{}:", m.author_name)).small().color(accent()));
+                            ui.label(egui::RichText::new(if preview.is_empty() { title.clone() } else { preview.clone() }).small().color(TEXT));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(format!("💬 {replies}")).small().color(MUTED));
+                            ui.label(egui::RichText::new(widgets::when(last)).small().color(DIM));
+                        });
+                    });
+                });
+                if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+                if resp.clicked() { self.view = View::Server(s.id, reaper_core::server::thread_channel(&m.id)); self.dirty = true; }
+                ui.add_space(6.0);
+            }
+        });
+    }
+
+    /// Header of a group DM: name, people, call (max 5), add friends, leave.
+    fn group_header(&mut self, ui: &mut egui::Ui, node: &Node, s: &ServerView) {
+        let call = s.channels.iter().find(|c| reaper_core::server::is_voice_channel(&c.0.name)).map(|c| c.0.id);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(format!("👥  {}", crate::ui_home::group_title(&s.name))).strong().size(16.0).color(BRIGHT));
+            ui.label(egui::RichText::new(trf("{n} members", &[("n", &s.members.len().to_string())])).small().color(DIM));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.selectable_label(self.search_open, "🔍").on_hover_text(tr("Search messages (Ctrl+F)")).clicked() { self.search_open = !self.search_open; }
+                ui.menu_button("•••", |ui| {
+                    if ui.button(if s.muted { tr("Unmute conversation") } else { tr("Mute conversation") }).clicked() { node.set_server_muted(s.id, !s.muted); ui.close_menu(); }
+                    if ui.button(egui::RichText::new(tr("Leave group")).color(DND)).clicked() {
+                        let (n, id) = (node.clone(), s.id); self.rt.spawn(async move { n.leave_server(id).await; });
+                        self.view = View::Friends; ui.close_menu();
+                    }
+                });
+                if ui.button("➕").on_hover_text(tr("Add friends")).clicked() { self.modal = Modal::AddToGroup(s.id); self.group_pick.clear(); }
+                if let Some(ch) = call {
+                    let inside = node.voice_channel() == Some((s.id, ch));
+                    if inside {
+                        if ui.add(egui::Button::new(egui::RichText::new(format!("📵 {}", tr("Leave call"))).color(Color32::WHITE)).fill(DND)).clicked() { node.leave_voice(); }
+                    } else if ui.button("📞").on_hover_text(trf("Start or join the group call (up to {n} people)", &[("n", &reaper_core::server::MAX_VOICE.to_string())])).clicked() {
+                        if let Err(e) = node.join_voice(s.id, ch) { self.toast(e.to_string()); }
+                    }
+                }
+            });
+        });
+        // Who's in the call right now.
+        if let Some(ch) = call {
+            let people = node.voice_participants(s.id, ch);
+            if !people.is_empty() {
+                egui::Frame::none().fill(RAIL).rounding(6.0).inner_margin(8.0).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(format!("🔊 {}", tr("In the call:"))).small().color(GREEN));
+                        for id in people {
+                            let name = s.members.iter().find(|(m, _)| m.id == id).map(|(m, _)| m.name.clone()).unwrap_or_else(|| self.my_name.clone());
+                            let r = self.face_plain(ui, node, id, &name, 22.0, None, RAIL);
+                            if self.speaking(node, id) { ui.painter().circle_stroke(r.rect.center(), 12.5, egui::Stroke::new(2.0_f32, GREEN)); }
+                            let r = r.union(ui.label(egui::RichText::new(&name).small()));
+                            if id != node.my_id() { r.context_menu(|ui| self.volume_menu(ui, id, &name)); }
+                        }
+                        if node.voice_channel() != Some((s.id, ch)) && ui.small_button(tr("Join")).clicked() { if let Err(e) = node.join_voice(s.id, ch) { self.toast(e.to_string()); } }
+                    });
+                });
+            }
+        }
+    }
 
     pub fn server_sidebar(&mut self, ui: &mut egui::Ui, node: &Node, sid: ServerId, cur: ChannelId) {
         let Some(s) = self.server(sid) else { return };
@@ -38,69 +247,36 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.menu_button("⏷", |ui| {
                         if ui.button(format!("➕ {}", tr("Invite people / export"))).clicked() { self.modal = Modal::ExportServer(sid); self.srv_export.clear(); self.srv_pass.clear(); ui.close_menu(); }
-                        if owner && ui.button(format!("⚙ {}", tr("Server settings"))).clicked() { self.modal = Modal::ServerSettings(sid); self.srv_name = s.name.clone(); self.srv_icon = s.icon.clone(); self.srv_msg.clear(); ui.close_menu(); }
+                        let manage = owner || s.my_perms & (reaper_core::server::perm::MANAGE_CHANNELS | reaper_core::server::perm::MANAGE_ROLES | reaper_core::server::perm::BAN) != 0;
+                        if manage && ui.button(format!("⚙ {}", tr("Server settings"))).clicked() { self.modal = Modal::ServerSettings(sid); self.srv_tab = if owner { 0 } else { 1 }; self.srv_name = s.name.clone(); self.srv_icon = s.icon.clone(); self.srv_msg.clear(); ui.close_menu(); }
+                        if s.my_perms & reaper_core::server::perm::MANAGE_CHANNELS != 0 {
+                            if ui.button(format!("➕ {}", tr("Create channel"))).clicked() { self.new_channel.clear(); self.modal = Modal::NewChannel(sid, None); ui.close_menu(); }
+                            if ui.button(format!("📁 {}", tr("Create category"))).clicked() { self.cat_name.clear(); self.modal = Modal::NewCategory(sid); ui.close_menu(); }
+                        }
+                        if ui.button(format!("👤 {}", tr("Edit my server profile"))).clicked() { self.open_server_profile(node, sid); ui.close_menu(); }
+                        let tm = node.threads_muted(sid);
+                        if ui.button(if tm { format!("🧵 {}", tr("Unmute threads")) } else { format!("🧵 {}", tr("Mute threads (pings still show up)")) }).clicked() { node.set_threads_muted(sid, !tm); ui.close_menu(); }
                         if ui.button(if s.muted { format!("🔔 {}", tr("Unmute server")) } else { format!("🔕 {}", tr("Mute server (pings still notify)")) }).clicked() { node.set_server_muted(sid, !s.muted); ui.close_menu(); }
                         ui.separator();
                         if ui.button(egui::RichText::new(tr("Leave server")).color(DND)).clicked() { self.modal = Modal::LeaveServer(sid); ui.close_menu(); }
                     });
                 });
             });
-            ui.label(egui::RichText::new(trf("{n} of {max} members", &[("n", &s.members.len().to_string()), ("max", &MAX_MEMBERS.to_string())])).small().color(DIM));
+            if s.is_community { ui.label(egui::RichText::new(trf("{n} members", &[("n", &s.members.len().to_string())])).small().color(DIM)); }
+            else { ui.label(egui::RichText::new(trf("{n} of {max} members", &[("n", &s.members.len().to_string()), ("max", &MAX_MEMBERS.to_string())])).small().color(DIM)); }
             ui.separator();
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(tr("TEXT CHANNELS")).small().strong().color(MUTED));
-                if owner { ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if ui.small_button("+").on_hover_text(tr("Create channel")).clicked() { self.modal = Modal::ServerSettings(sid); self.srv_name = s.name.clone(); self.srv_icon = s.icon.clone(); } }); }
-            });
-            let mentions = node.server_mentions(sid);
-            for (ch, unread) in s.channels.iter().filter(|c| !reaper_core::server::is_voice_channel(&c.0.name)) {
-                let sel = ch.id == cur;
-                let ch_mentions = if mentions.is_empty() { 0 } else { node.server_messages(sid, ch.id).iter().filter(|m| mentions.contains(&m.id)).count() };
-                let w = ui.available_width();
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
-                if sel { ui.painter().rect_filled(rect, 4.0, ACTIVE); } else if resp.hovered() { ui.painter().rect_filled(rect, 4.0, HOVER); }
-                let bright = sel || (*unread > 0 && !s.muted) || ch_mentions > 0;
-                if bright && !sel { ui.painter().rect_filled(egui::Rect::from_center_size(rect.left_center() - Vec2::new(10.0, 0.0), Vec2::new(4.0, 8.0)), 2.0, BRIGHT); }
-                let font = egui::FontId::proportional(15.0);
-                ui.painter().text(rect.left_center() + Vec2::new(8.0, 0.0), egui::Align2::LEFT_CENTER, format!("#  {}", ch.name), font, if bright { BRIGHT } else { MUTED });
-                if ch_mentions > 0 { widgets::badge_at(ui.painter(), rect.right_center() - Vec2::new(16.0, 0.0), ch_mentions, SIDEBAR); }
-                if resp.clicked() { self.view = View::Server(sid, ch.id); self.dirty = true; }
-            }
-            // Voice channels: click to join; who's in each is listed under it.
-            let voice: Vec<_> = s.channels.iter().filter(|c| reaper_core::server::is_voice_channel(&c.0.name)).map(|c| c.0.clone()).collect();
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(tr("VOICE CHANNELS")).small().strong().color(MUTED));
-                if owner { ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if ui.small_button("+").on_hover_text(tr("Create voice channel")).clicked() { self.modal = Modal::ServerSettings(sid); self.srv_name = s.name.clone(); self.srv_icon = s.icon.clone(); self.new_channel_voice = true; } }); }
-            });
-            if voice.is_empty() { ui.label(egui::RichText::new(if owner { tr("None yet. Use + to make one.") } else { tr("None yet.") }).small().color(DIM)); }
-            let mine = node.voice_channel();
-            for ch in voice {
-                let here = mine == Some((sid, ch.id));
-                let w = ui.available_width();
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
-                if here { ui.painter().rect_filled(rect, 4.0, ACTIVE); } else if resp.hovered() { ui.painter().rect_filled(rect, 4.0, HOVER); }
-                let name = ch.name.trim_start_matches(reaper_core::server::VOICE_PREFIX);
-                ui.painter().text(rect.left_center() + Vec2::new(8.0, 0.0), egui::Align2::LEFT_CENTER, format!("🔊  {name}"), egui::FontId::proportional(15.0), if here { BRIGHT } else { MUTED });
-                if resp.on_hover_text(if here { tr("You're in this channel") } else { tr("Join voice") }).clicked() {
-                    self.view = View::Server(sid, ch.id);
-                    if !here { if let Err(e) = node.join_voice(sid, ch.id) { self.toast(e.to_string()); } }
-                    self.dirty = true;
+            let news: Vec<reaper_node::InboxItem> = node.inbox().into_iter().filter(|x| x.server == sid && !x.read).collect();
+            if !news.is_empty() {
+                let pings = news.iter().filter(|x| x.ping).count();
+                let label = if pings > 0 { trf("📍 {n} mentions / new in your threads", &[("n", &news.len().to_string())]) } else { trf("🔔 {n} new in your threads", &[("n", &news.len().to_string())]) };
+                if ui.add(egui::Button::new(egui::RichText::new(label).color(Color32::WHITE)).fill(if pings > 0 { DND } else { accent() })).clicked() {
+                    let it = &news[0];
+                    node.inbox_read(it.msg);
+                    self.view = View::Server(sid, it.channel); self.jump_to = Some(it.msg); self.highlight = Some((it.msg, std::time::Instant::now())); self.dirty = true;
                 }
-                let people = node.voice_participants(sid, ch.id);
-                for id in people {
-                    let name = s.members.iter().find(|(m, _)| m.id == id).map(|(m, _)| m.name.clone()).unwrap_or_else(|| if id == node.my_id() { self.my_name.clone() } else { "?".into() });
-                    let speaking = self.speaking(node, id);
-                    ui.horizontal(|ui| {
-                        ui.add_space(26.0);
-                        let r = self.face_plain(ui, node, id, &name, 20.0, None, SIDEBAR);
-                        if speaking { ui.painter().circle_stroke(r.rect.center(), 11.5, egui::Stroke::new(2.0_f32, GREEN)); }
-                        let lr = ui.add(egui::Label::new(egui::RichText::new(&name).small().color(if speaking { BRIGHT } else { MUTED })).sense(Sense::click()));
-                        let r = r.union(lr);
-                        if r.clicked() { self.open_profile(id, r.rect.right_top()); }
-                        if id != node.my_id() { r.context_menu(|ui| self.volume_menu(ui, id, &name)); }
-                    });
-                }
+                ui.add_space(4.0);
             }
+            self.channel_tree(ui, node, &s, cur);
         });
     }
 
@@ -154,7 +330,11 @@ impl App {
         if people.is_empty() { ui.label(egui::RichText::new(tr("Nobody is here yet.")).color(MUTED)); }
         ui.add_space(16.0);
         if here {
+            self.group_video(ui, node, sid, ch.id);
+            ui.add_space(8.0);
             if ui.add(egui::Button::new(egui::RichText::new(format!("📵 {}", tr("Leave voice"))).color(Color32::WHITE)).fill(DND)).clicked() { node.leave_voice(); self.dirty = true; }
+        } else if !node.may_post(sid, ch.id) {
+            ui.label(egui::RichText::new(tr("Only some roles can join this voice channel.")).color(MUTED));
         } else if ui.add(egui::Button::new(egui::RichText::new(format!("🔊 {}", tr("Join voice"))).color(Color32::WHITE)).fill(GREEN)).clicked() {
             if let Err(e) = node.join_voice(sid, ch.id) { self.toast(e.to_string()); }
             self.dirty = true;
@@ -163,31 +343,75 @@ impl App {
 
     pub fn channel_view(&mut self, ui: &mut egui::Ui, node: &Node, sid: ServerId, ch: ChannelId) {
         let Some(s) = self.server(sid) else { return };
-        let Some(chan) = s.channels.iter().find(|c| c.0.id == ch).map(|c| c.0.clone()).or_else(|| s.channels.first().map(|c| c.0.clone())) else { return };
-        if chan.id != ch { self.view = View::Server(sid, chan.id); }
-        if reaper_core::server::is_voice_channel(&chan.name) { return self.voice_room(ui, node, sid, &chan); }
-        ui.horizontal(|ui| {
+        // A thread isn't a real channel: it's derived from the post that started it.
+        let starter = node.thread_starter(sid, ch);
+        let chan = match &starter {
+            Some(m) => reaper_core::server::Channel { id: ch, name: m.body.lines().next().unwrap_or("").chars().take(48).collect() },
+            None => { let Some(c) = s.channels.iter().find(|c| c.0.id == ch).map(|c| c.0.clone()).or_else(|| s.channels.first().map(|c| c.0.clone())) else { return }; c }
+        };
+        if starter.is_none() && chan.id != ch { self.view = View::Server(sid, chan.id); }
+        if starter.is_none() && reaper_core::server::is_thread_channel(&chan.name) { return self.forum_view(ui, node, &s, &chan); }
+        let can_post = node.may_post(sid, chan.id);
+        let live = starter.as_ref().map(|m| node.thread_live(sid, m.id));
+        if reaper_core::server::is_voice_channel(&chan.name) && !s.is_group { return self.voice_room(ui, node, sid, &chan); }
+        let group = s.is_group;
+        if group { self.group_header(ui, node, &s); }
+        if let (Some(m), Some(lv)) = (&starter, &live) {
+            self.thread_header(ui, node, sid, m, lv);
+            // Key-locked and not unlocked yet: ask for the key instead of showing it.
+            if matches!(node.thread_lock(sid, m.id), reaper_core::server::ThreadLock::Key { .. }) && !node.thread_unlocked(m.id) {
+                ui.separator();
+                ui.add_space(30.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new("🔒").size(40.0));
+                    ui.label(egui::RichText::new(tr("This thread is locked. Enter its key to read and reply.")).color(MUTED));
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.unlock_pass).password(true).hint_text(tr("Key")).desired_width(220.0));
+                    let go = ui.button(tr("Unlock")).clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    if go {
+                        if node.unlock_thread(sid, m.id, &self.unlock_pass) { self.unlock_pass.clear(); } else { self.toast(tr("That key doesn't open this thread.").to_string()); }
+                    }
+                });
+                return;
+            }
+        }
+        else if !group { ui.horizontal(|ui| {
             ui.label(egui::RichText::new(format!("#  {}", chan.name)).strong().size(16.0).color(BRIGHT));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.selectable_label(self.search_open, "🔍").on_hover_text(tr("Search messages (Ctrl+F)")).clicked() { self.search_open = !self.search_open; }
             });
-            ui.label(egui::RichText::new(tr("Messages go straight to the other members over Tor. The newest 100 per channel are kept.")).small().color(DIM));
         });
+        // On its own line (after a right-to-left area there's no room left: it would run off-screen).
+        let info = if s.is_community { tr("Announcements reach members through the host's cloud. The newest 100 per channel are kept.") } else { tr("Messages go straight to the other members over Tor. The newest 100 per channel are kept.") };
+        ui.add(egui::Label::new(egui::RichText::new(info).small().color(DIM)).truncate(true)); }
+        self.notice_banner(ui, node, sid);
         ui.separator();
         let me = node.my_id();
         let blocked: Vec<reaper_core::identity::PublicId> = self.contacts.iter().filter(|c| c.blocked).map(|c| c.id).collect();
+        let thread_full = matches!(live, Some(reaper_node::ThreadLive::Full));
         egui::TopBottomPanel::bottom("srv-composer").frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(0.0, 6.0))).show_separator_line(false).show_inside(ui, |ui| {
-            egui::Frame::none().fill(ACTIVE).rounding(8.0).inner_margin(egui::Margin::symmetric(10.0, 8.0)).show(ui, |ui| {
-                let r = ui.add(egui::TextEdit::singleline(&mut self.input).hint_text(trf("Message #{channel}", &[("channel", &chan.name)])).frame(false).desired_width(f32::INFINITY));
-                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.input.trim().is_empty() {
+            if !can_post { ui.label(egui::RichText::new(if s.is_community { tr("Only the host and people with the right role post in this channel. Talk in the threads.") } else { tr("Only some roles can post in this channel.") }).color(MUTED)); return; }
+            if thread_full { ui.label(egui::RichText::new(trf("This thread is full ({n} people). You can read it; you'll be able to join when someone leaves.", &[("n", &reaper_core::server::MAX_THREAD_LIVE.to_string())])).color(IDLE)); return; }
+            self.compose_bar(ui);
+            egui::Frame::none().fill(ACTIVE).rounding(8.0).inner_margin(egui::Margin::symmetric(10.0, 8.0)).show(ui, |ui| { ui.horizontal(|ui| {
+                if ui.button("📎").on_hover_text(tr("Attach a file")).clicked() { self.pick_server_file(node, sid, chan.id); }
+                // Enter sends, Shift+Enter starts a new line (taken before the box sees it).
+                let send = ui.ctx().memory(|m| m.has_focus(egui::Id::new("srv-input"))) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                let r = ui.add(egui::TextEdit::multiline(&mut self.input).id(egui::Id::new("srv-input")).desired_rows(1).hint_text(if group { trf("Message {group}", &[("group", &crate::ui_home::group_title(&s.name))]) } else { trf("Message #{channel}", &[("channel", &chan.name)]) }).frame(false).desired_width(f32::INFINITY));
+                if send && !self.input.trim().is_empty() {
                     let text = std::mem::take(&mut self.input);
-                    if let Err(e) = node.send_server_message(sid, chan.id, &text) { self.toast(e.to_string()); }
+                    let res = if let Some(e) = self.editing.take() { node.edit_server_message(sid, e, &text) }
+                        else if let Some((to, _, _)) = self.reply_to.take() { node.reply_server_message(sid, chan.id, to, &text) }
+                        else { node.send_server_message(sid, chan.id, &text) };
+                    if let Err(e) = res { self.toast(e.to_string()); }
                     r.request_focus();
                 }
-            });
+            }); });
         });
-        let msgs = node.server_messages(sid, chan.id);
+        let mut msgs = node.server_messages(sid, chan.id);
+        if let Some(m) = &starter { msgs.insert(0, m.clone()); } // the opening post first
         let pinged = node.server_mentions(sid);
+        let edited = node.edited_server_messages(sid, chan.id);
+        let by_id: std::collections::HashMap<[u8; 16], (String, String)> = msgs.iter().map(|m| (m.id, (m.author_name.clone(), reaper_core::server::split_reply(&m.body).1))).collect();
         if self.last_channel != Some((sid, chan.id)) { self.last_channel = Some((sid, chan.id)); self.msg_window = crate::MSG_PAGE; self.scroll_fix = None; self.pending_offset = None; }
         let runs = widgets::runs(msgs.len(), |a, b| msgs[a].author == msgs[b].author && msgs[a].body == msgs[b].body);
         let (start, scroll) = self.visible_from(runs.len(), runs.iter().position(|r| self.jump_to.map_or(false, |j| (r.0..r.0 + r.1).any(|k| msgs[k].id == j))));
@@ -195,8 +419,13 @@ impl App {
             if start > 0 { ui.vertical_centered(|ui| { ui.spinner(); ui.label(egui::RichText::new(tr("Loading older messages…")).small().color(DIM)); }); }
             if msgs.is_empty() {
                 ui.add_space(20.0);
-                ui.label(egui::RichText::new(trf("Welcome to #{channel}!", &[("channel", &chan.name)])).size(24.0).strong().color(BRIGHT));
-                ui.label(egui::RichText::new(tr("This is the start of the channel.")).color(MUTED));
+                if group {
+                    ui.label(egui::RichText::new(crate::ui_home::group_title(&s.name)).size(24.0).strong().color(BRIGHT));
+                    ui.label(egui::RichText::new(tr("This is the start of the group.")).color(MUTED));
+                } else {
+                    ui.label(egui::RichText::new(trf("Welcome to #{channel}!", &[("channel", &chan.name)])).size(24.0).strong().color(BRIGHT));
+                    ui.label(egui::RichText::new(tr("This is the start of the channel.")).color(MUTED));
+                }
             }
             let mut prev: Option<(reaper_core::identity::PublicId, u64)> = None;
             for &(first, count) in &runs[start..] {
@@ -218,29 +447,47 @@ impl App {
                         ui.vertical(|ui| {
                             if !grouped {
                                 ui.horizontal(|ui| {
-                                    let card = if m.author == me { self.my_card.clone() } else { self.contacts.iter().find(|c| c.id == m.author).map(|c| c.card.clone()).unwrap_or_default() };
-                                    let nr = ui.add(egui::Label::new(crate::ui_profile::styled_name(&m.author_name, &card, 15.0, BRIGHT).strong()).sense(Sense::click()));
+                                    let card = if m.author == me { self.my_card.clone() } else { self.contacts.iter().find(|c| c.id == m.author).map(|c| c.card.clone()).or_else(|| node.member_card(m.author)).unwrap_or_default() };
+                                    let rc = crate::ui_roles::role_color(&s.layout, &m.author).unwrap_or(BRIGHT);
+                                    let nr = ui.add(egui::Label::new(crate::ui_profile::styled_name(&m.author_name, &card, 15.0, rc).strong()).sense(Sense::click()));
+                                    crate::ui_roles::underline_on_hover(ui, &nr, rc);
                                     if nr.clicked() || nr.secondary_clicked() { self.open_profile(m.author, nr.rect.right_top()); }
                                     if m.author == s.owner { ui.label(egui::RichText::new("👑").small()).on_hover_text(tr("Server owner")); }
+                                    else if let Some(r) = crate::ui_roles::top_role(&s.layout, &m.author) { ui.label(egui::RichText::new(&r.name).small().color(Color32::from_rgb(r.color[0], r.color[1], r.color[2]))); }
                                     ui.label(egui::RichText::new(widgets::when(m.sent_at)).small().color(DIM)).on_hover_text(widgets::when_full(m.sent_at));
                                 });
                             }
+                            // A reply: "↩ name: text" first (click to jump there).
+                            let (reply_to, text) = reaper_core::server::split_reply(&m.body);
+                            if let Some(to) = reply_to {
+                                let (n, t) = by_id.get(&to).cloned().unwrap_or_else(|| (String::new(), tr("(a message that's no longer here)").to_string()));
+                                if quote_line(ui, &n, &t).clicked() { self.jump_to = Some(to); self.highlight = Some((to, std::time::Instant::now())); }
+                            }
                             if count > 1 {
                                 ui.horizontal_top(|ui| {
-                                    ui.vertical(|ui| self.message_body(ui, m.id, &m.body, m.author != me));
+                                    ui.vertical(|ui| self.server_body(ui, node, sid, m.author, m.id, &text, m.author != me));
                                     widgets::repeat_badge(ui, count, msgs[first].sent_at, m.sent_at);
                                 });
-                            } else { self.message_body(ui, m.id, &m.body, m.author != me); }
+                            } else { self.server_body(ui, node, sid, m.author, m.id, &text, m.author != me); }
+                            if edited.contains(&m.id) { ui.label(egui::RichText::new(tr("(edited)")).small().color(DIM)); }
+                            self.local_video_cards(ui, m.id, &m.body, &[]);
                         });
                     });
                 }); });
                 if lit && self.jump_to.is_some() { resp.scroll_to_me(Some(egui::Align::Center)); self.jump_to = None; }
-                let (mine, body) = (m.author == me, m.body.clone());
-                resp.context_menu(|ui| {
-                    if ui.button(tr("Copy text")).clicked() { ui.ctx().copy_text(body.clone()); ui.close_menu(); }
-                    let label = if count > 1 { trf("Delete all {n} for everyone", &[("n", &count.to_string())]) } else { tr("Delete for everyone").to_string() };
-                    if mine && ui.button(egui::RichText::new(label).color(DND)).clicked() { for mid in &all_ids { node.delete_server_message(sid, *mid); } ui.close_menu(); }
-                });
+                let mine = m.author == me;
+                let text_only = reaper_core::server::split_reply(&m.body).1;
+                let can_del = mine || s.my_perms & reaper_core::server::perm::MANAGE_MESSAGES != 0;
+                let label = if count > 1 { trf("Delete all {n} for everyone", &[("n", &count.to_string())]) } else { tr("Delete for everyone").to_string() };
+                let mut act = None;
+                if let Some(a) = more_button(ui, &resp, egui::Id::new(("srv-more", m.id)), can_post, mine, can_del, count, &label) { act = Some(a); }
+                match act {
+                    Some(MsgAction::Reply) => { self.reply_to = Some((m.id, m.author_name.clone(), text_only.clone())); self.editing = None; ui.ctx().memory_mut(|x| x.request_focus(egui::Id::new("srv-input"))); }
+                    Some(MsgAction::Edit) => { self.editing = Some(m.id); self.reply_to = None; self.input = text_only.clone(); ui.ctx().memory_mut(|x| x.request_focus(egui::Id::new("srv-input"))); }
+                    Some(MsgAction::Copy) => ui.ctx().copy_text(text_only.clone()),
+                    Some(MsgAction::Delete) => { for mid in &all_ids { node.delete_server_message(sid, *mid); } }
+                    None => {}
+                }
             }
         });
         self.after_scroll(&out, start);
@@ -250,16 +497,24 @@ impl App {
         let Some(s) = self.server(sid) else { return };
         let me = node.my_id();
         let owner = s.owner == me;
-        let (on, off): (Vec<_>, Vec<_>) = s.members.iter().cloned().partition(|(_, online)| *online);
-        for (title, list) in [(tr("ONLINE"), on), (tr("OFFLINE"), off)] {
+        let _ = owner;
+        let (on, mut off): (Vec<_>, Vec<_>) = s.members.iter().cloned().partition(|(_, online)| *online);
+        // Big communities: show who's around and the first few hundred, not thousands of rows.
+        let more = off.len().saturating_sub(200);
+        off.truncate(200);
+        if more > 0 { ui.label(egui::RichText::new(trf("{n} members", &[("n", &s.members.len().to_string())])).small().strong().color(MUTED)); }
+        // "Connected" = data exchanged with them in the last 3 minutes (or a friend who's online):
+        // in servers you don't connect to everyone, so "online" would be a guess.
+        for (title, list) in [(tr("CONNECTED"), on), (tr("DISCONNECTED"), off)] {
             if list.is_empty() { continue; }
             ui.label(egui::RichText::new(format!("{title} — {}", list.len())).small().strong().color(MUTED));
             for (m, online) in list {
-                let r = widgets::row_behind(ui, egui::Id::new(("member", m.id.0)), |ui| { ui.horizontal(|ui| {
+                let r = widgets::row_behind_menu(ui, egui::Id::new(("member", m.id.0)), |ui| { ui.horizontal(|ui| {
                     self.face(ui, node, m.id, &m.name, 32.0, Some(if online { reaper_core::presence::Status::Online } else { reaper_core::presence::Status::Offline }), SIDEBAR);
-                    let card = if m.id == me { self.my_card.clone() } else { self.contacts.iter().find(|c| c.id == m.id).map(|c| c.card.clone()).unwrap_or_default() };
+                    let card = if m.id == me { self.my_card.clone() } else { self.contacts.iter().find(|c| c.id == m.id).map(|c| c.card.clone()).or_else(|| node.member_card(m.id)).unwrap_or_default() };
                     ui.vertical(|ui| {
-                        ui.label(crate::ui_profile::styled_name(&m.name, &card, 14.0, if online { BRIGHT } else { DIM }));
+                        let rc = crate::ui_roles::role_color(&s.layout, &m.id).unwrap_or(BRIGHT);
+                        ui.label(crate::ui_profile::styled_name(&m.name, &card, 14.0, if online { rc } else { DIM }));
                         if !card.status_text.is_empty() { ui.label(egui::RichText::new(&card.status_text).small().color(DIM)); }
                     });
                     if m.id == s.owner { ui.label("👑").on_hover_text(tr("Server owner")); }
@@ -268,17 +523,30 @@ impl App {
                 r.context_menu(|ui| {
                     ui.label(egui::RichText::new(format!("{}#{}", name, mid.discriminator())).small().color(MUTED));
                     if mid != me && self.contacts.iter().any(|c| c.id == mid) && ui.button(tr("Message")).clicked() { self.open_dm(mid); ui.close_menu(); }
-                    if owner && mid != me && ui.button(egui::RichText::new(tr("Remove and ban")).color(DND)).on_hover_text(tr("Bans them and changes the server key, so their copy of the server file can't read new messages. Members who are offline get the new key from your cloud bulletin.")).clicked() {
-                        if let Err(e) = node.kick_member(sid, mid) { self.toast(e.to_string()); }
-                        ui.close_menu();
-                    }
+                    self.member_mod_menu(ui, node, &s, mid);
                 });
             }
             ui.add_space(8.0);
         }
     }
 
+    /// Roles and ban, for the owner and moderators who outrank this member.
+    pub fn member_mod_menu(&mut self, ui: &mut egui::Ui, node: &Node, s: &ServerView, mid: reaper_core::identity::PublicId) {
+        let me = node.my_id();
+        if mid == me { self.member_roles_menu(ui, node, s, mid); return; }
+        self.member_roles_menu(ui, node, s, mid);
+        let outranks = s.owner == me || (s.my_perms & reaper_core::server::perm::BAN != 0 && mid != s.owner && s.layout.top_rank(&me) < s.layout.top_rank(&mid));
+        if !outranks { return; }
+        ui.separator();
+        let why = if s.is_community { tr("Bans them: it goes on the ban list in the server's cloud bulletin, everyone refuses them and their app removes the server. (No key change: that would need a key per member.)") } else { tr("Bans them and changes the server key, so their copy of the server file can't read new messages. Members who are offline get the new key from your cloud bulletin.") };
+        if ui.button(egui::RichText::new(format!("⛔ {}", tr("Remove and ban"))).color(DND)).on_hover_text(why).clicked() {
+            match node.kick_member(s.id, mid) { Ok(()) => self.toast(tr("Banned.").to_string()), Err(e) => self.toast(e.to_string()) }
+            ui.close_menu();
+        }
+    }
+
     pub fn modals(&mut self, ctx: &egui::Context, node: &Node) {
+        self.poll_qr_join(node);
         match self.modal.clone() {
             Modal::None => {}
             Modal::AddServer => self.add_server_modal(ctx, node),
@@ -299,6 +567,13 @@ impl App {
             Modal::SharePicker => self.share_picker(ctx, node),
             Modal::Transfer => self.transfer_modal(ctx, node),
             Modal::Image(p) => self.image_viewer(ctx, &p),
+            Modal::NewGroup => self.group_modal(ctx, node, None),
+            Modal::AddToGroup(g) => self.group_modal(ctx, node, Some(g)),
+            Modal::NewChannel(id, cat) => self.new_channel_modal(ctx, node, id, cat),
+            Modal::NewCategory(id) => self.new_category_modal(ctx, node, id),
+            Modal::PostFile => self.post_file_modal(ctx, node),
+            Modal::ServerProfile(id) => self.server_profile_modal(ctx, node, id),
+            Modal::Inbox => self.inbox_modal(ctx, node),
         }
     }
 
@@ -320,23 +595,34 @@ impl App {
                 ui.colored_label(IDLE, tr("To host a server, link a cloud account first (Settings > Cloud backups). The server keeps its settings and keys there, so members who were offline still get changes, like a new key after you remove someone."));
                 if ui.button(tr("Open settings")).clicked() { self.show_settings = true; self.settings_tab = crate::ui_settings::STab::Cloud; }
             }
+            ui.label(egui::RichText::new(tr("Google Drive is recommended for hosting: members can leave notices on your server's bulletin, so new threads and members are found without connecting to anyone. Dropbox works too (members then find each other through other members).")).small().color(DIM));
+            ui.checkbox(&mut self.srv_community, tr("Community (no member limit)"))
+                .on_hover_text(tr("Only you (and roles you allow) post in its channels; everyone else talks in threads. Each thread connects at most 30 people at a time and everything else goes through cloud storage, so it stays fast however big the community gets."));
             if ui.add_enabled(can_host && !self.srv_name.trim().is_empty(), egui::Button::new(egui::RichText::new(tr("Create")).color(Color32::WHITE)).fill(accent())).clicked() {
-                match node.create_server(&self.srv_name, self.srv_icon.take()) {
+                let made = if self.srv_community { node.create_community(&self.srv_name, self.srv_icon.take()) } else { node.create_server(&self.srv_name, self.srv_icon.take()) };
+                match made {
                     Ok(id) => { let ch = node.servers().into_iter().find(|s| s.id == id).and_then(|s| s.channels.first().map(|c| c.0.id)).unwrap_or_default(); self.view = View::Server(id, ch); self.modal = Modal::None; self.srv_name.clear(); self.dirty = true; }
                     Err(e) => self.srv_msg = e.to_string(),
                 }
             }
             ui.separator();
             ui.label(egui::RichText::new(tr("Join with a server file or string")).strong().color(BRIGHT));
-            ui.add(egui::TextEdit::multiline(&mut self.srv_import).desired_rows(3).hint_text("reaper-srv1:…").desired_width(f32::INFINITY));
+            ui.add(egui::TextEdit::multiline(&mut self.srv_import).desired_rows(3).hint_text("anarchia-srv1:…").desired_width(f32::INFINITY));
             ui.add(egui::TextEdit::singleline(&mut self.srv_pass).password(true).hint_text(tr("Passphrase (if it has one)")).desired_width(260.0));
             ui.horizontal(|ui| {
                 if ui.add_enabled(!self.srv_import.trim().is_empty(), egui::Button::new(tr("Join with string"))).clicked() {
                     let pass = (!self.srv_pass.is_empty()).then_some(self.srv_pass.as_str());
-                    match node.import_server_string(&self.srv_import, pass) { Ok(id) => self.joined(node, id), Err(e) => self.srv_msg = e.to_string() }
+                    if reaper_core::server::QrInvite::is(&self.srv_import) {
+                        let (n, t, slot, c) = (node.clone(), self.srv_import.clone(), self.qr_join.clone(), self.ctx.clone());
+                        self.rt.spawn(async move { let r = n.import_server_qr(&t).await.map_err(|e| e.to_string()); *slot.lock().unwrap() = Some(r); c.request_repaint(); });
+                        self.modal = Modal::None;
+                    } else {
+                        match node.import_server_string(&self.srv_import, pass) { Ok(id) => self.joined(node, id), Err(e) => self.srv_msg = e.to_string() }
+                    }
                 }
+                if ui.button(format!("📷 {}", tr("Read a QR image"))).clicked() { self.read_qr_image(node); }
                 if ui.button(format!("📂 {}", tr("Open server file…"))).clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("Anarchia server", &["reaperserver"]).pick_file() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("Anarchia server", &["anarchiaserver", "reaperserver"]).pick_file() {
                         match std::fs::read(&p) {
                             Ok(data) => {
                                 let pass = (!self.srv_pass.is_empty()).then_some(self.srv_pass.as_str());
@@ -355,7 +641,134 @@ impl App {
 
     fn joined(&mut self, node: &Node, id: ServerId) {
         let ch = node.servers().into_iter().find(|s| s.id == id).and_then(|s| s.channels.first().map(|c| c.0.id)).unwrap_or_default();
-        self.view = View::Server(id, ch); self.modal = Modal::None; self.srv_import.clear(); self.srv_pass.clear(); self.dirty = true;
+        self.view = View::Server(id, ch); self.srv_import.clear(); self.srv_pass.clear(); self.dirty = true;
+        // Ask whether they want a different name / picture just for this server.
+        self.open_server_profile(node, id);
+    }
+    /// Community on Google Drive: one click (Google's picker) so my app can leave "I'm here"
+    /// notices on the host's file instead of connecting to people.
+    fn notice_banner(&mut self, ui: &mut egui::Ui, node: &Node, sid: ServerId) {
+        if self.notice_skip.contains(&sid) || !reaper_cloud::picker::available(&self.keys) { return; }
+        let Some(file) = node.notice_file(sid) else { return };
+        let status = self.notice_busy.lock().unwrap().clone();
+        egui::Frame::none().fill(SIDEBAR).rounding(6.0).inner_margin(8.0).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(tr("One click lets your app tell this server you're here (and where your posts are) through the host's Google Drive, instead of connecting to people.")).small());
+                match status.as_deref() {
+                    Some(s) => { ui.label(egui::RichText::new(s).small().color(MUTED)); }
+                    None => {
+                        if ui.button(tr("Connect")).clicked() {
+                            let (n, keys, busy, ctx, web) = (node.clone(), self.keys.clone(), self.notice_busy.clone(), ui.ctx().clone(), self.web_cmd.clone());
+                            *busy.lock().unwrap() = Some(tr("Waiting for you in the browser…").into());
+                            self.rt.spawn(async move {
+                                let res = async {
+                                    let store = crate::STORE.lock().unwrap().clone().ok_or(reaper_node::backup::BackupError::NotLinked)?;
+                                    let token = store.fresh_token().await?;
+                                    let p = reaper_cloud::picker::begin_pick(&keys, &token, &file).await?;
+                                    // No browser (the VM): Google's picker opens inside Anarchia.
+                                    if crate::vm_no_browser() { *web.lock().unwrap() = Some(Some(p.url.clone())); *busy.lock().unwrap() = Some(tr("Pick the file in the window…").into()); ctx.request_repaint(); }
+                                    else { ctx.open_url(egui::OpenUrl::new_tab(&p.url)); }
+                                    p.finish(std::time::Duration::from_secs(300)).await
+                                }.await;
+                                if crate::vm_no_browser() { *web.lock().unwrap() = Some(None); }
+                                match res { Ok(()) => { n.notice_granted(sid); *busy.lock().unwrap() = None; } Err(e) => { *busy.lock().unwrap() = Some(format!("{}: {e}", tr("Didn't work"))); } }
+                                ctx.request_repaint();
+                            });
+                        }
+                        if ui.small_button(tr("Not now")).clicked() { self.notice_skip.insert(sid); }
+                    }
+                }
+                if status.as_deref().map_or(false, |s| s.starts_with(&*tr("Didn't work"))) && ui.small_button(tr("Not now")).clicked() { self.notice_skip.insert(sid); *self.notice_busy.lock().unwrap() = None; }
+            });
+        });
+    }
+    /// Replies in my threads and pings: click one to go there.
+    fn inbox_modal(&mut self, ctx: &egui::Context, node: &Node) {
+        let mut open = true;
+        egui::Window::new(format!("🔔 {}", tr("Inbox"))).open(&mut open).collapsible(false).default_width(460.0).default_height(480.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.inbox_pings_only, false, tr("All"));
+                ui.selectable_value(&mut self.inbox_pings_only, true, format!("📍 {}", tr("Mentions")));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { if ui.small_button(tr("Mark all read")).clicked() { node.inbox_read_all(); } });
+            });
+            ui.separator();
+            let items: Vec<reaper_node::InboxItem> = node.inbox().into_iter().filter(|x| !self.inbox_pings_only || x.ping).collect();
+            if items.is_empty() { ui.label(egui::RichText::new(tr("Nothing here. Replies in threads you started or wrote in, and messages that mention you, show up here.")).color(MUTED)); return; }
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                for it in items {
+                    let place = {
+                        let sv = self.servers.iter().find(|s| s.id == it.server);
+                        let where_ = node.thread_starter(it.server, it.channel).map(|m| format!("🧵 {}", m.body.lines().next().unwrap_or(""))).or_else(|| sv.and_then(|s| s.channels.iter().find(|c| c.0.id == it.channel)).map(|c| format!("#{}", c.0.name))).unwrap_or_default();
+                        format!("{} · {where_}", sv.map(|s| s.name.clone()).unwrap_or_default())
+                    };
+                    let resp = widgets::row_behind(ui, egui::Id::new(("inbox", it.msg)), |ui| {
+                        egui::Frame::none().inner_margin(6.0).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                if it.ping { ui.label(egui::RichText::new("📍").color(DND)).on_hover_text(tr("You were mentioned")); }
+                                else if !it.read { ui.label(egui::RichText::new("●").color(accent())); }
+                                ui.label(egui::RichText::new(&it.name).strong().color(if it.read { MUTED } else { BRIGHT }));
+                                ui.label(egui::RichText::new(widgets::when(it.at)).small().color(DIM));
+                            });
+                            ui.label(egui::RichText::new(&place).small().color(DIM));
+                            ui.label(egui::RichText::new(&it.snippet).color(if it.read { MUTED } else { BRIGHT }));
+                        });
+                    });
+                    if resp.clicked() {
+                        node.inbox_read(it.msg);
+                        self.view = View::Server(it.server, it.channel);
+                        self.jump_to = Some(it.msg);
+                        self.highlight = Some((it.msg, std::time::Instant::now()));
+                        self.modal = Modal::None;
+                        self.dirty = true;
+                    }
+                }
+            });
+        });
+        if !open { self.modal = Modal::None; }
+    }
+    pub fn open_server_profile(&mut self, node: &Node, id: ServerId) {
+        let (name, pic) = node.server_profile(id);
+        self.sp_name = name.unwrap_or_default();
+        self.sp_pic = pic;
+        self.modal = Modal::ServerProfile(id);
+    }
+    fn server_profile_modal(&mut self, ctx: &egui::Context, node: &Node, id: ServerId) {
+        let sname = self.server(id).map(|s| s.name).unwrap_or_default();
+        let mut open = true;
+        egui::Window::new(trf("Your profile in {server}", &[("server", &sname)])).open(&mut open).collapsible(false).default_width(380.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+            ui.label(egui::RichText::new(tr("Want a different name or picture just for this server? Leave them empty to use your usual ones.")).small().color(MUTED));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let tex = self.sp_pic.clone().and_then(|b| self.server_tex(ctx, &[0xfdu8; 16], &b));
+                if widgets::server_icon(ui, tex.as_ref(), if self.sp_name.is_empty() { &self.my_name } else { &self.sp_name }, 56.0, false).clicked() { self.pick_sp_pic(); }
+                ui.vertical(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.sp_name).hint_text(self.my_name.clone()).desired_width(220.0).char_limit(64));
+                    ui.horizontal(|ui| {
+                        if ui.small_button(tr("Choose a picture")).clicked() { self.pick_sp_pic(); }
+                        if self.sp_pic.is_some() && ui.small_button(tr("Use my usual picture")).clicked() { self.sp_pic = None; }
+                    });
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(egui::RichText::new(tr("Save")).color(Color32::WHITE)).fill(accent())).clicked() {
+                    let name = Some(self.sp_name.trim().to_string()).filter(|n| !n.is_empty());
+                    match node.set_server_profile(id, name, self.sp_pic.clone()) { Ok(()) => self.modal = Modal::None, Err(e) => self.toast(e.to_string()) }
+                }
+                if ui.button(tr("Keep my usual profile")).clicked() { let _ = node.set_server_profile(id, None, None); self.modal = Modal::None; }
+            });
+        });
+        if !open { self.modal = Modal::None; }
+    }
+    fn pick_sp_pic(&mut self) {
+        if let Some(p) = rfd::FileDialog::new().add_filter(tr("Images"), &["png", "jpg", "jpeg", "gif", "webp"]).pick_file() {
+            match std::fs::read(&p) {
+                Ok(b) if b.len() <= reaper_core::protocol::MAX_CARD_IMAGE => self.sp_pic = Some(b),
+                Ok(_) => self.toast(tr("That image is too big").to_string()),
+                Err(e) => self.toast(e.to_string()),
+            }
+        }
     }
 
     fn pick_icon(&mut self) {
@@ -367,34 +780,99 @@ impl App {
     fn export_modal(&mut self, ctx: &egui::Context, node: &Node, id: ServerId) {
         let Some(s) = self.server(id) else { self.modal = Modal::None; return };
         let mut open = true;
-        egui::Window::new(trf("Invite people to {name}", &[("name", &s.name)])).open(&mut open).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
-            ui.label(tr("Whoever has this file or string can join (while there's room) and read the channels. Share it only with people you want in. A passphrase keeps it safe if it leaks."));
-            if s.members.len() >= MAX_MEMBERS { ui.colored_label(IDLE, tr("The server is full right now.")); }
-            ui.add(egui::TextEdit::singleline(&mut self.srv_pass).password(true).hint_text(tr("Optional passphrase")).desired_width(260.0));
-            ui.checkbox(&mut self.srv_history, tr("Include message history in the string (it gets much longer)"));
+        egui::Window::new(trf("Invite people to {name}", &[("name", &s.name)])).open(&mut open).collapsible(false).default_width(480.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+            if s.members.len() >= MAX_MEMBERS && !s.is_community { ui.colored_label(IDLE, tr("The server is full right now.")); }
+            // Send it to friends: they get an invite with a Join button in their DMs.
+            ui.label(egui::RichText::new(tr("SEND INVITE TO A FRIEND")).small().strong().color(MUTED));
+            let friends: Vec<(reaper_core::identity::PublicId, String)> = self.contacts.iter().filter(|c| c.request == reaper_node::FriendState::Accepted && !c.blocked && !s.members.iter().any(|(m, _)| m.id == c.id)).map(|c| (c.id, c.name.clone())).collect();
+            if friends.is_empty() { ui.label(egui::RichText::new(tr("All your friends are in it already (or you have none yet).")).small().color(DIM)); }
+            egui::ScrollArea::vertical().max_height(200.0).id_source("invite-friends").show(ui, |ui| {
+                for (fid, name) in &friends {
+                    ui.horizontal(|ui| {
+                        let r = self.face_plain(ui, node, *fid, name, 24.0, None, CHAT);
+                        let _ = r;
+                        ui.label(name);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let sent = self.invite_pick.contains(fid);
+                            if ui.add_enabled(!sent, egui::Button::new(egui::RichText::new(if sent { tr("Sent") } else { tr("Invite") }).color(Color32::WHITE)).fill(if sent { ACTIVE } else { GREEN })).clicked() {
+                                self.send_server_invite(node, id, *fid);
+                                self.invite_pick.insert(*fid);
+                            }
+                        });
+                    });
+                }
+            });
+            ui.separator();
+            // Other ways: a QR code (screenshot it) or the server file.
+            if let Some(code) = node.export_server_qr(id) {
+                ui.horizontal(|ui| {
+                    if let Some(m) = reaper_core::friend::Invite::qr_matrix(&code) { widgets::qr(ui, &m, 2.5); }
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(tr("Or share this QR code (a screenshot works). Whoever opens it with \"Read a QR image\" joins.")).small().color(MUTED));
+                        if ui.button(format!("💾 {}", tr("Save QR image"))).clicked() { let n: String = s.name.chars().filter(|c| c.is_alphanumeric()).collect(); self.save_qr(&code, &format!("{n}-invite")); }
+                    });
+                });
+                ui.separator();
+            }
             ui.horizontal(|ui| {
-                let pass = (!self.srv_pass.is_empty()).then_some(self.srv_pass.clone());
-                if ui.button(tr("Make string")).clicked() { self.srv_export = node.export_server_string(id, pass.as_deref(), self.srv_history).unwrap_or_default(); }
+                ui.add(egui::TextEdit::singleline(&mut self.srv_pass).password(true).hint_text(tr("Optional passphrase for the file")).desired_width(220.0));
                 if ui.button(format!("💾 {}", tr("Save server file…"))).clicked() {
+                    let pass = (!self.srv_pass.is_empty()).then_some(self.srv_pass.clone());
                     let fname: String = s.name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect();
-                    if let Some(p) = rfd::FileDialog::new().set_file_name(format!("{fname}.reaperserver")).add_filter("Anarchia server", &["reaperserver"]).save_file() {
+                    if let Some(p) = rfd::FileDialog::new().set_file_name(format!("{fname}.anarchiaserver")).add_filter("Anarchia server", &["anarchiaserver"]).save_file() {
                         match node.export_server_file(id, pass.as_deref()).map(|b| std::fs::write(&p, b)) { Some(Ok(())) => self.toast(trf("Saved {file}", &[("file", &p.display().to_string())])), Some(Err(e)) => self.toast(e.to_string()), None => {} }
                     }
                 }
             });
-            ui.label(egui::RichText::new(tr("The file also carries the server's name, icon, channels and the last 100 messages of each channel.")).small().color(MUTED));
-            if !self.srv_export.is_empty() {
-                ui.add(egui::TextEdit::multiline(&mut self.srv_export.clone()).desired_rows(4).desired_width(f32::INFINITY));
-                if ui.button(format!("📋 {}", tr("Copy"))).clicked() { ui.ctx().copy_text(self.srv_export.clone()); self.toast(tr("Copied.")); }
-            }
+            ui.label(egui::RichText::new(tr("Whoever has an invite can join. Share it only with people you want in.")).small().color(DIM));
         });
-        if !open { self.modal = Modal::None; }
+        if !open { self.modal = Modal::None; self.invite_pick.clear(); }
+    }
+
+    /// Invite one friend: an invite card in their DMs (Join button). Without a cloud bulletin
+    /// (no small invite possible), the server file itself, which also shows a Join button.
+    fn send_server_invite(&mut self, node: &Node, id: ServerId, to: reaper_core::identity::PublicId) {
+        if let Some(card) = self.invite_card_text(node, id) {
+            let (nd, flash) = (node.clone(), self.flash.clone());
+            self.rt.spawn(async move { if let Err(e) = nd.send_text(to, &card, None).await { *flash.lock().unwrap() = e.to_string(); } });
+            return;
+        }
+        let Some(data) = node.export_server_file(id, None) else { return };
+        let name: String = self.server(id).map(|s| s.name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect()).unwrap_or_else(|| "server".into());
+        let dir = node.image_cache_dir().join("invites");
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join(format!("{name}.anarchiaserver"));
+        if let Err(e) = std::fs::write(&p, data) { self.toast(e.to_string()); return; }
+        self.send_file(node, to, p);
     }
 
     fn server_settings_modal(&mut self, ctx: &egui::Context, node: &Node, id: ServerId) {
         let Some(s) = self.server(id) else { self.modal = Modal::None; return };
         let mut open = true;
-        egui::Window::new(tr("Server settings")).open(&mut open).collapsible(false).default_width(480.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        let is_owner = s.owner == node.my_id();
+        egui::Window::new(tr("Server settings")).open(&mut open).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if is_owner && ui.selectable_label(self.srv_tab == 0, tr("Overview")).clicked() { self.srv_tab = 0; }
+                if ui.selectable_label(self.srv_tab == 1, tr("Roles")).clicked() { self.srv_tab = 1; }
+                if ui.selectable_label(self.srv_tab == 2, tr("Bans")).clicked() { self.srv_tab = 2; }
+            });
+            ui.separator();
+            if self.srv_tab == 1 { egui::ScrollArea::vertical().max_height(460.0).show(ui, |ui| self.roles_tab(ui, node, &s)); if !self.srv_msg.is_empty() { ui.label(&self.srv_msg); } return; }
+            if self.srv_tab == 2 {
+                if s.banned.is_empty() { ui.label(egui::RichText::new(tr("Nobody.")).small().color(DIM)); }
+                for b in &s.banned {
+                    ui.horizontal(|ui| {
+                        let name = node.banned_name(*b).unwrap_or_else(|| tr("(unknown name)").to_string());
+                        let key: String = b.0.iter().take(8).map(|x| format!("{x:02x}")).collect();
+                        ui.label(egui::RichText::new(format!("{name}#{}", b.discriminator())).color(BRIGHT));
+                        ui.label(egui::RichText::new(format!("ID {key}…")).small().monospace().color(DIM)).on_hover_text(tr("Bans are by identity (their key), not by name: changing their name doesn't get them back in."));
+                        if ui.small_button(tr("Unban")).clicked() { if let Err(e) = node.unban_member(id, *b) { self.srv_msg = e.to_string(); } }
+                    });
+                }
+                if !self.srv_msg.is_empty() { ui.label(&self.srv_msg); }
+                return;
+            }
+            if !is_owner { self.srv_tab = 1; return; }
             ui.horizontal(|ui| {
                 let tex = self.srv_icon.clone().and_then(|b| self.server_tex(ctx, &[0xfeu8; 16], &b));
                 if widgets::server_icon(ui, tex.as_ref(), &self.srv_name, 56.0, false).clicked() { self.pick_icon(); }
@@ -411,33 +889,7 @@ impl App {
                 self.srv_msg = match node.edit_server(id, |m| { m.name = name; m.icon = icon; }) { Ok(()) => tr("Saved.").into(), Err(e) => e.to_string() };
             }
             ui.separator();
-            ui.label(egui::RichText::new(tr("CHANNELS")).small().strong().color(MUTED));
-            for (c, _) in &s.channels {
-                ui.horizontal(|ui| {
-                    ui.label(format!("# {}", c.name));
-                    if s.channels.len() > 1 && ui.small_button("🗑").on_hover_text(tr("Delete channel (and its messages)")).clicked() {
-                        let cid = c.id;
-                        if let Err(e) = node.edit_server(id, |m| m.channels.retain(|x| x.id != cid)) { self.srv_msg = e.to_string(); }
-                    }
-                });
-            }
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.new_channel).hint_text(tr("new-channel")).desired_width(200.0));
-                ui.checkbox(&mut self.new_channel_voice, tr("Voice channel"));
-                if ui.add_enabled(!self.new_channel.trim().is_empty(), egui::Button::new(tr("Create channel"))).clicked() {
-                    let name = if self.new_channel_voice { format!("{}{}", reaper_core::server::VOICE_PREFIX, self.new_channel.trim()) } else { self.new_channel.clone() };
-                    match node.add_channel(id, &name) { Ok(()) => { self.new_channel.clear(); self.new_channel_voice = false; } Err(e) => self.srv_msg = e.to_string() }
-                }
-            });
-            ui.separator();
-            ui.label(egui::RichText::new(tr("BANNED")).small().strong().color(MUTED));
-            if s.banned.is_empty() { ui.label(egui::RichText::new(tr("Nobody.")).small().color(DIM)); }
-            for b in &s.banned {
-                ui.horizontal(|ui| {
-                    ui.label(format!("#{}", b.discriminator()));
-                    if ui.small_button(tr("Unban")).clicked() { if let Err(e) = node.unban_member(id, *b) { self.srv_msg = e.to_string(); } }
-                });
-            }
+            ui.label(egui::RichText::new(tr("Channels and categories: use + in the channel list, right-click a channel or category to rename, move or delete it.")).small().color(DIM));
             if !self.srv_msg.is_empty() { ui.label(&self.srv_msg); }
         });
         if !open { self.modal = Modal::None; }

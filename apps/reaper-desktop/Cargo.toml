@@ -29,10 +29,17 @@ ar-reshaper = "1.5"
 unicode-bidi = "0.3"
 fxtranslate = { version = "0.5", features = ["download", "net", "icu-segmenter"] }
 whatlang = "0.18"
+rqrr = "0.9"
 blake3 = "1"
 sys-locale = "0.3"
 wry = "0.58"
+nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+
+# The web view (embeds, in-app sign-in) runs on GTK on Linux: it has to be started and pumped.
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = { version = "3", features = ["v2_40"] }
+gtk = "0.19"
 
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }

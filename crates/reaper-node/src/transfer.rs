@@ -103,7 +103,7 @@ impl Node {
             st.ext.invites.clear();
             st.outbox_ep = None;
             for c in st.contacts.values_mut() { c.backup = false; c.my_backup = None; c.backup_digest = None; c.backup_error = None; }
-            { let mut b = postcard::to_allocvec(&st).map_err(|e| NodeError::other(e.to_string()))?; b.extend(postcard::to_allocvec(&st.ext).map_err(|e| NodeError::other(e.to_string()))?); b }
+            { let mut b = postcard::to_allocvec(&st).map_err(|e| NodeError::other(e.to_string()))?; b.extend(crate::state::encode_ext(&st).map_err(|e| NodeError::other(e.to_string()))?); b }
         };
         let chunks = seal_bytes(&key, &raw)?;
         let total = chunks.len() as u32;
@@ -176,7 +176,7 @@ pub async fn receive_transfer(transport: Arc<dyn Transport>, sync_string: &str, 
     }
     let raw = open_bytes(&keys.key, &chunks)?;
     let (mut st, rest): (State, &[u8]) = postcard::take_from_bytes(&raw).map_err(|_| NodeError::other("the account data couldn't be read (different app versions?)"))?;
-    st.ext = if rest.is_empty() { Default::default() } else { postcard::from_bytes(rest).unwrap_or_default() };
+    crate::state::decode_ext(&mut st, rest);
     let _ = write_wire(&mut io, &Wire::SyncDone).await;
     Ok(TransferBundle(st))
 }
@@ -187,7 +187,7 @@ impl Node {
         -> Result<(Node, mpsc::UnboundedReceiver<Event>), NodeError> {
         if passphrase.chars().count() < 8 { return Err(NodeError::other("use a passphrase of at least 8 characters")); }
         let (vault, existing) = Vault::open(dir, passphrase)?;
-        if existing.is_some() || dir.join("reaper.vault").exists() { return Err(NodeError::other("there's already a profile on this device")); }
+        if existing.is_some() || crate::state::vault_exists(dir) { return Err(NodeError::other("there's already a profile on this device")); }
         let mut st = bundle.0;
         st.settings = st.settings.portable(dir.to_path_buf());
         // `my_onion` still holds the OLD address, so the first start announces the new one.

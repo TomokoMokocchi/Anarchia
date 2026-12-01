@@ -11,8 +11,11 @@ use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey, StaticSecret};
 
-const PLAIN: &str = "reaper1:";
-const ENC: &str = "reaper1e:";
+const PLAIN: &str = "anarchia1:";
+const ENC: &str = "anarchia1e:";
+/// From when the app was called Reaper (still accepted).
+const OLD_PLAIN: &str = "reaper1:";
+const OLD_ENC: &str = "reaper1e:";
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Invite {
@@ -56,15 +59,15 @@ impl Invite {
             }
         }
     }
-    pub fn needs_passphrase(s: &str) -> bool { s.trim().starts_with(ENC) }
+    pub fn needs_passphrase(s: &str) -> bool { s.trim().starts_with(ENC) || s.trim().starts_with(OLD_ENC) }
     pub fn decode(s: &str, passphrase: Option<&str>, now: u64) -> Result<Invite> {
         let s = s.trim();
-        let raw = if let Some(b) = s.strip_prefix(ENC) {
+        let raw = if let Some(b) = s.strip_prefix(ENC).or_else(|| s.strip_prefix(OLD_ENC)) {
             let d = B64.decode(b).map_err(|_| Error::FriendString("bad encoding"))?;
             if d.len() < 40 { return Err(Error::FriendString("truncated")); }
             let key = kdf(passphrase.ok_or(Error::FriendString("passphrase required"))?, &d[..16]);
             XChaCha20Poly1305::new((&key).into()).decrypt(XNonce::from_slice(&d[16..40]), &d[40..]).map_err(|_| Error::FriendString("wrong passphrase"))?
-        } else if let Some(b) = s.strip_prefix(PLAIN) {
+        } else if let Some(b) = s.strip_prefix(PLAIN).or_else(|| s.strip_prefix(OLD_PLAIN)) {
             B64.decode(b).map_err(|_| Error::FriendString("bad encoding"))?
         } else { return Err(Error::FriendString("not an Anarchia friend string")); };
         let inv: Invite = postcard::from_bytes(&raw).map_err(|_| Error::FriendString("corrupt"))?;

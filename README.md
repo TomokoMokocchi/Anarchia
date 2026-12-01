@@ -1,71 +1,62 @@
-# Reaper
+# Anarchia
 
-Private 1:1 chat over Tor. E2E encrypted, optional per-friend cloud backup for offline text, files peer-to-peer only.
+Private chat over Tor: friends and DMs, group chats, servers, big "community" servers, voice/video calls and screen sharing. End-to-end encrypted. Your own cloud storage (Google Drive or Dropbox) is used only as an optional fallback and for big servers, never as a central server.
 
 ## Layout
-- `crates/reaper-core`   identity, E2E sessions, friend strings/QR, attachments, settings, call crypto, device sync. UI/OS-free (reuse on iOS/Android/macOS/Linux).
-- `crates/reaper-node`   **the messaging engine**: friend handshake, send/receive, retry queue with acks, receipts, typing, presence, encrypted local storage (`reaper.vault`), per-friend cloud backup. Transport-agnostic; tested over an in-memory network.
-- `crates/reaper-tor`    **Tor transport** (arti 0.48): bootstraps Tor, runs one persistent onion service (stable `.onion` across restarts), connects to friends' onion addresses, HTTPS-over-Tor for link previews and cloud APIs.
-- `crates/reaper-cloud`  Google Drive / OneDrive / Dropbox backup providers + browser sign-in (OAuth PKCE).
-- `crates/reaper-media`  JPEG 4:2:0 video frames, Opus voice behind a trait (`--features opus`, needs libopus).
-- `apps/reaper-desktop`  egui, Discord-dark UI. Wired to the real engine + Tor (no demo data).
+- `crates/reaper-core`   identity, E2E sessions, friend strings/QR, servers (file format, roles, categories, bulletins), attachments, settings, call crypto, account transfer. UI/OS-free.
+- `crates/reaper-node`   **the messaging engine**: friends, send/receive with acks and retries, presence, servers and communities, voice channels, cloud fallback, encrypted local storage (`anarchia.vault`). Transport-agnostic; tested over an in-memory network.
+- `crates/reaper-tor`    **Tor transport** (arti): one persistent onion service, connections to friends, HTTPS-over-Tor for previews and cloud APIs.
+- `crates/reaper-cloud`  Google Drive / Dropbox providers + browser sign-in (OAuth PKCE).
+- `crates/reaper-media`  video frames and Opus voice.
+- `apps/reaper-desktop`  the egui desktop app (`anarchia.exe`).
+- `xtask/`               build helper (`cargo xtask`).
 
-Build (needs stable **Rust 1.92+** because of arti): run `build.bat` on Windows, or `cargo test --workspace` then `cargo run -p reaper-desktop`.
+(The crate folders keep their old `reaper-*` names; only the app and everything users see is called Anarchia.)
 
-Live Tor test (needs internet, 1-3 min): `cargo test -p reaper-tor --test live_tor -- --ignored --nocapture` boots two Tor clients + onion services, befriends them and exchanges messages over the real Tor network.
+## Build
+Needs stable Rust 1.92+.
+- `build.bat` (tests, release build, `dist\`, launch), or `cargo xtask dist` / `cargo xtask test` / `cargo xtask debug`.
+- `cargo xtask models [langs...]` downloads translation models into `dist\models` (otherwise the app fetches them over Tor when needed).
+- Output: `dist\anarchia.exe`. The C runtime is linked statically (`.cargo\config.toml`), so `dist\` runs on a clean PC. Because of the explicit build target, cargo writes to `target\x86_64-pc-windows-msvc\<profile>\`.
+- `ffmpeg.exe` / `yt-dlp.exe` in `tools\` are copied to `dist\` (inline video from untrusted sites). Trusted sites like YouTube play in an embedded web view without them; the camera doesn't need ffmpeg.
 
-UI without Tor: `cargo run -p reaper-node --example seed_demo -- <data-dir> <passphrase>` creates a profile with one friend; point the app at it with `XDG_DATA_HOME`/`APPDATA`.
+## Cloud providers (one-time, for whoever builds the app)
+Put the app registrations in `cloud-keys.json` at the repo root (built in), or set `ANARCHIA_*` environment variables (older `REAPER_*` names still work):
+- `google_client_id`, `google_client_secret` (`ANARCHIA_GOOGLE_CLIENT_ID`, `ANARCHIA_GOOGLE_CLIENT_SECRET`): Google Cloud console > OAuth client, type **Desktop app**, enable the **Google Drive API**. Scope: `drive.file` only (the app sees just the files it made). That's a non-sensitive scope, so no Google verification is needed.
+- Optional, for one-click "I'm here" notices in communities: `google_api_key` and `google_project_number` (`ANARCHIA_GOOGLE_API_KEY`, `ANARCHIA_GOOGLE_PROJECT_NUMBER`). Enable the **Google Picker API**, create an API key (restricted to the Picker API), and copy the project number from the project dashboard. Members click their community's bulletin once in Google's picker; that gives the app `drive.file` access to just that file, so it can comment on it without any verification.
+- `dropbox_app_key` (`ANARCHIA_DROPBOX_APP_KEY`): Dropbox App Console, **App folder** access, PKCE, redirect `http://127.0.0.1:53682/`, scopes `files.content.write files.content.read sharing.write sharing.read`.
+Each user then links **their own** account (Settings > Cloud). Sign-in listens on `127.0.0.1:53682`; everything else goes over Tor.
 
-## How messaging works now
-- First run: pick a display name + passphrase. Keys, contacts, sessions and history live in `reaper.vault` (Argon2id + XChaCha20-Poly1305), in `%APPDATA%\Reaper` (Windows) or `~/.local/share/reaper`. Tor state lives next to it in `tor/`.
-- The app unlocks immediately and bootstraps Tor in the background (first run downloads the directory, ~30 s+). The sidebar shows Tor status and your `.onion` on hover.
-- Add Friend: generate a one-time friend string/QR (expires in 15 min, optional passphrase). Your friend pastes it; their node connects to your onion service and does the signed handshake. Each string works once.
-- Sending: every message is sealed once and put in a persistent retry queue. It's written to a Tor stream and stays queued until the friend's node acks it (`waiting to send` > `sent` > `delivered` > `read`). Offline friends are retried with backoff (max 5 min), across restarts. Duplicates are detected and re-acked, so nothing is shown twice.
-- One side keeps a stream open (deterministic by key) for presence and typing; heartbeats every 30 s.
-- Not wired yet: attachments download, calls, device linking, avatars. Their buttons are disabled in the UI.
+## Data
+- `%APPDATA%\Anarchia` (Windows) or `~/.local/share/anarchia`: `anarchia.vault` (Argon2id + XChaCha20-Poly1305, compressed), Tor state in `tor/`, image cache. A data folder from when the app was called Reaper (`%APPDATA%\Reaper`, `reaper.vault`) is moved over automatically.
+- Codes and files: friend codes `anarchia1:…`, server invites `anarchia-srv1:…` / `.anarchiaserver` files, account transfer `anarchia-sync1:…`. The old `reaper…` forms are still accepted.
 
-## Cloud backup (optional, per friend, per direction)
-- Off by default. You turn it on **per friend** (friend ••• menu, or the ☁ button in a chat). A dialog lists the benefits and risks, and you have to tick "I understand the risks".
-- **Independent sides.** Your switch only covers messages *you* send to that friend. They decide separately for theirs. If you have it on and they have it off, your undelivered text can reach them via your cloud, while theirs only ever travels over Tor.
-- Uses **your own** Google Drive, OneDrive or Dropbox (Settings > Cloud backups > Link). Least-privilege scopes: Drive `drive.file`, OneDrive/Dropbox app folder, so Reaper can only see files it created.
-- One file per friend in your storage, overwritten in place (the link never changes), shared "anyone with the link can view". The link is sent **only to that friend, inside the E2E chat, over Tor**, so they get access the next time you're both online. They fetch it with no account.
-- What goes in: only text (and deletes of your text) that the friend hasn't acked after ~20 s. Never attachments, images, voice, receipts, typing, presence, profiles or link previews. Delivered messages are pruned and the file is rewritten. Anything older than the retention setting (default 14 days) drops out of the file but stays queued for Tor.
-- The file is the already-E2E-sealed frames inside a second encrypted layer, padded to 16 KiB buckets: the provider can't read it or count messages. All uploads, downloads and token refreshes go through **Tor**, so the provider doesn't see your IP or your friend's. Only the one-time sign-in page opens in your normal browser.
-- The friend's app checks your file every N seconds (default 60) **only while you're not connected over Tor**, opens anything new and ignores what it already has.
-- Turning it off (or blocking/removing the friend, or unlinking the account) deletes the file, which kills the link, and tells the friend.
-- Risks (also shown in the app): the provider sees the file exists, its size bucket, when it changes and when it's read, all tied to your account (probably your real name). Some providers show the file owner's name/email to viewers. A leaked link exposes timing, not content.
+## Friends and DMs
+- Friend codes are one-time (15 min, optional passphrase). Each message is sealed, queued and retried over Tor until acknowledged.
+- Optional cloud fallback: text a friend hasn't received after ~20 s waits in ONE outbox file in your cloud, sealed per friend, readable only by the friends you enable. Friends' outboxes are checked once at launch (and while you're not connected to them). Delivered text is removed; files never go to the cloud.
+- Files in DMs are peer-to-peer only, resumable and encrypted; identical files are reused. Upload/download speed limits (Settings > Downloads) apply to all file transfers, never to calls.
 
-### Enabling providers in a build (one-time, for whoever ships the app)
-Each provider requires an app registration. Set these env vars at build time (baked in) or at runtime:
-- `REAPER_GOOGLE_CLIENT_ID`, `REAPER_GOOGLE_CLIENT_SECRET`: Google Cloud console > OAuth client, type **Desktop app**, enable the Drive API, scope `drive.file`.
-- `REAPER_MICROSOFT_CLIENT_ID`: Azure app registration, "Personal + work accounts", platform **Mobile and desktop**, redirect `http://localhost:53682/`, delegated `Files.ReadWrite.AppFolder` + `offline_access`, public client flows on.
-- `REAPER_DROPBOX_APP_KEY`: Dropbox App Console, **App folder** access, PKCE, redirect `http://127.0.0.1:53682/`, scopes `files.content.write files.content.read sharing.write sharing.read`.
-Providers without a key don't appear in Settings. Sign-in listens on `127.0.0.1:53682`.
+## Servers, groups and communities
+- **Servers** (up to 20 members) and **group chats** sync member-to-member over Tor. Hosting needs a linked cloud account: the server's bulletin (settings, bans, key changes) lives there. Kicking someone rotates the server key. Files are P2P.
+- **Voice channels**: up to 5 people in any call.
+- **Roles and permissions** (Discord-style): Administrator, Manage channels & categories, Manage roles, Kick & ban, Delete others' messages, Post in announcement channels, Mention @everyone. Roles are ranked; nobody edits or hands out roles at or above their own, or permissions they don't have. Any channel can be limited to some roles ("Who can post here"); with none ticked, everyone can post.
+- **Categories**: anyone with Manage channels creates them on demand; right-click to rename, reorder, delete or move channels.
+- **Communities** (no member limit): normal channels are announcements (host, admins and roles allowed to post); everyone else talks in **threads**. A thread connects only the people who have it open, at most 30 at once; closing it cuts the connections.
+  - Announcements go through the host's cloud bulletin, uploaded right after each post. Only if the cloud can't take it do they go P2P, paced: at most 20 connections at once while you're looking at that channel, 3 otherwise.
+  - The host's images/small GIFs (≤ 2 MB) in normal channels also ride in the bulletin (the 5 newest). Every other file is P2P.
+  - Each member keeps a member file in their own cloud (their posts, their member entry, pings for people they couldn't reach, links to other members' files). A new member file's link is handed to a few online members once; links then spread from file to file, so nobody is a hub. Members with no cloud account hand their new threads to a few online members who keep a member file, and they pass them on.
+  - Bans are a list in the bulletin: everyone refuses the banned person and their app removes the server. The key isn't rotated (that would need a key per member).
+- Settings > Cloud: "Check the cloud storages of server members", "Share cloud storage to server members", and (once) a prompt recommending Google Drive, which can be dismissed for good.
 
-## Link previews
-- Sender builds the preview (OpenGraph/Twitter metadata, fetched over Tor) and ships it in the E2E message as `Payload::LinkPreview`; the receiver never contacts the site to render a card. Thumbnails are capped at 24 KiB so previews fit a mailbox message.
-- Fetches refuse localhost/private/link-local hosts, credentials in URLs and numeric-IP tricks (`linkpreview::check_public_url`); the transport must re-check on redirects.
-- Direct video links (mp4/webm/mov) play inline in the desktop app via `ffmpeg` (PATH or next to reaper.exe). That stream is NOT over Tor, so the UI asks before each first play. YouTube-style embeds show a poster and open in the browser (needs a web view to embed).
-- Settings > Link previews: send / show / inline video toggles.
+## Other features
+- Message search (DMs, servers, groups), lazy loading of history, repeated messages collapsed as ×N.
+- Real-time translation, on by default, fully local (Firefox Translations engine); "Translated from … · Show original".
+- App language follows the system language (16 languages).
+- Calls: Opus voice, video, screen share with audio, over Tor.
+- Account transfer to a new device (QR/string, 6-digit confirmation).
 
-## Rules the code enforces
-- Usernames are free-form; identity is an Ed25519 key. UI shows `Name#K7QD-92MF` (tag derived from key) + a safety number for verification.
-- Each contact gets a fresh X25519 key; the identity key only signs handshakes. Hash-ratchet gives forward secrecy; out-of-order OK.
-- Offline text (cloud backup) only ever writes to YOUR OWN drive: one file per friend, read-only link for that friend alone, never write access to anything. Acks come back over Tor; you prune what's acknowledged (plus a retention timeout). Only text frames are eligible, so attachments and profile images can never be uploaded. File names are random hex derived from the session. (`reaper-core::mailbox` keeps the older folder-per-friend model; the app uses `reaper-node::backup`.)
-- Attachments: any size, chunked 256 KiB, encrypted, resumable, hash-verified, fetched over Tor only if the receiver chooses (per-type auto-download limits).
-- Device login: old device shows QR/string -> new device connects over Tor -> 6-digit confirm code -> encrypted bundle (identity, profile, contacts, text history, portable settings). No attachment bytes, no cloud tokens. v1 is a *transfer* (old device must wipe sessions).
-
-## Calls over Tor (policy lives in `reaper-core::media`, tested)
-- Voice: Opus 48 kHz mono, 20 ms frames, 24 kbps, DTX + FEC. Jitter buffer (160 ms target, 600 ms cap, skips ahead after stalls, asks Opus for concealment on loss).
-- Video: standalone 4:2:0 JPEG frames, 20 FPS at 420 lines (746x420) by default. Newest-frame-only queue; quality ladder steps down fast / up slowly (420p20 -> 420p20 lower quality -> 360p15 -> 240p15 -> 240p10); can be locked.
-- Audio and video go on separate Tor streams. Everything is sealed with per-call, per-direction keys.
-- Measured: a synthetic 420p frame is ~14 KB (~280 KB/s at 20 fps). Real camera footage will be bigger; expect the ladder to engage on slow circuits.
-
-## Known limits / TODO
+## Known limits
 - Swap the hash ratchet for an audited Double Ratchet before release; get an independent crypto review.
-- Calls over Tor are TCP-only (expect 0.3-1 s delay). Optional direct mode reveals IPs, so it's opt-in per call.
-- Cloud providers are tested against scripted HTTP, not yet against the live Google/Microsoft/Dropbox APIs (they need registered client ids). Some work/school OneDrive tenants forbid anonymous view links; Google sometimes rate-limits Tor exits. Errors show as "☁ backup error" on the friend.
-- A friend only learns about your backup link over Tor, so backups help from the second time you're both offline onward, not before you've ever connected after enabling.
-- Cloud mode trades anonymity for reachability: the provider knows your account, when you write, and when a link is read. Tor-direct stays the private path.
-- Attachments and images can't be fetched while the sender is offline (by design).
-- Servers/groups intentionally out of scope for v1.
+- Calls over Tor are TCP-only (expect 0.3-1 s delay).
+- Cloud fallback trades some privacy for reachability: the provider knows your account and when files change or are read.
+- P2P files can't be fetched while their sender is offline.

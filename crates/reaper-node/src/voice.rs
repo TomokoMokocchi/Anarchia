@@ -25,6 +25,11 @@ pub(crate) struct Voice {
     cur: Mutex<Option<(ServerId, ChannelId)>>,
     present: Mutex<HashMap<(ServerId, ChannelId), HashMap<PublicId, u64>>>,
     out: Mutex<HashMap<PublicId, mpsc::Sender<Vec<u8>>>>,
+    /// Camera / screen frames: their own small queue per person (so video never delays voice).
+    vout: Mutex<HashMap<PublicId, mpsc::Sender<Vec<u8>>>>,
+    /// Newest camera / screen frame per person in my call: (server, channel, person, track) -> (seq, JPEG, when).
+    frames: Mutex<HashMap<(ServerId, ChannelId, PublicId, u8), (u64, Vec<u8>, u64)>>,
+    vseq: AtomicU64,
     seq: AtomicU64,
     last_announce: AtomicU64,
     tx: mpsc::Sender<VoicePacket>,
@@ -33,7 +38,7 @@ pub(crate) struct Voice {
 impl Default for Voice {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel(2048);
-        Voice { cur: Mutex::new(None), present: Default::default(), out: Default::default(), seq: AtomicU64::new(0), last_announce: AtomicU64::new(0), tx, rx: Mutex::new(Some(rx)) }
+        Voice { cur: Mutex::new(None), present: Default::default(), out: Default::default(), vout: Default::default(), frames: Default::default(), vseq: AtomicU64::new(0), seq: AtomicU64::new(0), last_announce: AtomicU64::new(0), tx, rx: Mutex::new(Some(rx)) }
     }
 }
 
@@ -62,7 +67,10 @@ impl Node {
             let st = i.st();
             let s = st.servers.iter().find(|s| s.file.id() == sid && !s.left).ok_or(NodeError::other("no such server"))?;
             if !s.file.is_member(&i.identity.public()) { return Err(NodeError::other("you're not a member of this server")); }
-            if !s.file.meta.channels.iter().any(|c| c.id == ch && server::is_voice_channel(&c.name)) { return Err(NodeError::other("that isn't a voice channel")); }
+            if !voice_ok(&s.file, &ch) { return Err(NodeError::other("that isn't a voice channel")); }
+            // Locked out (channel limited to some roles, or a key-locked thread I haven't unlocked): no call.
+            if !s.file.may_post(&i.identity.public(), &ch) { return Err(NodeError::other("you don't have access to this channel")); }
+            if let Some(t) = s.file.thread_of(&ch) { if matches!(server::thread_lock(&t.body), server::ThreadLock::Key { .. }) && !st.ext6.thread_keys.contains_key(&t.id) { return Err(NodeError::other("enter the thread's key first")); } }
         }
         if self.voice_participants(sid, ch).len() >= MAX_VOICE { return Err(NodeError::other(format!("this voice channel is full ({MAX_VOICE} people)"))); }
         if self.voice_channel().is_some() { self.leave_voice(); }
@@ -79,9 +87,46 @@ impl Node {
         let i = &self.inner;
         let Some((sid, ch)) = i.voice.cur.lock().unwrap().take() else { return };
         i.voice.out.lock().unwrap().clear();
+        i.voice.vout.lock().unwrap().clear();
+        i.voice.frames.lock().unwrap().clear();
         let me = i.clone();
         tokio::spawn(async move { me.announce_voice(sid, ch, false).await; });
         i.emit(Event::Server(sid));
+    }
+
+    /// A camera (`track` 1) or screen (2) frame (JPEG) to everyone in my voice channel / thread
+    /// call. Never blocks: if Tor can't keep up, frames are dropped (only the newest matters).
+    pub fn send_group_media(&self, track: u8, data: Vec<u8>) -> bool {
+        let i = &self.inner;
+        let Some((sid, ch)) = *i.voice.cur.lock().unwrap() else { return false };
+        let seq = i.voice.vseq.fetch_add(1, Ordering::Relaxed);
+        let me = i.identity.public();
+        let (frame, members): (Vec<u8>, Vec<Member>) = {
+            let st = i.st();
+            let Some(s) = st.servers.iter().find(|s| s.file.id() == sid) else { return false };
+            (s.file.seal(&Packet::GroupMedia { channel: ch, track, seq, data }), s.file.members())
+        };
+        let t = now();
+        let here: Vec<PublicId> = i.voice.present.lock().unwrap().get(&(sid, ch)).map(|m| m.iter().filter(|(_, at)| t.saturating_sub(**at) < PRESENT_SECS).map(|(id, _)| *id).collect()).unwrap_or_default();
+        let mut sent = false;
+        let mut out = i.voice.vout.lock().unwrap();
+        for id in here.into_iter().filter(|x| *x != me) {
+            let Some(m) = members.iter().find(|m| m.id == id).cloned() else { continue };
+            let tx = out.entry(id).or_insert_with(|| {
+                let (tx, rx) = mpsc::channel(2);
+                i.rt.spawn(i.clone().video_writer(sid, m, rx));
+                tx
+            });
+            if tx.try_send(frame.clone()).is_ok() { sent = true; } else if tx.is_closed() { out.remove(&id); }
+        }
+        sent
+    }
+    /// Newest camera / screen frames of the others in my call: (person, track 1=camera 2=screen, seq, JPEG).
+    pub fn group_frames(&self, sid: ServerId, ch: ChannelId) -> Vec<(PublicId, u8, u64, Vec<u8>)> {
+        let t = now();
+        let mut f = self.inner.voice.frames.lock().unwrap();
+        f.retain(|_, v| t.saturating_sub(v.2) < 6);
+        f.iter().filter(|(k, _)| k.0 == sid && k.1 == ch).map(|(k, v)| (k.2, k.3, v.0, v.1.clone())).collect()
     }
 
     /// Send 20 ms of my (encoded) voice to everyone in my voice channel. Never blocks; safe from any thread.
@@ -115,14 +160,21 @@ impl Node {
 impl Inner {
     pub(crate) fn voice_in_channel(&self) -> bool { self.voice.cur.lock().unwrap().is_some() }
 
-    /// Tell every member whether I'm in a voice channel.
+    /// Tell every member whether I'm in a voice channel. A call in a community thread: only the
+    /// people in that thread (and in the call), never the whole community.
     pub(crate) async fn announce_voice(self: &Arc<Self>, sid: ServerId, ch: ChannelId, joined: bool) {
         self.voice.last_announce.store(now(), Ordering::Relaxed);
         let me = self.identity.public();
+        let thread = { let st = self.st(); st.servers.iter().find(|s| s.file.id() == sid && s.file.is_community()).and_then(|s| s.file.thread_of(&ch).map(|m| m.id)) };
+        let only: Option<Vec<PublicId>> = thread.map(|t| {
+            let mut v = self.live_in_pub(sid, t);
+            v.extend(self.voice.present.lock().unwrap().get(&(sid, ch)).map(|m| m.keys().copied().collect::<Vec<_>>()).unwrap_or_default());
+            v
+        });
         let targets: Vec<(Member, Vec<u8>)> = {
             let st = self.st();
             let Some(s) = st.servers.iter().find(|s| s.file.id() == sid) else { return };
-            s.file.members().into_iter().filter(|m| m.id != me && !m.onion.is_empty()).map(|m| (m, s.file.seal(&Packet::VoiceState { channel: ch, joined }))).collect()
+            s.file.members().into_iter().filter(|m| m.id != me && !m.onion.is_empty() && only.as_ref().map_or(true, |o| o.contains(&m.id))).map(|m| (m, s.file.seal(&Packet::VoiceState { channel: ch, joined }))).collect()
         };
         for (m, f) in targets {
             let i = self.clone();
@@ -142,13 +194,19 @@ impl Inner {
     }
 
     pub(crate) fn on_voice_state(&self, sid: ServerId, from: PublicId, ch: ChannelId, joined: bool) {
-        let ok = self.st().servers.iter().find(|s| s.file.id() == sid).map_or(false, |s| s.file.is_member(&from) && s.file.meta.channels.iter().any(|c| c.id == ch && server::is_voice_channel(&c.name)));
+        let ok = self.st().servers.iter().find(|s| s.file.id() == sid).map_or(false, |s| s.file.is_member(&from) && voice_ok(&s.file, &ch) && s.file.may_post(&from, &ch));
         if !ok { return; }
         {
             let mut p = self.voice.present.lock().unwrap();
+            // A call is full at MAX_VOICE people (me included if I'm in it): nobody else is let in.
+            let t = now();
+            let mine = *self.voice.cur.lock().unwrap() == Some((sid, ch));
+            let here = p.get(&(sid, ch)).map_or(0, |m| m.iter().filter(|(id, at)| **id != from && t.saturating_sub(**at) < PRESENT_SECS).count()) + mine as usize;
+            let already = p.get(&(sid, ch)).map_or(false, |m| m.contains_key(&from));
+            if joined && !already && here >= MAX_VOICE { return; }
             // Someone is only ever in one channel.
             for m in p.values_mut() { m.remove(&from); }
-            if joined { p.entry((sid, ch)).or_default().insert(from, now()); }
+            if joined { p.entry((sid, ch)).or_default().insert(from, t); }
         }
         if !joined { self.voice.out.lock().unwrap().remove(&from); }
         // Someone new: answer at once so they know I'm here too.
@@ -158,6 +216,9 @@ impl Inner {
 
     pub(crate) fn on_voice(&self, sid: ServerId, from: PublicId, ch: ChannelId, seq: u64, data: Vec<u8>) {
         if *self.voice.cur.lock().unwrap() != Some((sid, ch)) { return; }
+        // Only people counted in the call are heard (keeps it at MAX_VOICE even if someone ignores the limit).
+        let counted = self.voice.present.lock().unwrap().get(&(sid, ch)).map_or(false, |m| m.contains_key(&from));
+        if !counted && self.voice.present.lock().unwrap().get(&(sid, ch)).map_or(0, |m| m.len()) + 1 >= MAX_VOICE { return; }
         let fresh = {
             let mut p = self.voice.present.lock().unwrap();
             let m = p.entry((sid, ch)).or_default();
@@ -170,15 +231,45 @@ impl Inner {
     }
 
     /// One long-lived stream to one participant, carrying my voice frames.
+    pub(crate) fn on_group_media(&self, sid: ServerId, from: PublicId, ch: ChannelId, track: u8, seq: u64, data: Vec<u8>) {
+        if *self.voice.cur.lock().unwrap() != Some((sid, ch)) || !(track == 1 || track == 2) || data.len() > 1 << 20 { return; }
+        // Only people counted in the call.
+        if !self.voice.present.lock().unwrap().get(&(sid, ch)).map_or(false, |m| m.contains_key(&from)) { return; }
+        let mut f = self.voice.frames.lock().unwrap();
+        let e = f.entry((sid, ch, from, track)).or_insert((0, vec![], 0));
+        if seq >= e.0 || now().saturating_sub(e.2) > 3 { *e = (seq, data, now()); }
+        drop(f);
+        self.emit(Event::Server(sid));
+    }
+    /// One stream per person for my camera / screen frames.
+    async fn video_writer(self: Arc<Self>, sid: ServerId, m: Member, mut rx: mpsc::Receiver<Vec<u8>>) {
+        let me = self.identity.public();
+        let proof = { let st = self.st(); match st.servers.iter().find(|s| s.file.id() == sid) { Some(s) => s.file.proof(&me), None => return } };
+        let Ok(Ok(io)) = timeout(DIAL_TIMEOUT, self.transport.connect(&m.onion)).await else { self.voice.vout.lock().unwrap().remove(&m.id); return };
+        let (conn, _rd) = self.new_conn(io);
+        if !self.send_wire(&conn, &Wire::ServerHi { server: sid, from: me, proof }).await { self.voice.vout.lock().unwrap().remove(&m.id); return; }
+        while let Ok(Some(f)) = timeout(std::time::Duration::from_secs(crate::servers::CONNECTED_SECS), rx.recv()).await {
+            if self.stopping() || self.voice.cur.lock().unwrap().map(|c| c.0) != Some(sid) { break; }
+            if !self.send_wire(&conn, &Wire::ServerFrame(f)).await { break; }
+        }
+        self.voice.vout.lock().unwrap().remove(&m.id);
+    }
     async fn voice_writer(self: Arc<Self>, sid: ServerId, m: Member, mut rx: mpsc::Receiver<Vec<u8>>) {
         let me = self.identity.public();
         let proof = { let st = self.st(); match st.servers.iter().find(|s| s.file.id() == sid) { Some(s) => s.file.proof(&me), None => return } };
         let Ok(Ok(io)) = timeout(DIAL_TIMEOUT, self.transport.connect(&m.onion)).await else { self.voice.out.lock().unwrap().remove(&m.id); return };
         let (conn, _rd) = self.new_conn(io);
         if !self.send_wire(&conn, &Wire::ServerHi { server: sid, from: me, proof }).await { self.voice.out.lock().unwrap().remove(&m.id); return; }
-        while let Some(f) = rx.recv().await {
+        // Nothing to send for 3 minutes: disconnect (reconnects when there is).
+        while let Ok(Some(f)) = timeout(std::time::Duration::from_secs(crate::servers::CONNECTED_SECS), rx.recv()).await {
             if self.stopping() || self.voice.cur.lock().unwrap().map(|c| c.0) != Some(sid) { break; }
             if !self.send_wire(&conn, &Wire::ServerFrame(f)).await { break; }
         }
+        self.voice.out.lock().unwrap().remove(&m.id);
     }
+}
+
+/// A voice channel, or (communities) a thread: a thread can hold a call too.
+fn voice_ok(f: &server::ServerFile, ch: &ChannelId) -> bool {
+    f.channels().iter().any(|c| &c.id == ch && server::is_voice_channel(&c.name)) || (f.is_community() && f.thread_of(ch).is_some())
 }

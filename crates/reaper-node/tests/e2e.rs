@@ -148,7 +148,7 @@ fn vault_rejects_wrong_passphrase_and_stays_encrypted() {
         let (n, _e) = Node::open(dir.path(), "right", "Zed", tr, rx, NodeConfig::default()).unwrap();
         n.shutdown();
     });
-    let raw = std::fs::read(dir.path().join("reaper.vault")).unwrap();
+    let raw = std::fs::read(dir.path().join("anarchia.vault")).unwrap();
     assert!(!raw.windows(3).any(|w| w == b"Zed"), "username must not appear in the clear");
     rt.block_on(async {
         let net = MemNet::new();

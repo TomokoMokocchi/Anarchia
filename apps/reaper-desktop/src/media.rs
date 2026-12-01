@@ -396,88 +396,106 @@ pub fn spawn_voice_receiver(rt: &tokio::runtime::Runtime, mut rx: tokio::sync::m
 }
 
 // ---------------- webcam ----------------
+// Read straight from the OS camera API (Windows Media Foundation, Linux V4L2, macOS AVFoundation)
+// through `nokhwa`: nothing extra to install. Frames come as MJPEG, YUYV or NV12 and are decoded here.
 
-/// Cameras ffmpeg can open (Windows: DirectShow names; Linux: /dev/video*; macOS: AVFoundation indexes).
+/// Cameras on this computer, by name.
 pub fn list_cameras() -> Vec<String> {
-    let Some(ff) = crate::player::ffmpeg_path() else { return vec![] };
-    if cfg!(target_os = "linux") {
-        let mut v: Vec<String> = std::fs::read_dir("/dev").map(|r| r.flatten().map(|e| e.path().display().to_string()).filter(|p| p.starts_with("/dev/video")).collect()).unwrap_or_default();
-        v.sort();
-        return v;
-    }
-    let mut cmd = std::process::Command::new(ff);
-    if cfg!(windows) { cmd.args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"]); }
-    else { cmd.args(["-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""]); }
-    cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).stdin(std::process::Stdio::null());
-    #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
-    let Ok(out) = cmd.output() else { return vec![] };
-    let text = String::from_utf8_lossy(&out.stderr);
-    let mut v = vec![];
-    if cfg!(windows) {
-        // Lines like:  [dshow @ 0x..] "Integrated Camera" (video)
-        for l in text.lines().filter(|l| l.contains("(video)")) {
-            if let Some(name) = l.split('"').nth(1) { if !v.iter().any(|x| x == name) { v.push(name.to_string()); } }
-        }
-    } else {
-        let mut in_video = false;
-        for l in text.lines() {
-            if l.contains("video devices") { in_video = true; continue; }
-            if l.contains("audio devices") { in_video = false; }
-            if in_video { if let Some(i) = l.rfind("] ") { v.push(l[i + 2..].trim().to_string()); } }
-        }
-    }
-    v
+    nokhwa::query(nokhwa::utils::ApiBackend::Auto).map(|v| v.into_iter().map(|c| c.human_name()).collect()).unwrap_or_default()
 }
 
-/// My camera, captured by ffmpeg, sent as the call's video track. Keeps the last frame for the self-view.
-pub struct Camera { child: std::process::Child, pub preview: Arc<Mutex<Option<ColorImage>>>, pub error: Arc<Mutex<Option<String>>>, pub sent: Arc<AtomicU32> }
-impl Camera {
-    /// `node` = None: preview only (camera test in Settings).
-    pub fn start(node: Option<&Node>, device: Option<&str>, ctx: eframe::egui::Context) -> Result<Camera, String> {
-        let ff = crate::player::ffmpeg_path().ok_or("ffmpeg not found (needed for the camera)")?;
-        let dev = match device { Some(d) => d.to_string(), None => list_cameras().into_iter().next().ok_or("no camera found")? };
-        let (w, h) = (640usize, 360usize);
-        let mut cmd = std::process::Command::new(ff);
-        cmd.args(["-hide_banner", "-loglevel", "error"]);
-        if cfg!(windows) { cmd.args(["-f", "dshow", "-rtbufsize", "64M", "-i", &format!("video={dev}")]); }
-        else if cfg!(target_os = "macos") { cmd.args(["-f", "avfoundation", "-framerate", "30", "-i", &dev]); }
-        else { cmd.args(["-f", "v4l2", "-i", &dev]); }
-        cmd.args(["-vf", &format!("scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"), "-r", "15", "-f", "rawvideo", "-pix_fmt", "rgba", "-an", "-"])
-            .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).stdin(std::process::Stdio::null());
-        #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
-        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-        let (mut out, err_pipe) = (child.stdout.take().ok_or("no camera output")?, child.stderr.take().ok_or("no camera output")?);
-        let preview = Arc::new(Mutex::new(None));
-        let error = Arc::new(Mutex::new(None));
-        let sent = Arc::new(AtomicU32::new(0));
-        {
-            let (pv, n, ctx, sent) = (preview.clone(), node.cloned(), ctx.clone(), sent.clone());
-            std::thread::Builder::new().name("camera".into()).spawn(move || {
-                use std::io::Read;
-                let mut buf = vec![0u8; w * h * 4];
-                while out.read_exact(&mut buf).is_ok() {
-                    *pv.lock().unwrap() = Some(ColorImage::from_rgba_unmultiplied([w, h], &buf));
-                    if let Some(n) = &n {
-                        let f = Frame::from_rgba(w as u32, h as u32, &buf);
-                        if let Ok(jpg) = encode_screen(&f, h as u32, 55) { if n.send_media(Track::Video, jpg) { sent.fetch_add(1, Ordering::Relaxed); } }
-                    }
-                    ctx.request_repaint();
+const CAM_W: u32 = 640;
+const CAM_H: u32 = 360;
+
+/// One camera frame -> RGBA at its own size.
+fn decode_frame(f: &nokhwa::Buffer) -> Option<image::RgbaImage> {
+    use nokhwa::utils::FrameFormat;
+    let (w, h) = (f.resolution().width(), f.resolution().height());
+    let b = f.buffer();
+    let px = (w * h) as usize;
+    match f.source_frame_format() {
+        FrameFormat::MJPEG => image::load_from_memory_with_format(b, image::ImageFormat::Jpeg).ok().map(|i| i.to_rgba8()),
+        FrameFormat::YUYV => {
+            if b.len() < px * 2 { return None; }
+            let mut out = Vec::with_capacity(px * 4);
+            for c in b[..px * 2].chunks_exact(4) {
+                let (y0, u, y1, v) = (c[0], c[1], c[2], c[3]);
+                for y in [y0, y1] { out.extend_from_slice(&yuv(y, u, v)); }
+            }
+            image::RgbaImage::from_raw(w, h, out)
+        }
+        FrameFormat::NV12 => {
+            if b.len() < px * 3 / 2 { return None; }
+            let (yp, uv) = b.split_at(px);
+            let mut out = Vec::with_capacity(px * 4);
+            for row in 0..h as usize {
+                for col in 0..w as usize {
+                    let i = (row / 2) * w as usize + (col & !1);
+                    out.extend_from_slice(&yuv(yp[row * w as usize + col], uv[i], uv[i + 1]));
                 }
-            }).map_err(|e| e.to_string())?;
+            }
+            image::RgbaImage::from_raw(w, h, out)
         }
-        {
-            let e2 = error.clone();
-            std::thread::spawn(move || {
-                use std::io::BufRead;
-                let mut last = String::new();
-                for l in std::io::BufReader::new(err_pipe).lines().map_while(Result::ok) { if !l.trim().is_empty() { last = l; } }
-                if !last.is_empty() { *e2.lock().unwrap() = Some(last); }
-            });
-        }
-        Ok(Camera { child, preview, error, sent })
+        FrameFormat::RAWRGB => image::RgbImage::from_raw(w, h, b.to_vec()).map(|i| image::DynamicImage::ImageRgb8(i).to_rgba8()),
+        FrameFormat::RAWBGR => image::RgbImage::from_raw(w, h, b.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0]]).collect()).map(|i| image::DynamicImage::ImageRgb8(i).to_rgba8()),
+        FrameFormat::GRAY => image::GrayImage::from_raw(w, h, b.to_vec()).map(|i| image::DynamicImage::ImageLuma8(i).to_rgba8()),
     }
 }
-impl Drop for Camera { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
+fn yuv(y: u8, u: u8, v: u8) -> [u8; 4] {
+    let (c, d, e) = (y as f32 - 16.0, u as f32 - 128.0, v as f32 - 128.0);
+    let k = |x: f32| x.clamp(0.0, 255.0) as u8;
+    [k(1.164 * c + 1.596 * e), k(1.164 * c - 0.392 * d - 0.813 * e), k(1.164 * c + 2.017 * d), 255]
+}
+/// Fit into 640x360 with black bars, like the other side expects.
+fn letterbox(img: &image::RgbaImage) -> image::RgbaImage {
+    let k = (CAM_W as f32 / img.width() as f32).min(CAM_H as f32 / img.height() as f32);
+    let (w, h) = (((img.width() as f32 * k) as u32).max(1), ((img.height() as f32 * k) as u32).max(1));
+    let small = image::imageops::resize(img, w, h, image::imageops::FilterType::Triangle);
+    let mut out = image::RgbaImage::from_pixel(CAM_W, CAM_H, image::Rgba([0, 0, 0, 255]));
+    image::imageops::overlay(&mut out, &small, ((CAM_W - w) / 2) as i64, ((CAM_H - h) / 2) as i64);
+    out
+}
+
+/// My camera, sent as the call's video track (360p, ~15 FPS). Keeps the last frame for the self-view.
+pub struct Camera { stop: Arc<AtomicBool>, pub preview: Arc<Mutex<Option<ColorImage>>>, pub error: Arc<Mutex<Option<String>>>, pub sent: Arc<AtomicU32> }
+impl Camera {
+    /// `node` = None: preview only (camera test in Settings). `device` = a name from `list_cameras` (None = the first).
+    pub fn start(node: Option<&Node>, device: Option<&str>, ctx: eframe::egui::Context) -> Result<Camera, String> {
+        use nokhwa::utils::{ApiBackend, CameraFormat, FrameFormat, RequestedFormat, RequestedFormatType, Resolution};
+        let cams = nokhwa::query(ApiBackend::Auto).map_err(|e| e.to_string())?;
+        let info = match device { Some(d) => cams.iter().find(|c| c.human_name() == d).or(cams.first()), None => cams.first() }.ok_or("no camera found")?;
+        let index = info.index().clone();
+        let (stop, preview, error, sent) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)), Arc::new(AtomicU32::new(0)));
+        let (st, pv, er, se, n) = (stop.clone(), preview.clone(), error.clone(), sent.clone(), node.cloned());
+        // The camera object stays on its own thread (it isn't Send on every OS).
+        std::thread::Builder::new().name("camera".into()).spawn(move || {
+            let want = RequestedFormat::new::<nokhwa::pixel_format::RgbFormat>(RequestedFormatType::Closest(CameraFormat::new(Resolution::new(CAM_W, 480), FrameFormat::MJPEG, 30)));
+            let mut cam = match nokhwa::Camera::new(index, want).and_then(|mut c| c.open_stream().map(|_| c)) {
+                Ok(c) => c,
+                Err(e) => { *er.lock().unwrap() = Some(format!("couldn't open the camera: {e}")); ctx.request_repaint(); return; }
+            };
+            let every = Duration::from_millis(66);
+            let mut last = Instant::now() - every;
+            let mut fails = 0;
+            while !st.load(Ordering::Relaxed) {
+                let f = match cam.frame() { Ok(f) => { fails = 0; f } Err(e) => { fails += 1; if fails > 30 { *er.lock().unwrap() = Some(e.to_string()); break; } continue; } };
+                if last.elapsed() < every { continue; } // camera may run at 30 FPS; we send 15
+                last = Instant::now();
+                let Some(img) = decode_frame(&f) else { continue };
+                let img = letterbox(&img);
+                *pv.lock().unwrap() = Some(ColorImage::from_rgba_unmultiplied([CAM_W as usize, CAM_H as usize], img.as_raw()));
+                if let Some(n) = &n {
+                    let fr = Frame::from_rgba(CAM_W, CAM_H, img.as_raw());
+                    if let Ok(jpg) = encode_screen(&fr, CAM_H, 55) { if n.send_media(Track::Video, jpg) { se.fetch_add(1, Ordering::Relaxed); } }
+                }
+                ctx.request_repaint();
+            }
+            let _ = cam.stop_stream();
+        }).map_err(|e| e.to_string())?;
+        Ok(Camera { stop, preview, error, sent })
+    }
+}
+impl Drop for Camera { fn drop(&mut self) { self.stop.store(true, Ordering::Relaxed); } }
 
 // ---------------- game activity ----------------
 

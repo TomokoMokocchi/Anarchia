@@ -224,7 +224,7 @@ impl App {
         });
         ui.add_space(12.0);
         h(ui, tr("Video"));
-        if self.cameras.is_empty() && ui.button(tr("Find cameras")).clicked() { self.cameras = media::list_cameras(); if self.cameras.is_empty() { self.toast(tr("No camera found (ffmpeg is needed for video).")); } }
+        if self.cameras.is_empty() && ui.button(tr("Find cameras")).clicked() { self.cameras = media::list_cameras(); if self.cameras.is_empty() { self.toast(tr("No camera found.")); } }
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(tr("CAMERA")).small().strong().color(MUTED));
             let cur = self.prefs.camera.clone().unwrap_or_else(|| tr("Default").into());
@@ -343,7 +343,7 @@ impl App {
         h(ui, tr("Language"));
         ui.label(egui::RichText::new(tr("Used in every window of Anarchia, including the unlock screen.")).small().color(MUTED));
         for l in crate::i18n::LANGS {
-            if ui.radio(self.settings.language == l.code, l.name).clicked() { self.settings.language = l.code.to_string(); }
+            if ui.radio(self.settings.language == l.code, l.label()).clicked() { self.settings.language = l.code.to_string(); }
         }
         ui.add_space(12.0);
         h(ui, tr("Message translation"));
@@ -374,7 +374,19 @@ impl App {
 
     fn s_storage(&mut self, ui: &mut egui::Ui, node: &Node) {
         h(ui, tr("Downloads & Cache"));
-        ui.label(egui::RichText::new(tr("Files are only ever sent peer-to-peer, and only to the person they were sent to. Your own files aren't copied: if you delete or move one, it shows as missing for both of you.")).small().color(MUTED));
+        ui.label(egui::RichText::new(tr("Files in DMs are only ever sent peer-to-peer, and only to the person they were sent to. Your own files aren't copied: if you delete or move one, it shows as missing for both of you. In servers you choose per file: your cloud, or this device.")).small().color(MUTED));
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(tr("SPEED LIMITS (FILES ONLY)")).small().strong().color(MUTED));
+        ui.label(egui::RichText::new(tr("Shared by all file transfers, like a torrent client. Calls, voice, video and messages are never limited. 0 = unlimited.")).small().color(DIM));
+        let (mut up, mut down) = node.rate_limits();
+        let mut lim_changed = false;
+        ui.horizontal(|ui| {
+            ui.label(tr("Upload"));
+            lim_changed |= ui.add(egui::DragValue::new(&mut up).speed(16).clamp_range(0..=1_000_000).suffix(" KB/s")).changed();
+            ui.label(tr("Download"));
+            lim_changed |= ui.add(egui::DragValue::new(&mut down).speed(16).clamp_range(0..=1_000_000).suffix(" KB/s")).changed();
+        });
+        if lim_changed { node.set_rate_limits(up, down); }
         ui.horizontal(|ui| {
             ui.label(tr("Downloads folder:"));
             ui.label(egui::RichText::new(self.settings.attachments_dir.display().to_string()).small().color(DIM));
@@ -420,8 +432,13 @@ impl App {
         ui.label(egui::RichText::new(tr("Optional and only a fallback. Text a friend hasn't received after ~20 seconds can wait in ONE outbox file in your own cloud storage, readable only by the friends you turn it on for (each can open only their own messages). Delivered messages are removed from it. Files never go to the cloud.")).small());
         ui.checkbox(&mut self.settings.mailbox_enabled, tr("Allow cloud backups (master switch)"));
         let mut auto = node.auto_backup_new();
-        if ui.checkbox(&mut auto, tr("Back up for new friends automatically")).changed() { node.set_auto_backup_new(auto); }
-        ui.label(egui::RichText::new(tr("When on, everyone you become friends with from now on gets cloud backup switched on (once a cloud account is linked). Existing friends keep their setting; change it per friend from their menu.")).small().color(MUTED));
+        if ui.checkbox(&mut auto, tr("Back up for all friends automatically")).changed() { node.set_auto_backup_new(auto); }
+        ui.add_space(4.0);
+        let (mut check, mut share) = (node.member_cloud_check(), node.member_cloud_share());
+        let mut changed = ui.checkbox(&mut check, tr("Check the cloud storages of server members")).on_hover_text(tr("Read the ping mailboxes other members keep in their clouds, so you see pings from while you were offline.")).changed();
+        changed |= ui.checkbox(&mut share, tr("Share cloud storage to server members")).on_hover_text(tr("When you ping someone in a community who can't be reached, the ping waits in a small mailbox in your cloud, sealed so only they can open it.")).changed();
+        if changed { node.set_member_cloud(check, share); }
+        ui.label(egui::RichText::new(tr("When on, all your friends are in your one outbox file (once a cloud account is linked), including new ones. A friend you switch off from their menu stays off.")).small().color(MUTED));
         let mut keep = self.settings.outbox_retention_days.unwrap_or(14);
         if ui.add(egui::Slider::new(&mut keep, 1..=60).text(tr("days to keep undelivered text in the cloud"))).changed() { self.settings.outbox_retention_days = Some(keep); }
         ui.horizontal(|ui| {
@@ -456,7 +473,9 @@ impl App {
                 let busy = *self.linking.lock().unwrap();
                 let tor_ok = matches!(self.tor_status(), TorStatus::Ready(_));
                 ui.horizontal_wrapped(|ui| {
-                    for p in Provider::ALL {
+                    // Google Drive and Dropbox. (OneDrive isn't offered; iCloud only if a build configures it.)
+                    let offered = [Provider::GoogleDrive, Provider::Dropbox].into_iter().chain(avail.iter().copied().filter(|p| *p == Provider::ICloud));
+                    for p in offered {
                         let ready = avail.contains(&p);
                         let r = ui.add_enabled(ready && !busy && tor_ok, egui::Button::new(trf("Sign in with {provider}", &[("provider", p.label())])));
                         let r = if ready { r } else { r.on_disabled_hover_text(tr("This copy of Anarchia has no app ID for this provider yet. Whoever builds Anarchia adds it once in cloud-keys.json (see README); after that everyone signs in with their own account.")) };
@@ -470,18 +489,48 @@ impl App {
         }
         let m = self.link_msg.lock().unwrap().clone();
         if !m.is_empty() { ui.label(egui::RichText::new(m).small()); }
+        // Signing in: the addresses to open by hand (a VM, or a browser that didn't open), and a
+        // box for the address the browser ended on if it couldn't come back here by itself.
+        let info = self.link_info.lock().unwrap().clone();
+        if let Some((url, start, paste)) = info {
+            egui::Frame::none().fill(ACTIVE).rounding(6.0).inner_margin(8.0).show(ui, |ui| {
+                let vm = std::env::var("ANARCHIA_NO_BROWSER").map_or(false, |v| !v.trim().is_empty());
+                if vm && self.signin_view.is_none() && self.signin_done_for != url { self.signin_req = Some(url.clone()); self.signin_done_for = url.clone(); }
+                if ui.button(format!("🔐 {}", tr("Sign in here, inside Anarchia"))).on_hover_text(tr("Opens a small browser window in Anarchia for the sign-in.")).clicked() { self.signin_req = Some(url.clone()); }
+                ui.label(egui::RichText::new(tr("Or open this address in your browser (on the computer running this VM, if you're in one):")).small());
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut start.clone()).desired_width(260.0));
+                    if ui.small_button(tr("Copy")).clicked() { ui.ctx().copy_text(start.clone()); }
+                });
+                ui.label(egui::RichText::new(tr("or the full sign-in link:")).small().color(MUTED));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut url.clone()).desired_width(260.0));
+                    if ui.small_button(tr("Copy")).clicked() { ui.ctx().copy_text(url.clone()); }
+                });
+                ui.label(egui::RichText::new(tr("If your browser ends on a page that can't be reached, copy its address and paste it here:")).small().color(MUTED));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.link_paste).hint_text("http://127.0.0.1:53682/?code=…").desired_width(260.0));
+                    if ui.add_enabled(!self.link_paste.trim().is_empty(), egui::Button::new(tr("Finish"))).clicked() { let _ = paste.send(std::mem::take(&mut self.link_paste)); }
+                });
+            });
+        }
     }
 
     fn start_link(&mut self, node: &Node, p: Provider) {
         let Some(http) = self.be.as_ref().map(|b| b.http.clone()) else { return };
         *self.linking.lock().unwrap() = true;
         *self.link_msg.lock().unwrap() = trf("Opening {provider} sign-in in your browser…", &[("provider", p.label())]);
-        let (n, keys, msg, busy, ctx) = (node.clone(), self.keys.clone(), self.link_msg.clone(), self.linking.clone(), self.ctx.clone());
+        let (n, keys, msg, busy, ctx, info) = (node.clone(), self.keys.clone(), self.link_msg.clone(), self.linking.clone(), self.ctx.clone(), self.link_info.clone());
         self.rt.spawn(async move {
             let res = async {
                 let pending = if p == Provider::ICloud { reaper_cloud::oauth::begin_link_icloud(&keys, http.clone()).await? } else { reaper_cloud::oauth::begin_link(p, &keys).await? };
-                ctx.open_url(egui::OpenUrl::new_tab(&pending.url));
-                let link = pending.finish(http.clone(), Duration::from_secs(300)).await?;
+                *info.lock().unwrap() = Some((pending.url.clone(), pending.start_url.clone(), pending.paste.clone()));
+                // In the VM there's no browser: the user opens the address on their own computer.
+                if std::env::var("ANARCHIA_NO_BROWSER").map_or(true, |v| v.trim().is_empty()) { ctx.open_url(egui::OpenUrl::new_tab(&pending.url)); }
+                ctx.request_repaint();
+                let link = pending.finish(http.clone(), Duration::from_secs(600)).await;
+                *info.lock().unwrap() = None;
+                let link = link?;
                 n.set_cloud_link(Some(link.clone()));
                 if !install_store(&n, &link, &keys, http as Arc<dyn reaper_node::backup::Http>) { return Err(reaper_node::backup::BackupError::msg("couldn't load the linked account")); }
                 Ok::<(), reaper_node::backup::BackupError>(())

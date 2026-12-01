@@ -166,3 +166,30 @@ async fn needs_linked_account_and_master_switch() {
     assert_eq!(cloud.file_count(), 0);
     a.node.shutdown(); b.node.shutdown();
 }
+
+#[tokio::test]
+async fn linking_backs_up_existing_friends_except_opted_out() {
+    let (net, cloud) = (MemNet::new(), MemCloud::new());
+    let (da, db, dc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = start(&net, &cloud, da.path(), "Alice", "a.onion");
+    let b = start(&net, &cloud, db.path(), "Bob", "b.onion");
+    let c = start(&net, &cloud, dc.path(), "Carol", "c.onion");
+    friends(&a.node, &b.node).await;
+    let inv = a.node.create_invite(None, 300).unwrap();
+    c.node.add_friend(&inv, None).await.unwrap();
+    wait_until("Carol's request", || a.node.contacts().len() == 2).await;
+    a.node.accept_friend(c.node.my_id()).unwrap();
+    let (bid, cid) = (b.node.my_id(), c.node.my_id());
+    // Alice had these friends before linking a cloud account. Carol was switched off by hand.
+    a.node.set_backup_choice(cid, false).await.unwrap();
+    assert!(a.node.contacts().iter().all(|x| !x.backup_mine));
+    a.node.set_cloud_link(Some(reaper_node::backup::CloudLink { provider: "mem".into(), account_label: "Alice".into(), secret: vec![] }));
+    a.node.set_backup_store(Some(cloud.store("Alice")));
+    wait_until("Bob is added automatically", || a.node.contacts().iter().any(|x| x.id == bid && x.backup_mine)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(a.node.contacts().iter().any(|x| x.id == cid && !x.backup_mine), "a friend switched off by hand stays off");
+    // Switching Carol on by hand works and clears the opt-out.
+    a.node.set_backup_choice(cid, true).await.unwrap();
+    assert!(a.node.contacts().iter().all(|x| x.backup_mine), "both friends share Alice's one outbox file");
+    for p in [a, b, c] { p.node.shutdown(); }
+}

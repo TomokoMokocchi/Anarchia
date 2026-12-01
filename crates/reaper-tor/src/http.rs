@@ -77,13 +77,29 @@ impl reaper_node::backup::Http for TorHttp {
         let u = Url::parse(&req.url).map_err(|e| BackupError::msg(e.to_string()))?;
         if !u.https { return Err(BackupError::msg("cloud requests must use https")); }
         let raw = build_request(&req.method, &u, &req.headers, &req.body).map_err(|e| BackupError::msg(e.to_string()))?;
-        let fut = async {
-            let tor = self.client.connect((u.host.as_str(), u.port)).await.map_err(|e| BackupError::msg(format!("tor connect: {e}")))?;
-            let cx = native_tls::TlsConnector::new().map_err(|e| BackupError::msg(e.to_string()))?;
-            let tls = tokio_native_tls::TlsConnector::from(cx).connect(&u.host, tor).await.map_err(|e| BackupError::msg(format!("tls: {e}")))?;
-            send_raw(tls, raw, max_body).await.map_err(|e| BackupError::msg(e.to_string()))
-        };
-        let r = tokio::time::timeout(Duration::from_secs(90), fut).await.map_err(|_| BackupError::msg("request timed out"))??;
+        // Opening the stream (Tor circuit + TLS) is retried on a fresh, isolated circuit: a slow or
+        // broken exit relay is the usual cause of "operation timed out". The request itself is only
+        // written once a stream is up, so nothing is ever sent twice.
+        let mut last = String::new();
+        let mut tls = None;
+        for attempt in 0..4u32 {
+            let client = if attempt == 0 { None } else { Some(self.client.isolated_client()) };
+            let client: &crate::Client = client.as_ref().unwrap_or(&self.client);
+            let open = async {
+                let tor = client.connect((u.host.as_str(), u.port)).await.map_err(|e| format!("tor connect: {e}"))?;
+                let cx = native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
+                tokio_native_tls::TlsConnector::from(cx).connect(&u.host, tor).await.map_err(|e| format!("tls: {e}"))
+            };
+            match tokio::time::timeout(Duration::from_secs(40), open).await {
+                Ok(Ok(t)) => { tls = Some(t); break; }
+                Ok(Err(e)) => last = e,
+                Err(_) => last = "tor connect: timed out".into(),
+            }
+            tokio::time::sleep(Duration::from_millis(500 * (attempt as u64 + 1))).await;
+        }
+        let tls = tls.ok_or_else(|| BackupError::msg(format!("{last} (tried 4 Tor circuits)")))?;
+        let r = tokio::time::timeout(Duration::from_secs(120), send_raw(tls, raw, max_body)).await
+            .map_err(|_| BackupError::msg("request timed out"))?.map_err(|e| BackupError::msg(e.to_string()))?;
         Ok(HttpResponse { status: r.status, headers: r.headers, body: r.body })
     }
 }

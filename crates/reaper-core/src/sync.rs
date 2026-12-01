@@ -25,7 +25,11 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use x25519_dalek::{PublicKey, StaticSecret};
 
-const PREFIX: &str = "reaper-sync1:";
+const PREFIX: &str = "anarchia-sync1:";
+/// From when the app was called Reaper (still accepted).
+const OLD_PREFIX: &str = "reaper-sync1:";
+/// Does this look like an account-transfer string (new or old name)?
+pub fn is_transfer_string(s: &str) -> bool { let s = s.trim(); s.starts_with(PREFIX) || s.starts_with(OLD_PREFIX) }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct SyncOffer { pub onion: String, pub offer_x25519: [u8; 32], pub expires_at: u64, pub nonce: [u8; 16] }
@@ -42,7 +46,7 @@ impl SyncOffer {
     }
     pub fn encode(&self) -> String { format!("{PREFIX}{}", B64.encode(postcard::to_allocvec(self).unwrap())) }
     pub fn decode(s: &str, now: u64) -> Result<SyncOffer> {
-        let b = s.trim().strip_prefix(PREFIX).ok_or(Error::FriendString("not an Anarchia account-transfer string"))?;
+        let b = s.trim().strip_prefix(PREFIX).or_else(|| s.trim().strip_prefix(OLD_PREFIX)).ok_or(Error::FriendString("not an Anarchia account-transfer string"))?;
         let o: SyncOffer = postcard::from_bytes(&B64.decode(b).map_err(|_| Error::FriendString("bad encoding"))?).map_err(|_| Error::FriendString("corrupt"))?;
         if now > o.expires_at { return Err(Error::Expired); }
         Ok(o)

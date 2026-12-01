@@ -2,7 +2,7 @@
 name = "reaper-node"
 version = "0.1.0"
 edition = "2021"
-description = "Reaper messaging engine: handshake, E2E send/receive, queue + retry, presence, persistence. Transport-agnostic (Tor lives in reaper-tor)."
+description = "Anarchia messaging engine: handshake, E2E send/receive, queue + retry, presence, persistence. Transport-agnostic (Tor lives in reaper-tor)."
 
 [dependencies]
 reaper-core = { path = "../reaper-core" }

@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 mod anim;
+mod embed;
 mod emoji;
 mod applog;
 mod i18n;
@@ -12,6 +13,8 @@ mod translate;
 mod ui_chat;
 mod ui_home;
 mod ui_profile;
+mod ui_roles;
+mod qr;
 mod ui_server;
 mod ui_settings;
 mod widgets;
@@ -65,18 +68,22 @@ pub struct Incoming {
     pub running: bool,
 }
 
+/// The linked cloud account (for Google's file picker, which needs a fresh token).
+pub static STORE: Mutex<Option<Arc<CloudStore>>> = Mutex::new(None);
+
 /// Rebuild my cloud storage from the saved account and plug it into the node.
 pub fn install_store(node: &Node, link: &CloudLink, keys: &AppKeys, http: Arc<dyn Http>) -> bool {
     let n = node.clone();
     let store = CloudStore::from_link(link, keys.clone(), http, Arc::new(move |l| n.set_cloud_link(Some(l))));
     let ok = store.is_some();
+    *STORE.lock().unwrap() = store.clone();
     node.set_backup_store(store.map(|s| s as Arc<dyn reaper_node::backup::BackupStore>));
     ok
 }
 
 /// One-off popups.
 #[derive(Clone, PartialEq)]
-pub enum Modal { None, AddServer, ExportServer(ServerId), ServerSettings(ServerId), SharePicker, Transfer, LeaveServer(ServerId), Image(PathBuf) }
+pub enum Modal { None, AddServer, ExportServer(ServerId), ServerSettings(ServerId), NewChannel(ServerId, Option<[u8; 8]>), NewCategory(ServerId), PostFile, ServerProfile(ServerId), Inbox, SharePicker, Transfer, LeaveServer(ServerId), Image(PathBuf), NewGroup, AddToGroup(ServerId) }
 
 pub struct App {
     pub rt: Arc<tokio::runtime::Runtime>,
@@ -95,6 +102,11 @@ pub struct App {
     pub images: widgets::ImageCache,
     pub videos: HashMap<[u8; 16], player::Player>,
     pub fullscreen: Option<FsKey>,
+    pub group_pick: std::collections::HashSet<PublicId>, pub group_name: String,
+    /// Community: the thread I have open (connected), the new-thread form, create-as-community.
+    pub open_thread: Option<(ServerId, [u8; 16])>, pub thread_title: String, pub thread_body: String, pub new_thread: bool, pub srv_community: bool, pub new_channel_thread: bool,
+    /// Embedded player for a trusted video site (one at a time), where its card is this frame, and a pending start.
+    pub web_player: Option<embed::WebPlayer>, pub web_rect: Option<egui::Rect>, pub web_seen: Instant, pub web_request: Option<(FsKey, String)>,
     /// How many message rows of the open chat are drawn (older ones load as you scroll up).
     pub msg_window: usize, pub scroll_fix: Option<(f32, f32)>, pub pending_offset: Option<f32>,
     pub jump_to: Option<[u8; 16]>, pub highlight: Option<([u8; 16], Instant)>,
@@ -102,7 +114,7 @@ pub struct App {
     pub search_open: bool, pub search_q: String, pub search_all: bool, pub search_hits: Vec<reaper_node::SearchHit>, pub search_ran: String,
     pub translator: Option<translate::Translator>, pub prefs_saved_translate: (bool, Option<String>), pub shown_original: std::collections::HashSet<[u8; 16]>,
     pub typing: HashMap<PublicId, Instant>,
-    pub my_name: String, pub my_bio: String, pub my_tag: String, pub my_status: Status, pub profile_msg: String,
+    pub my_name: String, pub my_bio: String, pub my_pronouns: String, pub my_tag: String, pub my_status: Status, pub profile_msg: String,
     pub my_card: reaper_core::protocol::CardInfo, pub my_card_edit: reaper_core::protocol::CardInfo, pub my_avatar_key: Option<u64>, pub my_banner_key: Option<u64>,
     pub pics: HashMap<(PublicId, bool), (u64, Option<anim::Media>)>, pub pop: Option<ui_profile::Pop>,
     pub settings: Settings, settings_snapshot: String, pub show_settings: bool, pub settings_tab: ui_settings::STab,
@@ -116,6 +128,9 @@ pub struct App {
     // servers
     pub srv_name: String, pub srv_icon: Option<Vec<u8>>, pub srv_import: String, pub srv_pass: String, pub srv_msg: String, pub srv_history: bool,
     pub srv_export: String, pub new_channel: String, pub new_channel_voice: bool,
+    pub home_icon: Option<egui::TextureHandle>, pub invite_pick: std::collections::HashSet<reaper_core::identity::PublicId>, pub signin_req: Option<String>, pub signin_sticky: bool, pub web_cmd: Arc<Mutex<Option<Option<String>>>>, pub signin_view: Option<embed::SignInView>, pub signin_done_for: String, pub qr_join: Arc<Mutex<Option<Result<ServerId, String>>>>, pub link_info: Arc<Mutex<Option<(String, String, tokio::sync::mpsc::UnboundedSender<String>)>>>, pub link_paste: String, pub inbox_pings_only: bool, pub group_tex: HashMap<(reaper_core::identity::PublicId, u8), (u64, egui::TextureHandle)>, pub att_seen: HashMap<[u8; 16], Instant>, pub notice_skip: std::collections::HashSet<ServerId>, pub notice_busy: Arc<Mutex<Option<String>>>, pub cloud_nag_done: bool, pub cloud_nag_never: bool, pub sp_name: String, pub sp_pic: Option<Vec<u8>>, pub reply_to: Option<([u8; 16], String, String)>, pub editing: Option<[u8; 16]>, pub thread_lock_kind: u8, pub thread_pass: String, pub unlock_pass: String,
+    pub srv_tab: u8, pub role_edit: Option<reaper_core::server::Role>, pub cat_name: String, pub collapsed_cats: std::collections::HashSet<[u8; 8]>,
+    pub srv_file: Option<(ServerId, reaper_core::server::ChannelId, PathBuf)>, pub srv_file_cloud: bool, pub srv_caption: String, pub auto_fetched: std::collections::HashSet<[u8; 16]>,
     // cloud backup
     pub keys: AppKeys,
     pub backup_confirm: Option<PublicId>, pub backup_ack: bool,
@@ -156,7 +171,7 @@ fn data_dir() -> PathBuf { data_base().join(if cfg!(windows) { "Anarchia" } else
 /// name once, the first time Anarchia starts. If both exist, the new one wins and the old one is left alone.
 fn migrate_data_dir(new: &Path) {
     let old = data_base().join(if cfg!(windows) { "Reaper" } else { "reaper" });
-    if new.exists() || !old.join("reaper.vault").exists() { return; }
+    if new.exists() || !(old.join("reaper.vault").exists() || old.join("anarchia.vault").exists()) { return; }
     if std::fs::rename(&old, new).is_err() {
         // A different drive or a locked file: copy instead and keep the original as a backup.
         if copy_dir(&old, new).is_ok() { let _ = std::fs::write(old.join("MOVED-TO-ANARCHIA.txt"), format!("This data was copied to {}\n", new.display())); }
@@ -175,6 +190,10 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Message rows drawn at once / added per scroll-up.
 pub const MSG_PAGE: usize = 60;
 
+fn node_call_ringing(app: &App) -> bool {
+    app.be.as_ref().and_then(|b| b.node.call_info()).map_or(false, |c| matches!(c.stage, CallStage::Ringing { incoming: true }))
+}
+
 pub fn color_for(id: &PublicId) -> Color32 {
     let h = (id.0[0] as f32 * 256.0 + id.0[1] as f32) / 65535.0;
     egui::ecolor::Hsva::new(h, 0.45, 0.62, 1.0).into()
@@ -190,22 +209,22 @@ impl App {
         i18n::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, prefs.appearance.accent, prefs.appearance.ui_scale);
         let settings = Settings::defaults(dir.clone());
-        let first = !dir.join("reaper.vault").exists();
+        let first = !reaper_node::state::vault_exists(&dir);
         Self {
             rt, ctx: cc.egui_ctx.clone(), data_dir: dir, prefs,
             gate: if first { Gate::Create } else { Gate::Unlock },
             u_name: String::new(), u_pass: String::new(), u_pass2: String::new(), u_err: String::new(), u_sync: String::new(), u_auto_backup: true, show_tor_log: false, log_all: false, incoming: Incoming::default(), be: None,
             view: View::Friends, tab: Tab::Online, search: String::new(), input: String::new(),
             contacts: vec![], servers: vec![], chat: vec![], dirty: true, last_refresh: Instant::now(),
-            cards: HashMap::new(), images: Default::default(), videos: HashMap::new(), fullscreen: None, msg_window: MSG_PAGE, scroll_fix: None, pending_offset: None, jump_to: None, highlight: None,
+            cards: HashMap::new(), images: Default::default(), videos: HashMap::new(), fullscreen: None, group_pick: Default::default(), group_name: String::new(), open_thread: None, thread_title: String::new(), thread_body: String::new(), new_thread: false, srv_community: false, new_channel_thread: false, web_player: None, web_rect: None, web_seen: Instant::now(), web_request: None, msg_window: MSG_PAGE, scroll_fix: None, pending_offset: None, jump_to: None, highlight: None,
             last_channel: None, search_open: false, search_q: String::new(), search_all: false, search_hits: vec![], search_ran: String::new(), translator: None, prefs_saved_translate: (true, None), shown_original: Default::default(), typing: HashMap::new(),
-            my_name: String::new(), my_bio: String::new(), my_tag: String::new(), my_status: Status::Online, profile_msg: String::new(),
+            my_name: String::new(), my_bio: String::new(), my_pronouns: String::new(), my_tag: String::new(), my_status: Status::Online, profile_msg: String::new(),
             my_card: Default::default(), my_card_edit: Default::default(), my_avatar_key: None, my_banner_key: None, pics: HashMap::new(), pop: None,
             settings_snapshot: format!("{settings:?}"), settings, show_settings: false, settings_tab: ui_settings::STab::Account,
             invite_pass: String::new(), invite_str: String::new(), invite_err: String::new(), invite_reusable: false, invite_ttl: 15 * 60, invite_label: String::new(), confirm_delete: None,
             paste: String::new(), paste_pass: String::new(), paste_msg: String::new(),
             add_result: Arc::new(Mutex::new(None)), adding: false, safety_for: None, modal: Modal::None, flash: Default::default(),
-            srv_name: String::new(), srv_icon: None, srv_import: String::new(), srv_pass: String::new(), srv_msg: String::new(), srv_history: false, srv_export: String::new(), new_channel: String::new(), new_channel_voice: false,
+            srv_name: String::new(), srv_icon: None, srv_import: String::new(), srv_pass: String::new(), srv_msg: String::new(), srv_history: false, srv_export: String::new(), new_channel: String::new(), new_channel_voice: false, home_icon: None, invite_pick: Default::default(), signin_req: None, signin_view: None, signin_sticky: false, web_cmd: Default::default(), signin_done_for: String::new(), qr_join: Default::default(), link_info: Default::default(), link_paste: String::new(), inbox_pings_only: false, group_tex: HashMap::new(), att_seen: HashMap::new(), notice_skip: Default::default(), notice_busy: Default::default(), cloud_nag_done: false, cloud_nag_never: false, sp_name: String::new(), sp_pic: None, reply_to: None, editing: None, thread_lock_kind: 0, thread_pass: String::new(), unlock_pass: String::new(), srv_tab: 0, role_edit: None, cat_name: String::new(), collapsed_cats: Default::default(), srv_file: None, srv_file_cloud: true, srv_caption: String::new(), auto_fetched: Default::default(),
             keys: cloud_keys(), backup_confirm: None, backup_ack: false,
             backup_msg: Default::default(), link_msg: Default::default(), linking: Default::default(),
             pw_old: String::new(), pw_new: String::new(), pw_new2: String::new(), pw_msg: String::new(),
@@ -270,7 +289,7 @@ impl App {
         if self.incoming.running { return; }
         self.u_err.clear();
         let s = self.u_sync.trim().to_string();
-        if !s.starts_with("reaper-sync1:") { self.u_err = tr("That isn't an Anarchia account-transfer string.").into(); return; }
+        if !reaper_core::sync::is_transfer_string(&s) { self.u_err = tr("That isn't an Anarchia account-transfer string.").into(); return; }
         self.incoming = Incoming { running: true, ..Default::default() };
         let (code, status, bundle, slot, dir, ctx) = (self.incoming.code.clone(), self.incoming.status.clone(), self.incoming.bundle.clone(), self.incoming.tor.clone(), self.data_dir.clone(), self.ctx.clone());
         *status.lock().unwrap() = tr("Connecting to Tor…").into();
@@ -317,7 +336,7 @@ impl App {
         if let Some(rx) = node.take_voice_rx() { media::spawn_voice_receiver(&self.rt, rx, self.mixer_slot.clone()); }
         if let Some(rx) = node.take_media_rx() { media::spawn_receiver(&self.rt, rx, self.play_slot.clone(), self.remote_screen.clone(), self.remote_cam.clone(), self.ctx.clone()); }
         let p = node.my_profile();
-        self.my_name = p.username; self.my_bio = p.bio; self.my_tag = node.my_tag();
+        self.my_name = p.username; self.my_bio = p.bio; self.my_tag = node.my_tag(); self.my_pronouns = node.pronouns(node.my_id());
         self.my_card = node.my_card(); self.my_card_edit = self.my_card.clone();
         self.refresh_my_pics(&node);
         self.settings = node.settings(); self.my_status = self.settings.status;
@@ -444,6 +463,10 @@ impl App {
             *self.remote_cam.frame.lock().unwrap() = None;
             *self.remote_cam.updated.lock().unwrap() = None;
         }
+        // Not in a 1:1 call nor a voice channel / thread call any more: camera and screen share stop.
+        if info.is_none() && node.voice_channel().is_none() && self.call_audio.is_none() && (self.camera.is_some() || self.share.is_some()) {
+            self.camera = None; self.share = None; self.group_tex.clear();
+        }
         let share_err = self.share.as_ref().and_then(|sh| sh.knobs.error.lock().unwrap().take());
         {
             if let Some(e) = share_err {
@@ -454,6 +477,62 @@ impl App {
             }
         }
         if active { self.ctx.request_repaint_after(Duration::from_millis(100)); }
+    }
+
+    /// No cloud account linked yet: once per start, suggest Google Drive (dismissable for good).
+    fn cloud_nag(&mut self, ctx: &egui::Context, node: &Node) {
+        if self.cloud_nag_done || self.prefs.cloud_nag_off || node.cloud_link().is_some() || self.modal != Modal::None { return; }
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new(tr("Link Google Drive?")).open(&mut open).collapsible(false).resizable(false).default_width(420.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+            ui.label(tr("Recommended. Your own Google Drive lets friends get your messages while you're offline, lets you host servers, and makes your posts in big servers reach everyone through the cloud instead of connecting to lots of people one by one."));
+            ui.label(egui::RichText::new(tr("Everything in it is encrypted; Google can't read it. You can link Dropbox instead, or change this any time in Settings > Cloud.")).small().color(DIM));
+            ui.add_space(6.0);
+            ui.checkbox(&mut self.cloud_nag_never, tr("Don't ask again"));
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(egui::RichText::new(tr("Link Google Drive")).color(Color32::WHITE)).fill(accent())).clicked() {
+                    self.show_settings = true; self.settings_tab = crate::ui_settings::STab::Cloud; close = true;
+                }
+                if ui.button(tr("Not now")).clicked() { close = true; }
+            });
+        });
+        if !open || close {
+            self.cloud_nag_done = true;
+            if self.cloud_nag_never { self.prefs.cloud_nag_off = true; self.prefs.save(&self.data_dir); }
+        }
+    }
+
+    /// Files dragged onto the window: send them in the open DM, or post them in the open server
+    /// channel / thread (one file: the caption box; several: posted straight away).
+    fn drop_files(&mut self, ctx: &egui::Context, node: &Node) {
+        let target = match self.view {
+            View::Dm(id) => Some(Ok(id)),
+            View::Server(s, c) => {
+                let sv = self.servers.iter().find(|x| x.id == s);
+                let forum_or_voice = sv.and_then(|x| x.channels.iter().find(|ch| ch.0.id == c)).map_or(false, |ch| reaper_core::server::is_thread_channel(&ch.0.name) || reaper_core::server::is_voice_channel(&ch.0.name));
+                if forum_or_voice || !node.may_post(s, c) { None } else { Some(Err((s, c))) }
+            }
+            _ => None,
+        };
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if hovering {
+            let rect = ctx.screen_rect();
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop-overlay")));
+            p.rect_filled(rect, 0.0, Color32::from_black_alpha(170));
+            let text = if target.is_some() { tr("Drop to upload") } else { tr("Open a chat, channel or thread to upload here") };
+            p.text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(26.0), Color32::WHITE);
+        }
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).filter(|p| p.is_file()).collect());
+        if dropped.is_empty() { return; }
+        match target {
+            None => self.toast(tr("Open a chat, channel or thread to upload files there.").to_string()),
+            Some(Ok(id)) => { for p in dropped { self.send_file(node, id, p); } }
+            Some(Err((s, c))) if dropped.len() == 1 => { self.srv_file = Some((s, c, dropped[0].clone())); self.modal = Modal::PostFile; }
+            Some(Err((s, c))) => {
+                let (n, flash) = (node.clone(), self.flash.clone());
+                self.rt.spawn(async move { for p in dropped { if let Err(e) = n.post_server_file(s, c, &p, "").await { *flash.lock().unwrap() = format!("{}: {e}", p.display()); } } });
+            }
+        }
     }
 
     /// Message search: this chat, or every DM and server channel. Click a result to jump to it.
@@ -506,6 +585,131 @@ impl App {
         });
     }
 
+    /// A play card for a video on a trusted site (YouTube, Vimeo, Twitch, ...). Clicking it plays
+    /// the site's own player right here, like Discord. `title`/`thumb` come from the sender's
+    /// preview if there is one; without one the card is built from the link alone (nothing is
+    /// fetched until you press play).
+    pub fn video_embed_card(&mut self, ui: &mut egui::Ui, key: FsKey, page_url: &str, site: &str, embed_url: &str, title: Option<&str>, thumb: Option<egui::TextureHandle>) {
+        let w = ui.available_width().min(420.0);
+        let size = Vec2::new(w, w * 9.0 / 16.0);
+        let active = self.web_player.as_ref().map_or(false, |p| p.key == key) || self.web_request.as_ref().map_or(false, |r| r.0 == key);
+        egui::Frame::none().fill(SIDEBAR).rounding(6.0).inner_margin(egui::Margin { left: 12.0, right: 12.0, top: 8.0, bottom: 10.0 }).stroke(egui::Stroke::new(1.0_f32, RAIL)).show(ui, |ui| {
+            ui.set_width(w - 24.0);
+            ui.label(egui::RichText::new(site).small().color(MUTED));
+            if let Some(t) = title { ui.hyperlink_to(egui::RichText::new(t).strong().color(LINK), page_url); }
+            let size = Vec2::new(w - 24.0, (w - 24.0) * 9.0 / 16.0);
+            let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+            if active {
+                ui.painter().rect_filled(rect, 4.0, Color32::BLACK);
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, tr("Loading video…"), egui::FontId::proportional(13.0), MUTED);
+                // Only show the web view while the whole card is on screen (it can't be clipped).
+                if ui.clip_rect().contains_rect(rect) { self.web_rect = Some(rect); }
+                self.web_seen = Instant::now();
+                ui.horizontal(|ui| {
+                    if ui.small_button(format!("✖ {}", tr("Close player"))).clicked() { self.web_player = None; self.web_request = None; }
+                    if ui.link(egui::RichText::new(trf("Open on {site}", &[("site", site)])).small()).clicked() { ui.ctx().open_url(egui::OpenUrl::new_tab(page_url)); }
+                });
+            } else {
+                match &thumb {
+                    Some(t) => { ui.painter().image(t.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE); }
+                    None => {
+                        ui.painter().rect_filled(rect, 4.0, Color32::from_rgb(0x18, 0x19, 0x1c));
+                        ui.painter().text(rect.left_top() + Vec2::new(12.0, 12.0), egui::Align2::LEFT_TOP, page_url.trim_start_matches("https://").trim_start_matches("www."), egui::FontId::proportional(12.0), DIM);
+                    }
+                }
+                widgets::play_badge(ui, rect);
+                if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+                if resp.on_hover_text(trf("Play here ({site} sees your IP address, like in a browser)", &[("site", site)])).clicked() {
+                    self.web_player = None;
+                    self.web_request = Some((key, embed_url.to_string()));
+                }
+            }
+        });
+        let _ = size;
+        ui.add_space(4.0);
+    }
+
+    /// Play cards for trusted video links in the text that have no preview card from the sender
+    /// (e.g. the sender's preview fetch was blocked). Built from the link alone.
+    pub fn local_video_cards(&mut self, ui: &mut egui::Ui, msg: [u8; 16], body: &str, previews: &[reaper_core::linkpreview::LinkPreview]) {
+        if !self.settings.link_previews.show || !self.settings.link_previews.inline_video { return; }
+        let mut shown = 0;
+        for (n, (_, url)) in widgets::find_links(body).into_iter().enumerate() {
+            if previews.iter().any(|p| p.url == url) || shown >= 3 { continue; }
+            let Some((site, embed)) = embed::trusted_embed(&url) else { continue };
+            self.video_embed_card(ui, FsKey::Card(msg, 100 + n), &url, site, &embed, None, None);
+            shown += 1;
+        }
+    }
+
+    /// Create / move / hide the embedded player to match its card. It's a native window on top of
+    /// everything, so it hides while a popup, window or menu could be underneath it.
+    /// The in-app sign-in window: open it when asked, keep it over its panel, close it when the
+    /// sign-in finished (or the user closed it).
+    fn place_signin(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        // No browser here (the VM): every link opens in Anarchia's own small browser window.
+        if vm_no_browser() {
+            if let Some(u) = ctx.output_mut(|o| o.open_url.take()) { self.web_cmd.lock().unwrap().replace(Some(u.url)); }
+        }
+        // Background tasks (Google's picker) open/close the window through `web_cmd`.
+        match self.web_cmd.lock().unwrap().take() {
+            Some(Some(url)) => { self.signin_view = None; self.signin_req = None; match embed::SignInView::new(frame, &url, &data_dir().join("browser")) { Ok(v) => { self.signin_view = Some(v); self.signin_sticky = true; } Err(e) => self.toast(e) } }
+            Some(None) => { if self.signin_sticky { self.signin_view = None; } }
+            None => {}
+        }
+        if let Some(url) = self.signin_req.take() {
+            self.signin_view = None;
+            match embed::SignInView::new(frame, &url, &data_dir().join("browser")) { Ok(v) => { self.signin_view = Some(v); self.signin_sticky = false; } Err(e) => self.toast(e) }
+        }
+        let linking = self.link_info.lock().unwrap().is_some();
+        if self.signin_view.is_some() && !linking && !self.signin_sticky { self.signin_view = None; }
+        let Some(url) = self.signin_view.as_ref().map(|v| v.url.clone()) else { return };
+        let screen = ctx.screen_rect();
+        let panel = screen.shrink2(egui::vec2((screen.width() * 0.08).max(12.0), (screen.height() * 0.06).max(12.0)));
+        let head = 40.0;
+        let mut close = false;
+        egui::Area::new(egui::Id::new("signin-head")).order(egui::Order::Foreground).fixed_pos(panel.min).show(ctx, |ui| {
+            egui::Frame::none().fill(theme::RAIL).rounding(8.0).inner_margin(8.0).show(ui, |ui| {
+                ui.set_width(panel.width() - 16.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(if self.signin_sticky { format!("🌐 {}", tr("Browser")) } else { format!("🔐 {}", tr("Sign in")) }).strong());
+                    ui.label(egui::RichText::new(url.split('?').next().unwrap_or("")).small().color(theme::DIM));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(tr("Close")).clicked() { close = true; }
+                        // Google's picker needs you signed in to Google in this window (once: it's remembered).
+                        if let Some(v) = &self.signin_view {
+                            if ui.button(format!("↩ {}", tr("Back"))).clicked() { v.load(&url); }
+                            if self.signin_sticky && ui.button(format!("🔑 {}", tr("Sign in to Google"))).on_hover_text(tr("Google's file picker needs you signed in to Google here. Sign in, then press Back.")).clicked() { v.load("https://accounts.google.com/ServiceLogin"); }
+                        }
+                    });
+                });
+            });
+        });
+        if close { self.signin_view = None; self.signin_done_for = url; return; }
+        let web = egui::Rect::from_min_max(panel.min + egui::vec2(0.0, head), panel.max);
+        if let Some(v) = &self.signin_view { v.place(web, ctx.pixels_per_point()); }
+        ctx.request_repaint_after(Duration::from_millis(200));
+    }
+
+    fn place_web_player(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let _ = vm_no_browser;
+        if let Some((key, url)) = self.web_request.take() {
+            match embed::WebPlayer::new(frame, key, url, ctx.clone()) {
+                Ok(p) => { self.web_player = Some(p); self.web_seen = Instant::now(); }
+                Err(e) => self.toast(e),
+            }
+        }
+        let overlay = self.modal != Modal::None || self.pop.is_some() || self.show_settings || self.fullscreen.is_some()
+            || self.confirm_delete.is_some() || self.safety_for.is_some() || self.backup_confirm.is_some() || self.show_tor_log
+            || ctx.memory(|m| m.any_popup_open()) || node_call_ringing(self);
+        let ppp = ctx.pixels_per_point();
+        let rect = self.web_rect.filter(|_| !overlay);
+        if let Some(p) = self.web_player.as_mut() { p.place(rect, ppp); }
+        // Scrolled far away or left the chat: stop it (so it doesn't keep playing unseen).
+        if self.web_player.is_some() && self.web_seen.elapsed() > Duration::from_secs(4) { self.web_player = None; }
+        if self.web_player.is_some() { ctx.request_repaint_after(Duration::from_millis(100)); }
+    }
+
     /// Language messages are translated into.
     pub fn translate_target(&self) -> String { self.prefs.translate_to.clone().unwrap_or_else(|| self.settings.language.clone()) }
 
@@ -546,6 +750,17 @@ impl App {
             }
             translate::TState::Skip | translate::TState::Failed(_) => widgets::rich_text(ui, body),
         }
+    }
+
+    /// A thread is connected only while it's on screen: open it when it's shown, close it (cut the
+    /// connections) when I go elsewhere.
+    fn sync_open_thread(&mut self, node: &Node) {
+        // Which channel is on screen (paces the P2P fallback for announcements).
+        node.set_viewing(match self.view { View::Server(s, c) => Some((s, c)), _ => None });
+        let want = match self.view { View::Server(s, c) => node.thread_starter(s, c).map(|m| (s, m.id)), _ => None };
+        if want == self.open_thread { return; }
+        if let Some((s, t)) = self.open_thread.take() { node.close_thread(s, t); }
+        if let Some((s, t)) = want { node.open_thread(s, t); self.open_thread = Some((s, t)); }
     }
 
     /// Start/stop voice-channel audio to match the engine.
@@ -678,7 +893,11 @@ fn append_log(dir: &Path, text: &str) -> std::io::Result<()> {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.web_rect = None;
+        // Linux: the web view runs on GTK, which needs its events handled.
+        #[cfg(target_os = "linux")]
+        while gtk::events_pending() { gtk::main_iteration_do(false); }
         UI_BEAT.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
         UI_VISIBLE.store(!ctx.input(|i| i.viewport().minimized.unwrap_or(false)), std::sync::atomic::Ordering::Relaxed);
         if self.be.is_none() { return self.unlock_screen(ctx); }
@@ -686,21 +905,31 @@ impl eframe::App for App {
         let Some(node) = self.node() else { return };
         ctx.request_repaint_after(Duration::from_secs(1));
 
+        // Fit the panels to the window: the chat keeps at least MIN_CHAT. Search replaces the member
+        // list (like Discord), and side panels drop out on narrow windows instead of overflowing.
+        const MIN_CHAT: f32 = 320.0;
+        let w = ctx.screen_rect().width();
+        let server_view = matches!(self.view, View::Server(..));
+        let show_side = !self.search_open || w >= 72.0 + 240.0 + 240.0 + MIN_CHAT;
+        let side_w = if show_side { 240.0 } else { 0.0 };
+        let search_w = (w - 72.0 - side_w - MIN_CHAT).clamp(220.0, 340.0);
+        let show_members = server_view && !self.search_open && w >= 72.0 + side_w + 220.0 + MIN_CHAT;
+        let show_active = matches!(self.view, View::Friends) && !self.search_open && w >= 72.0 + side_w + 300.0 + MIN_CHAT;
         egui::SidePanel::left("rail").exact_width(72.0).resizable(false).frame(egui::Frame::none().fill(RAIL)).show(ctx, |ui| self.rail(ui, &node));
-        egui::SidePanel::left("side").exact_width(240.0).resizable(false).frame(egui::Frame::none().fill(SIDEBAR)).show(ctx, |ui| {
+        if show_side { egui::SidePanel::left("side").exact_width(240.0).resizable(false).frame(egui::Frame::none().fill(SIDEBAR)).show(ctx, |ui| {
             ui.style_mut().interaction.selectable_labels = false;
             egui::TopBottomPanel::bottom("me").frame(egui::Frame::none()).show_separator_line(false).show_inside(ui, |ui| self.user_panel(ui, &node));
             match self.view {
-                View::Server(s, c) => self.server_sidebar(ui, &node, s, c),
+                View::Server(s, c) if !self.is_group(s) => self.server_sidebar(ui, &node, s, c),
                 _ => self.home_sidebar(ui, &node),
             }
-        });
+        }); }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) { self.search_open = true; ctx.memory_mut(|m| m.request_focus(egui::Id::new("search-box"))); }
-        if self.search_open { egui::SidePanel::right("search").exact_width(340.0).resizable(false).frame(egui::Frame::none().fill(SIDEBAR).inner_margin(10.0)).show(ctx, |ui| self.search_panel(ui, &node)); }
-        if matches!(self.view, View::Friends) {
+        if self.search_open { egui::SidePanel::right("search").exact_width(search_w).resizable(false).frame(egui::Frame::none().fill(SIDEBAR).inner_margin(10.0)).show(ctx, |ui| self.search_panel(ui, &node)); }
+        if show_active {
             egui::SidePanel::right("active").exact_width(300.0).resizable(false).frame(egui::Frame::none().fill(CHAT).inner_margin(12.0)).show(ctx, |ui| self.active_now(ui));
         }
-        if let View::Server(s, _) = self.view {
+        if let (View::Server(s, _), true) = (self.view, show_members) {
             egui::SidePanel::right("members").exact_width(220.0).resizable(false).frame(egui::Frame::none().fill(SIDEBAR).inner_margin(10.0)).show(ctx, |ui| self.member_list(ui, &node, s));
         }
         egui::CentralPanel::default().frame(egui::Frame::none().fill(CHAT).inner_margin(egui::Margin::symmetric(16.0, 10.0))).show(ctx, |ui| {
@@ -712,6 +941,8 @@ impl eframe::App for App {
                 View::Server(s, c) => self.channel_view(ui, &node, s, c),
             }
         });
+        self.drop_files(ctx, &node);
+        self.cloud_nag(ctx, &node);
         self.incoming_call_window(ctx, &node);
         if self.show_settings { self.settings_window(ctx, &node); }
         self.safety_window(ctx, &node);
@@ -722,12 +953,18 @@ impl eframe::App for App {
         self.profile_popup(ctx, &node);
         self.fullscreen_video(ctx);
         self.toast_ui(ctx);
+        self.place_web_player(ctx, frame);
+        self.place_signin(ctx, frame);
+        self.sync_open_thread(&node);
         self.save_settings(&node);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Tell server members I'm gone (at most 2 s), so I don't look connected after closing.
+        if let Some(n) = self.node() { let _ = self.rt.block_on(n.say_goodbye(Duration::from_secs(2))); }
         if let Some(n) = self.node() {
             n.leave_voice();
+            if let Some((s, t)) = self.open_thread.take() { n.close_thread(s, t); }
             if n.call_info().is_some() { let n2 = n.clone(); self.rt.block_on(async move { let _ = tokio::time::timeout(Duration::from_secs(2), n2.end_call()).await; }); }
             n.shutdown();
         }
@@ -760,12 +997,12 @@ impl App {
                             let r = ui.add(egui::TextEdit::singleline(&mut self.u_pass2).password(true).hint_text(tr("Repeat passphrase")).desired_width(f32::INFINITY));
                             go |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                             ui.label(egui::RichText::new(tr("There is no password reset. If you forget it, the data can't be recovered.")).small().color(IDLE));
-                            ui.checkbox(&mut self.u_auto_backup, tr("Back up for new friends automatically"))
+                            ui.checkbox(&mut self.u_auto_backup, tr("Back up for all friends automatically"))
                                 .on_hover_text(tr("Once you link a cloud account, text your new friends haven't received yet waits in your own cloud storage (encrypted). You can change this any time in Settings > Cloud backups."));
                             go |= ui.add_sized([ui.available_width(), 32.0], egui::Button::new(egui::RichText::new(tr("Create profile")).color(Color32::WHITE)).fill(accent())).clicked();
                             ui.add_space(8.0);
                             if ui.link(tr("I already have an account on another device")).clicked() { self.gate = Gate::Receive; self.u_err.clear(); }
-                            if self.data_dir.join("reaper.vault").exists() && ui.link(tr("Back to unlock")).clicked() { self.gate = Gate::Unlock; }
+                            if reaper_node::state::vault_exists(&self.data_dir) && ui.link(tr("Back to unlock")).clicked() { self.gate = Gate::Unlock; }
                         }
                         Gate::Unlock => {
                             ui.label(egui::RichText::new(tr("Welcome back")).strong().size(18.0));
@@ -791,7 +1028,7 @@ impl App {
         ui.add_space(6.0);
         let have_bundle = self.incoming.bundle.lock().unwrap().is_some();
         if !self.incoming.running {
-            ui.add(egui::TextEdit::multiline(&mut self.u_sync).desired_rows(3).hint_text("reaper-sync1:…").desired_width(f32::INFINITY));
+            ui.add(egui::TextEdit::multiline(&mut self.u_sync).desired_rows(3).hint_text("anarchia-sync1:…").desired_width(f32::INFINITY));
             if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(egui::RichText::new(tr("Connect")).color(Color32::WHITE)).fill(accent())).clicked() { self.start_receive(); }
         } else {
             let status = self.incoming.status.lock().unwrap().clone();
@@ -808,7 +1045,7 @@ impl App {
                 if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(egui::RichText::new(tr("Finish")).color(Color32::WHITE)).fill(accent())).clicked() { self.finish_receive(); }
             } else if status.contains(':') && ui.button(tr("Try again")).clicked() { self.incoming = Incoming::default(); }
         }
-        if !self.incoming.running && ui.link(tr("Back")).clicked() { self.gate = if self.data_dir.join("reaper.vault").exists() { Gate::Unlock } else { Gate::Create }; }
+        if !self.incoming.running && ui.link(tr("Back")).clicked() { self.gate = if reaper_node::state::vault_exists(&self.data_dir) { Gate::Unlock } else { Gate::Create }; }
     }
 
     /// Big image view, like Discord: dark backdrop, mouse wheel / buttons zoom (around the pointer),
@@ -1026,7 +1263,7 @@ unsafe fn attach_console() {
 }
 
 /// Cloud provider app keys: `cloud-keys.json` next to anarchia.exe wins, then the copy built in
-/// from the project's cloud-keys.json, then REAPER_* environment variables.
+/// from the project's cloud-keys.json, then ANARCHIA_* (or older REAPER_*) environment variables.
 fn cloud_keys() -> AppKeys {
     let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("cloud-keys.json")));
     if let Some(p) = beside.filter(|p| p.exists()) { return AppKeys::from_file_or_env(&p); }
@@ -1046,6 +1283,8 @@ fn app_icon() -> egui::IconData {
 fn main() -> eframe::Result<()> {
     // Build helpers (no window): bundle translation models / try a translation.
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(target_os = "linux")]
+    let _ = gtk::init();
     if args.get(1).map(|a| a.as_str()) == Some("--bundle-models") {
         #[cfg(windows)] unsafe { attach_console(); }
         let dir = args.get(2).cloned().unwrap_or_else(|| "models".into());
@@ -1057,6 +1296,32 @@ fn main() -> eframe::Result<()> {
         match translate::cli_translate(&args[2], &args[3], &args[4..].join(" ")) { Ok(t) => println!("{t}"), Err(e) => { eprintln!("{e}"); std::process::exit(1); } }
         return Ok(());
     }
+    if args.get(1).map(|a| a.as_str()) == Some("--list-cameras") {
+        #[cfg(windows)] unsafe { attach_console(); }
+        let cams = media::list_cameras();
+        if cams.is_empty() { println!("no cameras found"); } else { for c in cams { println!("camera: {c}"); } }
+        return Ok(());
+    }
+    if args.get(1).map(|a| a.as_str()) == Some("--embed-test") {
+        // Check the embedded player on its own: a window showing one video.
+        let url = args.get(2).cloned().unwrap_or_else(|| "https://www.youtube.com/watch?v=aqz-KE-bpKQ".into());
+        let (_, embed) = embed::trusted_embed(&url).expect("not a trusted video link");
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("rt");
+        let _g = rt.enter();
+        struct T { p: Option<embed::WebPlayer>, url: String }
+        impl eframe::App for T {
+            fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.label("Anarchia embed test");
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(640.0, 360.0), egui::Sense::hover());
+                    if self.p.is_none() { match embed::WebPlayer::new(frame, FsKey::File([0; 16]), self.url.clone(), ctx.clone()) { Ok(p) => self.p = Some(p), Err(e) => { ui.label(e); } } }
+                    if let Some(p) = self.p.as_mut() { p.place(Some(r), ctx.pixels_per_point()); }
+                });
+            }
+        }
+        let opts = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([700.0, 440.0]).with_title("Anarchia embed test"), ..Default::default() };
+        return eframe::run_native("embed-test", opts, Box::new(move |_| Box::new(T { p: None, url: embed })));
+    }
     let dir = data_dir();
     migrate_data_dir(&dir);
     install_crash_log(dir.clone());
@@ -1067,8 +1332,13 @@ fn main() -> eframe::Result<()> {
     // status, send to a server...). They need a runtime context on this thread, or they panic.
     let _rt_guard = rt.enter();
     let opts = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1360.0, 820.0]).with_min_inner_size([960.0, 560.0]).with_title("Anarchia").with_drag_and_drop(true).with_icon(app_icon()),
+        // ANARCHIA_KIOSK (the VM image): fill the screen, there's no window manager to maximise it.
+        viewport: egui::ViewportBuilder::default().with_inner_size([1360.0, 820.0]).with_min_inner_size([960.0, 560.0]).with_title("Anarchia").with_drag_and_drop(true).with_icon(app_icon())
+            .with_fullscreen(std::env::var("ANARCHIA_KIOSK").map_or(false, |v| !v.trim().is_empty())),
         ..Default::default()
     };
     eframe::run_native("Anarchia", opts, Box::new(move |cc| Box::new(App::new(cc, rt))))
 }
+
+/// Running without a desktop browser (the VM image sets ANARCHIA_NO_BROWSER).
+pub fn vm_no_browser() -> bool { std::env::var("ANARCHIA_NO_BROWSER").map_or(false, |v| !v.trim().is_empty()) }

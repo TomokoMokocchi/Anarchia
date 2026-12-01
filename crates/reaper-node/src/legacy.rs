@@ -102,8 +102,8 @@ mod tests {
         assert!(c.accepted() && c.verified && c.last_activity == 9);
         assert_eq!((st.messages.len(), st.settings.mailbox_poll_secs, st.settings.send_typing), (1, 77, false));
         assert!(!st.settings.activity_sharing && st.settings.language == "en");
-        assert!(dir.path().join("reaper.vault.v1-backup").exists());
-        let raw = std::fs::read(dir.path().join("reaper.vault")).unwrap();
+        assert!(dir.path().join("anarchia.vault.v1-backup").exists());
+        let raw = std::fs::read(dir.path().join("anarchia.vault")).unwrap();
         assert_eq!(&raw[..5], b"RPRV3", "rewritten in the new format");
         assert!(Vault::open(dir.path(), "pw").unwrap().1.is_some(), "and opens again");
     }

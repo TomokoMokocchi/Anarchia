@@ -1,1 +1,8 @@
 target/
+
+# Big build outputs (GitHub's limit is 100 MB) and the built-in browser's private profile
+dist/*.ova
+dist/*.deb
+dist/vm/
+dist/*.WebView2/
+dist/anarchia.exe

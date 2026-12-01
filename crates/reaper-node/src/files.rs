@@ -26,8 +26,10 @@ use tokio::time::timeout;
 #[derive(Default)]
 pub(crate) struct Files {
     /// attachment id -> (bytes received, total)
-    progress: Mutex<HashMap<[u8; 16], (u64, u64)>>,
-    busy: Mutex<HashSet<[u8; 16]>>,
+    pub(crate) progress: Mutex<HashMap<[u8; 16], (u64, u64)>>,
+    pub(crate) busy: Mutex<HashSet<[u8; 16]>>,
+    /// Why the last download of a server attachment failed (shown on its card).
+    pub(crate) errors: Mutex<HashMap<[u8; 16], String>>,
 }
 
 /// Guess a MIME type from the extension (enough to pick inline image/video display).
@@ -96,7 +98,7 @@ impl Node {
 
 
 /// `dir/name`, or `dir/name (2)` ... if taken.
-fn unique_path(dir: &Path, name: &str) -> PathBuf {
+pub(crate) fn unique_path(dir: &Path, name: &str) -> PathBuf {
     let free = |p: &Path| !p.exists() && !PathBuf::from(format!("{}.part", p.display())).exists();
     let p = dir.join(name);
     if free(&p) { return p; }
@@ -195,6 +197,8 @@ impl Inner {
         while !rx.is_complete() {
             match timeout(IO_TIMEOUT * 2, read_wire(&mut rd)).await {
                 Ok(Ok(Some(Wire::Chunk { id, index, data }))) if id == offer.id => {
+                    let rate = self.st().ext6.down_kbps;
+                    self.limits.down.take(data.len(), rate).await;
                     rx.push(index, &data)?;
                     self.files.progress.lock().unwrap().insert(offer.id, (((index + 1) * CHUNK as u64).min(offer.size), offer.size));
                     self.emit(Event::File(from, offer.id));
@@ -236,6 +240,8 @@ impl Inner {
             if self.stopping() { return; }
             let want = (a.offer.size - index * CHUNK as u64).min(CHUNK as u64) as usize;
             if f.read_exact(&mut buf[..want]).is_err() { let _ = self.send_wire(conn, &Wire::FileGone { id: att }).await; return; }
+            let rate = self.st().ext6.up_kbps;
+            self.limits.up.take(want, rate).await;
             let Ok(data) = a.offer.encrypt_chunk(index, &buf[..want]) else { return };
             if !self.send_wire(conn, &Wire::Chunk { id: att, index, data }).await { return; }
         }

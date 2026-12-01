@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 #[derive(Default)]
-pub struct MemNet { hosts: Mutex<HashMap<String, mpsc::Sender<BoxIo>>> }
+pub struct MemNet { hosts: Mutex<HashMap<String, mpsc::Sender<BoxIo>>>, away: Mutex<HashMap<String, mpsc::Sender<BoxIo>>> }
 
 pub struct MemTransport { net: Arc<MemNet>, onion: String }
 
@@ -19,7 +19,9 @@ impl MemNet {
         (Arc::new(MemTransport { net: self.clone(), onion: onion.into() }), rx)
     }
     /// Simulate a host going offline: connects to it now fail.
-    pub fn take_offline(&self, onion: &str) { self.hosts.lock().unwrap().remove(onion); }
+    pub fn take_offline(&self, onion: &str) { if let Some(tx) = self.hosts.lock().unwrap().remove(onion) { self.away.lock().unwrap().insert(onion.into(), tx); } }
+    /// Bring a host that went offline back (same node).
+    pub fn bring_back(&self, onion: &str) { if let Some(tx) = self.away.lock().unwrap().remove(onion) { self.hosts.lock().unwrap().insert(onion.into(), tx); } }
 }
 
 #[async_trait]

@@ -71,11 +71,47 @@ fn page(embed: &str) -> String {
 <body><iframe src="{src}" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe></body></html>"#)
 }
 
+/// A small browser inside Anarchia for cloud sign-in (the VM has no other browser). The provider's
+/// redirect back to 127.0.0.1 then reaches Anarchia's own listener on this same machine.
+pub struct SignInView { view: wry::WebView, pub url: String, _ctx: Box<wry::WebContext> }
+impl SignInView {
+    pub fn new(window: &impl wry::raw_window_handle::HasWindowHandle, url: &str, data: &std::path::Path) -> Result<SignInView, String> {
+        // Kept on disk: a Google sign-in done here is still there next time.
+        let mut ctx = Box::new(wry::WebContext::new(Some(data.to_path_buf())));
+        let view = wry::WebViewBuilder::new_with_web_context(&mut ctx)
+            .with_url(url)
+            .with_bounds(wry::Rect { position: wry::dpi::LogicalPosition::new(0, 0).into(), size: wry::dpi::LogicalSize::new(1, 1).into() })
+            .with_visible(false)
+            .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+            .build_as_child(window).map_err(|e| format!("couldn't open the sign-in window: {e}"))?;
+        // Google's picker is an iframe from Google inside a 127.0.0.1 page: it needs Google's
+        // cookies there, which WebKit blocks by default (third-party cookies / tracking prevention).
+        #[cfg(target_os = "linux")]
+        {
+            use webkit2gtk::{CookieManagerExt, WebContextExt, WebViewExt, WebsiteDataManagerExt};
+            use wry::WebViewExtUnix;
+            if let Some(dm) = view.webview().context().and_then(|c| c.website_data_manager()) {
+                dm.set_itp_enabled(false);
+                if let Some(cm) = dm.cookie_manager() { cm.set_accept_policy(webkit2gtk::CookieAcceptPolicy::Always); }
+            }
+        }
+        Ok(SignInView { view, url: url.to_string(), _ctx: ctx })
+    }
+    /// Go somewhere else in the same window (Google sign-in, then back).
+    pub fn load(&self, url: &str) { let _ = self.view.load_url(url); }
+    pub fn place(&self, r: egui::Rect, ppp: f32) {
+        let pos = wry::dpi::PhysicalPosition::new((r.min.x * ppp).round() as i32, (r.min.y * ppp).round() as i32);
+        let size = wry::dpi::PhysicalSize::new((r.width() * ppp).round().max(1.0) as u32, (r.height() * ppp).round().max(1.0) as u32);
+        let _ = self.view.set_bounds(wry::Rect { position: pos.into(), size: size.into() });
+        let _ = self.view.set_visible(true);
+    }
+}
+
 /// One running embedded player.
 pub struct WebPlayer { view: wry::WebView, pub key: crate::FsKey, shown: bool }
 
 impl WebPlayer {
-    pub fn new(window: &impl raw_window_handle::HasWindowHandle, key: crate::FsKey, embed_url: String, ctx: egui::Context) -> Result<WebPlayer, String> {
+    pub fn new(window: &impl wry::raw_window_handle::HasWindowHandle, key: crate::FsKey, embed_url: String, ctx: egui::Context) -> Result<WebPlayer, String> {
         let html = page(&embed_url);
         let (ctx2, ctx3) = (ctx.clone(), ctx.clone());
         let builder = wry::WebViewBuilder::new()

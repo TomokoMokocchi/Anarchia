@@ -9,7 +9,7 @@ rem    build.bat test       tests only
 rem    build.bat debug      debug build + run (fast compile)
 rem    build.bat release    release build + dist\ folder (no run)
 rem    build.bat clean      cargo clean
-rem  Output: dist\anarchia.exe (+ ffmpeg.exe / yt-dlp.exe if found)
+rem  Output: dist\anarchia.exe (+ dist\anarchia_<version>_amd64.deb when WSL is installed)
 rem
 rem  The C runtime is linked statically (.cargo\config.toml), so dist\ runs on a clean
 rem  Windows PC: no Visual C++ Redistributable needed. Copy the whole dist\ folder.
@@ -84,10 +84,13 @@ rem Old name from before the rename.
 if exist dist\reaper.exe del /q dist\reaper.exe
 if exist dist\vc_redist.x64.exe del /q dist\vc_redist.x64.exe
 
-rem Video playback and webcam need ffmpeg; YouTube-style links also need yt-dlp.
-rem Both are optional: copied next to anarchia.exe if found on PATH.
-call :bundle ffmpeg.exe "winget install Gyan.FFmpeg" "video, YouTube and webcam"
-call :bundle yt-dlp.exe "winget install yt-dlp.yt-dlp" "YouTube-style links"
+rem ffmpeg / yt-dlp are no longer shipped (trusted sites play in the built-in web view).
+if exist dist\ffmpeg.exe del /q dist\ffmpeg.exe
+if exist dist\yt-dlp.exe del /q dist\yt-dlp.exe
+rem The Linux .deb, built in WSL (skipped if WSL isn't installed).
+if /i "%MODE%"=="release" (
+    where wsl >nul 2>nul && (cargo xtask deb || echo [i] Linux .deb not built ^(see above^))
+)
 echo     dist\ is ready: copy the whole folder to another PC.
 
 if /i "%MODE%"=="release" (echo. & echo Built dist\anarchia.exe & exit /b 0)
@@ -95,14 +98,4 @@ if /i "%MODE%"=="release" (echo. & echo Built dist\anarchia.exe & exit /b 0)
 echo.
 echo === [4/4] Launching ===
 start "" "dist\anarchia.exe"
-exit /b 0
-
-:bundle
-if exist "dist\%~1" (echo     %~1: already in dist\ & exit /b 0)
-for /f "delims=" %%p in ('where %~1 2^>nul') do (
-    copy /y "%%p" "dist\%~1" >nul
-    echo     %~1: copied from %%p
-    exit /b 0
-)
-echo [i] %~1 not found: %~3 won't play inline. Fix: %~2  ^(then run build.bat again^)
 exit /b 0

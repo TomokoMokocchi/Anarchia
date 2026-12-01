@@ -17,10 +17,13 @@ pub struct Prefs {
     /// Translate into this language. None = the app's language.
     #[serde(default)]
     pub translate_to: Option<String>,
+    /// "Don't ask again" on the link-Google-Drive suggestion.
+    #[serde(default)]
+    pub cloud_nag_off: bool,
 }
 fn yes() -> bool { true }
 
-impl Default for Prefs { fn default() -> Self { Prefs { language: guess_language(), appearance: Appearance::default(), camera: None, translate: true, translate_to: None } } }
+impl Default for Prefs { fn default() -> Self { Prefs { language: guess_language(), appearance: Appearance::default(), camera: None, translate: true, translate_to: None, cloud_nag_off: false } } }
 
 impl Prefs {
     pub fn load(dir: &Path) -> Prefs { std::fs::read(dir.join("ui.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() }
@@ -37,7 +40,18 @@ pub fn system_language() -> String {
         .or_else(|| ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"].iter().find_map(|k| std::env::var(k).ok()))
         .unwrap_or_default().to_lowercase();
     let code = loc.split(['-', '_', '.']).next().unwrap_or("");
-    match code { "" | "c" | "posix" => "en".into(), "nb" | "nn" | "no" => "nb".into(), c => c.into() }
+    // Windows has no Darija locale: Arabic (Morocco) is the closest.
+    if code == "ar" && loc.split(['-', '_', '.']).nth(1) == Some("ma") { return "ary".into(); }
+    match code {
+        "" | "c" | "posix" => "en".into(),
+        "nb" | "nn" | "no" => "nb".into(),
+        "tl" | "fil" => "fil".into(),
+        "in" => "id".into(),
+        "zsm" | "msa" => "ms".into(),
+        "pes" | "prs" | "fas" | "per" => "fa".into(),
+        "swa" | "swh" => "sw".into(),
+        c => c.into(),
+    }
 }
 
 /// First start: use the computer's language if Anarchia has it, else English.

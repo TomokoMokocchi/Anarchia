@@ -42,7 +42,10 @@ impl App {
         let key = key?;
         let k = (id, banner);
         if self.pics.get(&k).map_or(true, |(v, _)| *v != key) {
-            let m = node.picture(id, banner).and_then(|b| anim::Media::load(ctx, &format!("pic-{}-{banner}-{key}", crate::hexid(&id)), &b));
+            // In a server: their picture just for that server, if they set one.
+            let srv = match self.view { crate::View::Server(s, _) if !banner && node.server_pic_key(s, id) == Some(key) => Some(s), _ => None };
+            let bytes = match srv { Some(s) => node.server_pic(s, id), None => node.picture(id, banner) };
+            let m = bytes.and_then(|b| anim::Media::load(ctx, &format!("pic-{}-{banner}-{key}", crate::hexid(&id)), &b));
             self.pics.insert(k, (key, m));
         }
         self.pics.get(&k).and_then(|(_, m)| m.as_ref())
@@ -58,7 +61,7 @@ impl App {
     /// Round avatar (picture or coloured initial) with an optional status dot. Click = open the profile.
     pub fn face(&mut self, ui: &mut egui::Ui, node: &Node, id: PublicId, name: &str, size: f32, status: Option<Status>, ring: Color32) -> egui::Response {
         let me = node.my_id();
-        let key = self.key_for(id, false, me);
+        let key = self.face_key(node, id, me);
         let ctx = ui.ctx().clone();
         let play = self.settings.gif_autoplay == reaper_core::settings::GifAutoplay::Always;
         let tex = self.pic(&ctx, node, id, false, key).map(|m| m.texture(&ctx, play).clone());
@@ -97,7 +100,7 @@ impl App {
         } else if let Some(c) = &c {
             (c.name.clone(), c.card.clone(), c.bio.clone(), Some(c.status))
         } else if let Some(n) = srv_name {
-            (n, CardInfo::default(), String::new(), None)
+            (n, node.member_card(pop.id).unwrap_or_default(), node.member_bio(pop.id).unwrap_or_default(), None)
         } else { self.pop = None; return };
         let tag = pop.id.discriminator();
         let w = 320.0;
@@ -106,7 +109,7 @@ impl App {
         at.x = at.x.min(screen.right() - w - 8.0).max(screen.left() + 8.0);
         at.y = at.y.min(screen.bottom() - 460.0).max(screen.top() + 8.0);
         let mutual: Vec<String> = self.servers.iter().filter(|s| s.members.iter().any(|(m, _)| m.id == pop.id) && !mine).map(|s| s.name.clone()).collect();
-        let banner_key = self.key_for(pop.id, true, me);
+        let banner_key = self.key_for(pop.id, true, me).or_else(|| if mine || c.is_some() { None } else { node.member_banner_key(pop.id) });
         let mut close = false;
         let area = egui::Area::new(egui::Id::new("profile-pop")).order(egui::Order::Foreground).fixed_pos(at).show(ctx, |ui| {
             egui::Frame::popup(ui.style()).fill(RAIL).rounding(10.0).inner_margin(0.0).show(ui, |ui| {
@@ -139,6 +142,8 @@ impl App {
                     ui.set_width(w - 32.0);
                     ui.label(styled_name(&name, &card, 21.0, BRIGHT).strong());
                     ui.label(egui::RichText::new(format!("{name}#{tag}")).small().color(MUTED));
+                    let pr = if mine { self.my_pronouns.clone() } else { node.pronouns(pop.id) };
+                    if !pr.trim().is_empty() { ui.label(egui::RichText::new(pr).small().color(TEXT)); }
                     if !card.status_text.is_empty() { ui.label(egui::RichText::new(&card.status_text).color(TEXT)); }
                     if let Some(c) = &c { if let Some(a) = &c.activity { ui.label(egui::RichText::new(format!("🎮 {}", trf("Playing {game}", &[("game", &a.name)]))).small().color(GREEN)); } }
                     if let Some(s) = st { ui.label(egui::RichText::new(format!("● {}", status_label(s))).small().color(status_color(s))); }
@@ -189,9 +194,15 @@ impl App {
     }
 
     /// Like `face` but clicking it doesn't open the profile (the caller decides what a click does).
+    /// Picture key for a face: in a server view, their picture for that server first; then a
+    /// friend's (or mine); then a server member's usual one.
+    fn face_key(&self, node: &Node, id: PublicId, me: PublicId) -> Option<u64> {
+        if let crate::View::Server(s, _) = self.view { if let Some(k) = node.server_pic_key(s, id) { return Some(k); } }
+        self.key_for(id, false, me).or_else(|| if id == me || self.contacts.iter().any(|c| c.id == id) { None } else { node.member_pic_key(id) })
+    }
     pub fn face_plain(&mut self, ui: &mut egui::Ui, node: &Node, id: PublicId, name: &str, size: f32, status: Option<Status>, ring: Color32) -> egui::Response {
         let me = node.my_id();
-        let key = self.key_for(id, false, me);
+        let key = self.face_key(node, id, me);
         let ctx = ui.ctx().clone();
         let play = self.settings.gif_autoplay != reaper_core::settings::GifAutoplay::Never;
         let tex = self.pic(&ctx, node, id, false, key).map(|m| m.texture(&ctx, play).clone());
@@ -222,6 +233,9 @@ impl App {
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(tr("ABOUT ME")).small().strong().color(MUTED));
                 ui.add(egui::TextEdit::multiline(&mut self.my_bio).desired_rows(3).char_limit(500).desired_width(f32::INFINITY));
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(tr("PRONOUNS")).small().strong().color(MUTED));
+                ui.add(egui::TextEdit::singleline(&mut self.my_pronouns).hint_text(tr("e.g. she/her, they/them")).char_limit(40).desired_width(220.0));
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(tr("NAME STYLE")).small().strong().color(MUTED));
                 egui::ComboBox::from_id_source("name-font").selected_text(tr_font(self.my_card_edit.font)).show_ui(ui, |ui| {
@@ -261,7 +275,7 @@ impl App {
                 ui.add_space(8.0);
                 if ui.add(egui::Button::new(egui::RichText::new(tr("Save profile")).color(Color32::WHITE)).fill(accent())).clicked() {
                     self.profile_msg = match node.update_profile(&self.my_name, &self.my_bio) {
-                        Ok(()) => { node.set_card(self.my_card_edit.clone()); self.my_card = node.my_card(); self.my_card_edit = self.my_card.clone(); self.my_tag = node.my_tag(); tr("Saved and sent to your friends.").into() }
+                        Ok(()) => { node.set_pronouns(&self.my_pronouns); node.set_card(self.my_card_edit.clone()); self.my_card = node.my_card(); self.my_card_edit = self.my_card.clone(); self.my_tag = node.my_tag(); tr("Saved and sent to your friends.").into() }
                         Err(e) => e.to_string(),
                     };
                 }
