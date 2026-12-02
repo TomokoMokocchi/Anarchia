@@ -41,12 +41,17 @@ pub(crate) struct Outgoing {
     stage: TransferStage,
     keys: Option<SyncKeys>,
     conn: Option<Arc<Conn>>,
+    /// Linking another device (this one keeps running) rather than moving the account: its number.
+    link: Option<u32>,
 }
 
 /// The account, as received by the new device. Opaque; pass it to `Node::open_from_transfer`.
 pub struct TransferBundle(State);
 impl TransferBundle {
+    pub(crate) fn from_state(st: State) -> Self { TransferBundle(st) }
     pub fn username(&self) -> String { self.0.profile.username.clone() }
+    /// This device is being linked to the account (the other device keeps running), not moved.
+    pub fn is_linked_device(&self) -> bool { crate::devices::is_linked(&self.0) }
     pub fn friend_count(&self) -> usize { self.0.contacts.len() }
 }
 
@@ -58,8 +63,17 @@ impl Node {
         if onion.is_empty() { return Err(NodeError::NotReady); }
         let (offer, secret) = SyncOffer::create(&onion, now(), TRANSFER_TTL_SECS);
         let s = offer.encode();
-        *self.inner.transfer.lock().unwrap() = Some(Outgoing { offer, secret, stage: TransferStage::Waiting, keys: None, conn: None });
+        *self.inner.transfer.lock().unwrap() = Some(Outgoing { offer, secret, stage: TransferStage::Waiting, keys: None, conn: None, link: None });
         self.inner.emit(Event::Transfer);
+        Ok(s)
+    }
+    /// Link another device to this account: same string/QR and code as moving it, but this device
+    /// keeps working and both stay in step. Requires the passphrase again.
+    pub fn start_link(&self, passphrase: &str) -> Result<String, NodeError> {
+        if self.inner.my_devices().devs.len() >= crate::devices::MAX_DEVICES { return Err(NodeError::other(format!("an account can have up to {} devices", crate::devices::MAX_DEVICES))); }
+        let s = self.start_transfer(passphrase)?;
+        let n = crate::devices::new_device_number(&self.inner);
+        if let Some(o) = self.inner.transfer.lock().unwrap().as_mut() { o.link = Some(n); }
         Ok(s)
     }
     pub fn transfer_stage(&self) -> Option<TransferStage> {
@@ -69,6 +83,8 @@ impl Node {
         }
         g.as_ref().map(|o| o.stage.clone())
     }
+    /// The transfer in progress links another device (this one keeps the account).
+    pub fn transfer_is_link(&self) -> bool { self.inner.transfer.lock().unwrap().as_ref().map_or(false, |o| o.link.is_some()) }
     pub fn cancel_transfer(&self) { *self.inner.transfer.lock().unwrap() = None; self.inner.emit(Event::Transfer); }
 
     /// Old device: the user typed the code shown on the new device. Wrong code = string burned.
@@ -96,11 +112,17 @@ impl Node {
             return Err(NodeError::other("code didn't match"));
         }
         i.emit(Event::Transfer);
+        let link = i.transfer.lock().unwrap().as_ref().and_then(|o| o.link);
+        // Linking: my own address first (the new device will host the main one too, so my devices
+        // must reach each other on their own addresses).
+        if link.is_some() { let _ = i.transport.enable_device_onion().await; }
         let raw = {
             let mut st = i.st().clone();
+            if let Some(n) = link { crate::devices::prepare_link(i, &mut st, n); }
             st.cloud = None;               // sign-ins never move
-            st.pending_invites.clear();    // old friend strings point at this device
-            st.ext.invites.clear();
+            // Moved: old friend strings point at this device's address, which doesn't come along.
+            // Linked: the main address is shared, so they keep working on either device.
+            if link.is_none() { st.pending_invites.clear(); st.ext.invites.clear(); }
             st.outbox_ep = None;
             for c in st.contacts.values_mut() { c.backup = false; c.my_backup = None; c.backup_digest = None; c.backup_error = None; }
             { let mut b = postcard::to_allocvec(&st).map_err(|e| NodeError::other(e.to_string()))?; b.extend(crate::state::encode_ext(&st).map_err(|e| NodeError::other(e.to_string()))?); b }
@@ -141,6 +163,13 @@ impl Inner {
             let Some(o) = g.as_mut() else { return };
             if o.stage != TransferStage::Sending { return; }
             o.stage = TransferStage::Done;
+            if o.link.is_some() {
+                // Linked, not moved: this device keeps the account too.
+                drop(g);
+                self.save();
+                self.emit(Event::Transfer);
+                return;
+            }
         }
         // The account lives on the new device now: wipe it here so the two can't fork.
         if let Err(e) = self.vault.lock().unwrap().destroy() { tracing::error!("wiping old data file failed: {e}"); }
@@ -156,7 +185,10 @@ impl Inner {
 /// New device: connect to the old device and receive the account. `code` is filled in with the
 /// 6-digit code to show the user (they type it on the old device). Waits up to 10 minutes.
 pub async fn receive_transfer(transport: Arc<dyn Transport>, sync_string: &str, code: Arc<Mutex<Option<String>>>) -> Result<TransferBundle, NodeError> {
-    let offer = SyncOffer::decode(sync_string, now())?;
+    let offer = SyncOffer::decode(sync_string, now()).map_err(|e| match e {
+        reaper_core::Error::Expired => NodeError::other("that string has expired (they last 5 minutes): start again on your other device"),
+        e => NodeError::other(e.to_string().replace("bad friend string: ", "that string isn't right: ").replace("friend string", "string")),
+    })?;
     let (my_pub, keys) = offer.new_device_keys();
     let mut io: BoxIo = timeout(DIAL_TIMEOUT, transport.connect(&offer.onion)).await.map_err(|_| NodeError::other("timed out reaching the old device"))??;
     write_wire(&mut io, &Wire::SyncHello { nonce: offer.nonce, new_pub: my_pub }).await?;
@@ -190,7 +222,9 @@ impl Node {
         if existing.is_some() || crate::state::vault_exists(dir) { return Err(NodeError::other("there's already a profile on this device")); }
         let mut st = bundle.0;
         st.settings = st.settings.portable(dir.to_path_buf());
-        // `my_onion` still holds the OLD address, so the first start announces the new one.
+        // Moved: `my_onion` still holds the OLD address, so the first start announces the new one.
+        // Linked: this is an extra device; it fills in its own address in the device list instead.
+        if crate::devices::is_linked(&st) { st.my_onion = String::new(); crate::devices::install_main_key(dir, &mut st); }
         vault.save(&st)?;
         Ok(Node::start(dir, vault, st, transport, incoming, cfg))
     }

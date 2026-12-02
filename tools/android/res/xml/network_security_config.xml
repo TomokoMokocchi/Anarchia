@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Plain http only to this device itself: cloud sign-ins end on Anarchia's own listener at
+     127.0.0.1. Everything else needs https (and Anarchia's own traffic goes over Tor anyway). -->
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>

@@ -1,4 +1,5 @@
 //! User Settings, Discord-style: sections on the left, the section on the right.
+use crate::Fit;
 use crate::i18n::{tr, trf};
 use crate::theme::*;
 use crate::widgets::{self, human_size};
@@ -19,10 +20,13 @@ const MB: u64 = 1024 * 1024;
 impl App {
     pub fn settings_window(&mut self, ctx: &egui::Context, node: &Node) {
         let mut open = true;
-        egui::Window::new(tr("User Settings")).open(&mut open).collapsible(false).default_size([820.0, 600.0]).max_width(ctx.screen_rect().width() - 40.0).max_height(ctx.screen_rect().height() - 60.0).resizable(true).show(ctx, |ui| {
+        egui::Window::new(tr("User Settings")).open(&mut open).collapsible(false).default_size([820.0, 600.0]).max_width(ctx.screen_rect().width() - 40.0).max_height(ctx.screen_rect().height() - 60.0).resizable(true).fit(ctx).show(ctx, |ui| {
+            // Phones: the section list OR one section (with a back button), not both side by side.
+            let phone = ctx.screen_rect().width() < crate::COMPACT_W;
+            if phone && self.settings_page_open && ui.button(format!("← {}", tr("Settings"))).clicked() { self.settings_page_open = false; }
             ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(180.0);
+                if !phone || !self.settings_page_open { ui.vertical(|ui| {
+                    if phone { ui.set_width(ui.available_width()); } else { ui.set_width(180.0); }
                     let groups: [(&str, &[(STab, &str)]); 3] = [
                         (tr("USER SETTINGS"), &[(STab::Account, tr("My Account")), (STab::Profile, tr("Profile")), (STab::Privacy, tr("Privacy & Safety")), (STab::Activity, tr("Activity Privacy")), (STab::Cloud, tr("Cloud backups"))]),
                         (tr("APP SETTINGS"), &[(STab::Appearance, tr("Appearance")), (STab::Language, tr("Language")), (STab::Voice, tr("Voice & Audio")), (STab::Screen, tr("Screen Share")), (STab::Notify, tr("Notifications"))]),
@@ -31,12 +35,17 @@ impl App {
                     for (title, items) in groups {
                         ui.add_space(6.0);
                         ui.label(egui::RichText::new(title).small().strong().color(DIM));
-                        for (t, label) in items { if ui.selectable_label(self.settings_tab == *t, *label).clicked() { self.settings_tab = *t; } }
+                        for (t, label) in items {
+                            let item = if phone { egui::RichText::new(*label).size(17.0) } else { egui::RichText::new(*label) };
+                            if ui.selectable_label(self.settings_tab == *t && !phone, item).clicked() { self.settings_tab = *t; self.settings_page_open = true; }
+                            if phone { ui.add_space(6.0); }
+                        }
                     }
-                });
-                ui.separator();
+                }); }
+                if phone && !self.settings_page_open { return; }
+                if !phone { ui.separator(); }
                 egui::ScrollArea::vertical().id_source("set-scroll").show(ui, |ui| ui.vertical(|ui| {
-                    ui.set_min_width(520.0);
+                    if phone { ui.set_width(ui.available_width()); } else { ui.set_min_width(520.0); }
                     match self.settings_tab {
                         STab::Account => self.s_account(ui, node),
                         STab::Profile => self.s_profile(ui, node),
@@ -84,21 +93,54 @@ impl App {
         if !self.pw_msg.is_empty() { ui.label(&self.pw_msg); }
 
         ui.add_space(14.0);
+        self.devices_section(ui, node);
+        ui.add_space(14.0);
         h(ui, tr("Move to a new device"));
         ui.label(egui::RichText::new(tr("Moves your identity, friends, servers and message history to another computer over Tor. You'll need to type a code shown on the new device. Afterwards this computer's copy is erased (one account = one device). Files aren't copied and cloud sign-ins have to be linked again.")).small().color(MUTED));
-        if ui.button(tr("Move to a new device…")).clicked() { self.modal = Modal::Transfer; self.tr_pass.clear(); self.tr_string.clear(); self.tr_code.clear(); self.tr_msg.clear(); node.cancel_transfer(); }
+        if ui.button(tr("Move to a new device…")).clicked() { self.modal = Modal::Transfer; self.tr_link = false; self.tr_pass.clear(); self.tr_string.clear(); self.tr_code.clear(); self.tr_msg.clear(); node.cancel_transfer(); }
+        self.export_section(ui, node);
+    }
+
+    /// My devices (one account on several at once), and linking another.
+    fn devices_section(&mut self, ui: &mut egui::Ui, node: &Node) {
+        h(ui, tr("Devices"));
+        ui.label(egui::RichText::new(tr("Use your account on several devices at once (a PC and your phone, say). Each device has its own Tor address; friends and server members reach you on whichever is online, and your devices keep each other up to date: friends, direct messages, servers and your profile.")).small().color(MUTED));
+        let l = node.my_devices();
+        let me = node.device_number();
+        if l.devs.len() > 1 {
+            for d in &l.devs {
+                ui.horizontal(|ui| {
+                    ui.label(if d.dev == me { "🖥" } else { "📱" });
+                    ui.label(egui::RichText::new(&d.name).color(BRIGHT));
+                    if d.dev == me { ui.label(egui::RichText::new(tr("(this device)")).small().color(accent())); }
+                    else {
+                        if d.onion.is_empty() { ui.label(egui::RichText::new(tr("setting up…")).small().color(IDLE)); }
+                        // Lost or sold: friends stop accepting it, my devices switch keys.
+                        if ui.small_button(tr("Unlink")).on_hover_text(tr("Lost or sold? Unlink it: your friends stop accepting messages from it and your other devices stop sharing with it.")).clicked() {
+                            if let Err(e) = node.unlink_device(d.dev) { self.toast(e.to_string()); }
+                        }
+                    }
+                });
+            }
+            let waiting = node.sibling_queue_len();
+            if waiting > 0 { ui.label(egui::RichText::new(trf("{n} updates waiting for your other devices (they get them when they're online).", &[("n", &waiting.to_string())])).small().color(DIM)); }
+            if me != 0 { ui.label(egui::RichText::new(tr("Cloud backups: your first device writes to your cloud for all your devices (texts friends haven't received yet go through it); this one reads from it.")).small().color(DIM)); }
+            ui.label(egui::RichText::new(tr("Calls ring all your devices; answer on any. Files aren't copied between devices: friends download them from the device that sent them.")).small().color(DIM));
+        }
+        if ui.button(tr("Link another device…")).clicked() { self.modal = Modal::Transfer; self.tr_link = true; self.tr_pass.clear(); self.tr_string.clear(); self.tr_code.clear(); self.tr_msg.clear(); node.cancel_transfer(); }
     }
 
     pub fn transfer_modal(&mut self, ctx: &egui::Context, node: &Node) {
         let mut open = true;
         let stage = node.transfer_stage();
-        egui::Window::new(tr("Move to a new device")).open(&mut open).collapsible(false).default_width(480.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        let link = self.tr_link;
+        egui::Window::new(if link { tr("Link another device") } else { tr("Move to a new device") }).open(&mut open).collapsible(false).default_width(480.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).fit(ctx).show(ctx, |ui| {
             match stage {
                 None => {
                     ui.label(tr("Enter your passphrase to continue."));
                     ui.add(egui::TextEdit::singleline(&mut self.tr_pass).password(true).hint_text(tr("Passphrase")));
                     if ui.button(tr("Continue")).clicked() {
-                        match node.start_transfer(&self.tr_pass) { Ok(s) => { self.tr_string = s; self.tr_msg.clear(); } Err(e) => self.tr_msg = e.to_string() }
+                        match if link { node.start_link(&self.tr_pass) } else { node.start_transfer(&self.tr_pass) } { Ok(s) => { self.tr_string = s; self.tr_msg.clear(); } Err(e) => self.tr_msg = e.to_string() }
                         self.tr_pass.clear();
                     }
                 }
@@ -119,7 +161,7 @@ impl App {
                     ui.add(egui::TextEdit::singleline(&mut self.tr_code).hint_text("000000").font(egui::TextStyle::Monospace).desired_width(120.0));
                     ui.label(egui::RichText::new(tr("If you don't see a code on YOUR new device, someone else has the string: cancel now.")).small().color(IDLE));
                     ui.horizontal(|ui| {
-                        if ui.add(egui::Button::new(egui::RichText::new(tr("Send my account")).color(Color32::WHITE)).fill(accent())).clicked() {
+                        if ui.add(egui::Button::new(egui::RichText::new(if link { tr("Link this device") } else { tr("Send my account") }).color(Color32::WHITE)).fill(accent())).clicked() {
                             let (n, code, flash) = (node.clone(), self.tr_code.clone(), self.flash.clone());
                             self.rt.spawn(async move { if let Err(e) = n.confirm_transfer(&code).await { *flash.lock().unwrap() = e.to_string(); } });
                         }
@@ -127,7 +169,10 @@ impl App {
                     });
                 }
                 Some(TransferStage::Sending) => { ui.horizontal(|ui| { ui.spinner(); ui.label(tr("Sending…")); }); }
-                Some(TransferStage::Done) => { ui.label(tr("Done.")); }
+                Some(TransferStage::Done) => {
+                    if link { ui.label(tr("Linked! Your other device is setting up: it shows up in Devices once it has connected over Tor. Both devices now stay in step.")); }
+                    else { ui.label(tr("Done.")); }
+                }
                 Some(TransferStage::Failed(e)) => {
                     ui.colored_label(DND, e);
                     if ui.button(tr("Start over")).clicked() { node.cancel_transfer(); }
@@ -143,6 +188,18 @@ impl App {
         h(ui, tr("Privacy & Safety"));
         ui.checkbox(&mut self.settings.send_typing, tr("Show friends when I'm typing"));
         ui.checkbox(&mut self.settings.send_read_receipts, tr("Send read receipts"));
+        ui.add_space(10.0);
+        ui.label(egui::RichText::new(tr("SERVERS I'M IN")).small().strong().color(DIM));
+        let mut vis = node.servers_visible();
+        if ui.checkbox(&mut vis, tr("Let friends see which servers I'm in")).changed() { node.set_servers_visible(vis); }
+        ui.label(egui::RichText::new(tr("Warning: every friend sees the names, icons and member counts of the servers you share, and that you're in them. Choose per server (right-click a server) to hide some or show only some.")).small().color(crate::theme::IDLE));
+        ui.add_enabled_ui(vis, |ui| {
+            let mut join = node.servers_joinable();
+            if ui.checkbox(&mut join, tr("Let friends join those servers from my list")).changed() { node.set_servers_joinable(join); }
+            ui.label(egui::RichText::new(tr("Warning: this gives every friend the invite to each server you share. Anyone with an invite can join (unless banned) and pass it on.")).small().color(crate::theme::IDLE));
+        });
+        let shared = node.my_shared_servers();
+        ui.label(egui::RichText::new(trf("Friends see {n} of your servers right now ({j} joinable).", &[("n", &shared.len().to_string()), ("j", &shared.iter().filter(|s| s.join.is_some()).count().to_string())])).small().color(MUTED));
         ui.add_space(8.0);
         ui.label(egui::RichText::new(tr("Only friends you accepted can message or call you. Friend strings make requests you approve in Friends > Pending.")).small().color(MUTED));
         let blocked = self.contacts.iter().filter(|c| c.blocked).count();
@@ -317,14 +374,14 @@ impl App {
             (0, _) => a.background = Background::Default,
             (1, _) => a.background = Background::Color([0x1e, 0x21, 0x2b]),
             _ => {
-                if let Some(p) = rfd::FileDialog::new().add_filter(tr("Images"), &["png", "jpg", "jpeg", "webp", "bmp", "gif"]).pick_file() { a.background = Background::Image(p); }
+                if let Some(p) = crate::platform::FileDialog::new().add_filter(tr("Images"), &["png", "jpg", "jpeg", "webp", "bmp", "gif"]).pick_file() { a.background = Background::Image(p); }
             }
         }
         match &mut a.background {
             Background::Color(c) => { ui.horizontal(|ui| { ui.label(tr("Colour")); ui.color_edit_button_srgb(c); }); }
             Background::Image(p) => {
                 ui.label(egui::RichText::new(p.display().to_string()).small().color(DIM));
-                if ui.button(tr("Choose another image…")).clicked() { if let Some(np) = rfd::FileDialog::new().add_filter(tr("Images"), &["png", "jpg", "jpeg", "webp", "bmp", "gif"]).pick_file() { *p = np; } }
+                if ui.button(tr("Choose another image…")).clicked() { if let Some(np) = crate::platform::FileDialog::new().add_filter(tr("Images"), &["png", "jpg", "jpeg", "webp", "bmp", "gif"]).pick_file() { *p = np; } }
                 ui.add(egui::Slider::new(&mut a.wallpaper_dim, 0.0..=0.95).text(tr("Darken (keeps text readable)")));
             }
             Background::Default => {}
@@ -390,7 +447,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(tr("Downloads folder:"));
             ui.label(egui::RichText::new(self.settings.attachments_dir.display().to_string()).small().color(DIM));
-            if ui.button(tr("Change…")).clicked() { if let Some(d) = rfd::FileDialog::new().pick_folder() { self.settings.attachments_dir = d; } }
+            if ui.button(tr("Change…")).clicked() { if let Some(d) = crate::platform::FileDialog::new().pick_folder() { self.settings.attachments_dir = d; } }
         });
         ui.add_space(6.0);
         ui.label(egui::RichText::new(tr("DOWNLOAD AUTOMATICALLY UP TO")).small().strong().color(MUTED));
@@ -451,8 +508,41 @@ impl App {
         ui.separator();
         match node.cloud_link() {
             Some(l) => {
+                // Google Drive: do my shared files really take comments? (Checked once per run with a
+                // test comment on my own friend inbox.)
+                if l.provider == "gdrive" {
+                    match node.comment_check() {
+                        None => { ui.label(egui::RichText::new(tr("Comments on your shared files: checking…")).small().color(DIM)); }
+                        Some(e) if e.is_empty() => { ui.label(egui::RichText::new(format!("✔ {}", tr("Comments on your shared files work (friend requests and server notices can be left there). Drive's website hides the comment button for these files because it can't preview them; that's normal."))).small().color(GREEN)); }
+                        Some(e) => { ui.label(egui::RichText::new(format!("{}: {e}", tr("Comments on your shared files don't work yet"))).small().color(DND)); }
+                    }
+                }
                 let label = Provider::from_id(&l.provider).map(|p| p.label()).unwrap_or("cloud");
                 ui.label(trf("Linked: {provider}", &[("provider", label)]));
+                // Signing in with this cloud on other devices.
+                let mut on = node.cloud_signin();
+                let needs = node.cloud_signin_needs_passphrase();
+                if ui.checkbox(&mut on, trf("Sign in with {provider} on new devices", &[("provider", label)])).changed() {
+                    if on { self.cs_asking = true; } else { let _ = node.set_cloud_signin(false, None); self.cs_asking = false; }
+                }
+                if self.cs_asking || needs {
+                    egui::Frame::none().fill(RAIL).rounding(6.0).inner_margin(8.0).show(ui, |ui| {
+                        ui.label(egui::RichText::new(if needs { tr("Type your passphrase once: the copy of your account in your cloud is locked with it (a new device has to type it to sign in).") } else { tr("Type your passphrase: the copy of your account in your cloud is locked with it, so signing in on a new device takes your cloud account AND this passphrase.") }).small());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut self.cs_pass).password(true).hint_text(tr("Your passphrase")).desired_width(220.0));
+                            if ui.button(tr("Turn on")).clicked() {
+                                match node.set_cloud_signin(true, Some(&self.cs_pass)) { Ok(()) => { self.cs_asking = false; self.cs_pass.clear(); } Err(e) => self.toast(e.to_string()) }
+                            }
+                            if self.cs_asking && ui.button(tr("Cancel")).clicked() { self.cs_asking = false; self.cs_pass.clear(); }
+                        });
+                    });
+                }
+                ui.label(egui::RichText::new(trf("Keeps an encrypted copy of your account in your {provider}, so a new device can sign in with it (choosing a passphrase of its own) and join your account. Whoever can get into your {provider} account could too: protect it with a strong password and two-step verification.", &[("provider", label)])).small().color(MUTED));
+                if on {
+                    let at = node.cloud_signin_updated();
+                    let msg = if at == 0 { tr("Saving your account to your cloud…").to_string() } else if node.device_number() == 0 || node.my_devices().devs.len() < 2 { trf("Saved {when}.", &[("when", &crate::widgets::when(at))]) } else { tr("Kept up to date by the device that writes your cloud.").to_string() };
+                    ui.label(egui::RichText::new(msg).small().color(DIM));
+                }
                 if !node.has_backup_store() { ui.colored_label(DND, tr("This build can't use that provider (not configured). Link again or unlink.")); }
                 let mine: Vec<PublicId> = self.contacts.iter().filter(|c| c.backup_mine).map(|c| c.id).collect();
                 if ui.button(tr("Unlink account (turns off backups for every friend and deletes the outbox file)")).clicked() {
@@ -526,10 +616,11 @@ impl App {
                 let pending = if p == Provider::ICloud { reaper_cloud::oauth::begin_link_icloud(&keys, http.clone()).await? } else { reaper_cloud::oauth::begin_link(p, &keys).await? };
                 *info.lock().unwrap() = Some((pending.url.clone(), pending.start_url.clone(), pending.paste.clone()));
                 // In the VM there's no browser: the user opens the address on their own computer.
-                if std::env::var("ANARCHIA_NO_BROWSER").map_or(true, |v| v.trim().is_empty()) { ctx.open_url(egui::OpenUrl::new_tab(&pending.url)); }
+                if std::env::var("ANARCHIA_NO_BROWSER").map_or(true, |v| v.trim().is_empty()) { crate::platform::open_sign_in(&ctx, &pending.url); }
                 ctx.request_repaint();
                 let link = pending.finish(http.clone(), Duration::from_secs(600)).await;
                 *info.lock().unwrap() = None;
+                crate::platform::close_sign_in();
                 let link = link?;
                 n.set_cloud_link(Some(link.clone()));
                 if !install_store(&n, &link, &keys, http as Arc<dyn reaper_node::backup::Http>) { return Err(reaper_node::backup::BackupError::msg("couldn't load the linked account")); }

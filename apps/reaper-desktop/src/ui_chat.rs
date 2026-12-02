@@ -1,5 +1,6 @@
 //! A DM: header, call panel, messages (inline images/videos, files), composer with attach/paste/drop.
 //! Also the call controls, the incoming-call popup and the per-friend cloud backup dialog.
+use crate::Fit;
 use crate::i18n::{tr, trf};
 use crate::theme::*;
 use crate::widgets::{self, human_size, status_label};
@@ -104,7 +105,7 @@ impl App {
         let Some(info) = node.call_info() else { return };
         if info.stage != (CallStage::Ringing { incoming: true }) { return; }
         let name = self.contacts.iter().find(|c| c.id == info.peer).map(|c| c.name.clone()).unwrap_or_default();
-        egui::Window::new(tr("Incoming call")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        egui::Window::new(tr("Incoming call")).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).fit(ctx).show(ctx, |ui| {
             ui.vertical_centered(|ui| {
                 let _ = self.face_plain(ui, node, info.peer, &name, 72.0, None, SIDEBAR);
                 ui.label(egui::RichText::new(&name).strong().size(18.0).color(BRIGHT));
@@ -219,7 +220,7 @@ impl App {
                     if !self.call_msg.is_empty() && self.call_msg != tr("Calling…") { ui.label(egui::RichText::new(&self.call_msg).small().color(IDLE)); }
                 }
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if let Some(a) = &self.call_audio {
                     let muted = a.knobs.muted.load(Ordering::Relaxed);
                     if ui.selectable_label(muted, if muted { format!("🔇 {}", tr("Unmute")) } else { format!("🎤 {}", tr("Mute")) }).clicked() { a.knobs.muted.store(!muted, Ordering::Relaxed); }
@@ -241,7 +242,7 @@ impl App {
     pub fn share_picker(&mut self, ctx: &egui::Context, node: &Node) {
         let mut open = true;
         let mut chosen = None;
-        egui::Window::new(tr("Share your screen")).open(&mut open).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        egui::Window::new(tr("Share your screen")).open(&mut open).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).fit(ctx).show(ctx, |ui| {
             let ss = &mut self.settings.screenshare;
             ui.horizontal_wrapped(|ui| {
                 ui.label(tr("Resolution"));
@@ -250,25 +251,30 @@ impl App {
                 egui::ComboBox::from_id_source("p-fps").selected_text(format!("{} FPS", ss.fps)).show_ui(ui, |ui| { for f in [5, 10, 15, 20, 30, 60] { ui.selectable_value(&mut ss.fps, f, format!("{f} FPS")); } });
             });
             ui.add(egui::Slider::new(&mut ss.quality, 10..=95).text(tr("Image quality")));
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut ss.audio, tr("Include sound"));
-                if ss.audio { ui.add(egui::Slider::new(&mut ss.audio_volume, 0.0..=2.0).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)).text(tr("volume"))); }
-            });
-            ui.label(egui::RichText::new(tr("Higher resolution and frame rate need a faster Tor connection. 420p at 20 FPS is the default. The sound is everything your computer plays.")).small().color(MUTED));
+            let android = cfg!(target_os = "android");
+            if !android {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut ss.audio, tr("Include sound"));
+                    if ss.audio { ui.add(egui::Slider::new(&mut ss.audio_volume, 0.0..=2.0).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)).text(tr("volume"))); }
+                });
+            }
+            ui.label(egui::RichText::new(if android { tr("Higher resolution and frame rate need a faster Tor connection. 420p at 20 FPS is the default. Android asks you once before sharing starts.") } else { tr("Higher resolution and frame rate need a faster Tor connection. 420p at 20 FPS is the default. The sound is everything your computer plays.") }).small().color(MUTED));
             ui.separator();
             egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                 ui.label(egui::RichText::new(tr("SCREENS")).small().strong().color(MUTED));
                 for s in self.share_sources.iter().filter(|s| matches!(s.source, media::Source::Monitor(_))) { if ui.button(format!("🖥 {}", s.label)).clicked() { chosen = Some(s.source.clone()); } }
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new(tr("PROGRAMS")).small().strong().color(MUTED));
                 let wins: Vec<&media::SourceInfo> = self.share_sources.iter().filter(|s| matches!(s.source, media::Source::Window(_))).collect();
-                if wins.is_empty() { ui.label(egui::RichText::new(tr("No program windows found.")).small().color(DIM)); }
+                if !android {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(tr("PROGRAMS")).small().strong().color(MUTED));
+                    if wins.is_empty() { ui.label(egui::RichText::new(tr("No program windows found.")).small().color(DIM)); }
+                }
                 for s in wins {
                     let label = if s.app.is_empty() { s.label.clone() } else { format!("{}  —  {}", s.label, s.app) };
                     if ui.button(format!("🗔 {}", label.chars().take(80).collect::<String>())).clicked() { chosen = Some(s.source.clone()); }
                 }
             });
-            if ui.button(format!("🔄 {}", tr("Refresh list"))).clicked() { self.share_sources = media::list_sources(); }
+            if !android && ui.button(format!("🔄 {}", tr("Refresh list"))).clicked() { self.share_sources = media::list_sources(); }
         });
         if let Some(src) = chosen {
             let sh = media::ScreenShare::start(node, src, &self.settings.screenshare, self.settings.voice.output_device.as_deref());
@@ -406,11 +412,24 @@ impl App {
                             for a in &m.attachments { self.attachment_ui(ui, node, &c, m, a, online); }
                             if self.settings.link_previews.show {
                                 for (i, p) in m.previews.iter().enumerate() {
-                                    if let (true, Some((site, embed))) = (self.settings.link_previews.inline_video, crate::embed::trusted_embed(&p.url)) {
+                                    // Trusted sites' players, and any page that declares a video or audio
+                                    // (og:video / twitter:player): played in the built-in web view.
+                                    let inline = if !self.settings.link_previews.inline_video { None } else if let Some((site, embed)) = crate::embed::trusted_embed(&p.url) {
+                                        Some((site.to_string(), crate::embed::Content::Embed(embed)))
+                                    } else {
+                                        let site = p.site.clone().unwrap_or_else(|| tr("Website").to_string());
+                                        match &p.media {
+                                            reaper_core::linkpreview::MediaKind::Video { src, .. } if src.starts_with("https://") => Some((site, crate::embed::Content::Remote { url: src.clone(), audio: false })),
+                                            reaper_core::linkpreview::MediaKind::Audio { src, .. } if src.starts_with("https://") => Some((site, crate::embed::Content::Remote { url: src.clone(), audio: true })),
+                                            reaper_core::linkpreview::MediaKind::Embed { player_url, .. } if player_url.starts_with("https://") => Some((site, crate::embed::Content::Embed(player_url.clone()))),
+                                            _ => None,
+                                        }
+                                    };
+                                    if let Some((site, content)) = inline {
                                         let card = self.cards.entry((m.id, i)).or_insert_with(|| widgets::card_from(&ctx, p));
                                         let thumb = card.thumb.as_ref().map(|t| t.texture(&ctx, false).clone());
                                         let (url, title) = (p.url.clone(), p.title.clone());
-                                        self.video_embed_card(ui, crate::FsKey::Card(m.id, i), &url, site, &embed, title.as_deref(), thumb);
+                                        self.video_embed_card(ui, crate::FsKey::Card(m.id, i), &url, &site, content, title.as_deref(), thumb);
                                         continue;
                                     }
                                     let card = self.cards.entry((m.id, i)).or_insert_with(|| widgets::card_from(&ctx, p));
@@ -477,7 +496,15 @@ impl App {
                 return;
             }
         }
-        // Inline video: plays here (not fullscreen) with pause, seek, volume and a fullscreen button.
+        // Video and audio files: the built-in web view plays them (mp4, webm, mp3, m4a, ogg, wav, ...).
+        if let (Some((_, audio)), Some(p)) = (crate::embed::media_mime(&a.offer.safe_name()), path.as_ref()) {
+            let name = a.offer.safe_name();
+            let sub = format!("{} · {}", name, human_size(a.offer.size));
+            self.video_embed_card(ui, crate::FsKey::File(a.offer.id), "", &sub, crate::embed::Content::File { path: p.clone(), audio }, None, None);
+            ui.horizontal(|ui| { if ui.small_button(tr("Open")).clicked() { open_path(p); } if ui.small_button(tr("Show in folder")).clicked() { show_in_folder(p); } });
+            return;
+        }
+        // Inline video (other formats): the ffmpeg player, if ffmpeg is installed.
         if let (true, Some(p)) = (a.is_video(), path.as_ref()) {
             let (w, h) = ((max_w as usize) & !1, ((max_w * 9.0 / 16.0) as usize) & !1);
             let key = a.offer.id;
@@ -553,14 +580,15 @@ impl App {
         egui::Frame::none().fill(ACTIVE).rounding(8.0).inner_margin(egui::Margin::symmetric(8.0, 6.0)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui.add_enabled(can_send, egui::Button::new(egui::RichText::new("➕").size(16.0)).frame(false)).on_hover_text(tr("Attach a file (sent straight from where it is, peer-to-peer)")).clicked() {
-                    if let Some(files) = rfd::FileDialog::new().set_title(tr("Attach files")).pick_files() { for p in files { self.send_file(node, id, p); } }
+                    if let Some(files) = crate::platform::FileDialog::new().set_title(tr("Attach files")).pick_files() { for p in files { self.send_file(node, id, p); } }
                 }
                 let hint = if can_send { trf("Message @{name}", &[("name", &c.name)]) } else { tr("You can't send messages here").to_string() };
-                let emoji_w = 30.0;
+                let emoji_w = 70.0;
                 // Enter sends, Shift+Enter starts a new line (taken before the box sees it).
                 let send = ui.ctx().memory(|m| m.has_focus(egui::Id::new("dm-input"))) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                 let r = ui.add_enabled(can_send, egui::TextEdit::multiline(&mut self.input).id(egui::Id::new("dm-input")).hint_text(hint).frame(false).desired_rows(1).desired_width(ui.available_width() - emoji_w));
                 if can_send { if let Some(e) = crate::emoji::picker_button(ui, "dm-emoji") { crate::emoji::insert_at_cursor(ui.ctx(), egui::Id::new("dm-input"), &mut self.input, e); } }
+                if can_send { if let Some(p) = self.gif_button(ui, node, "dm-gif") { self.send_file(node, id, p); } }
                 if r.changed() && !self.input.is_empty() { let n = node.clone(); self.rt.spawn(async move { n.send_typing(id).await; }); }
                 // Ctrl+V with an image on the clipboard sends the image.
                 if r.has_focus() && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command) || matches!(e, egui::Event::Paste(_)))) {
@@ -597,7 +625,7 @@ impl App {
         let provider = linked.unwrap_or(tr("your cloud provider"));
         let days = self.settings.outbox_retention_days.unwrap_or(14);
         let mut open = true;
-        egui::Window::new(trf("Cloud backup for {name}", &[("name", &c.name)])).open(&mut open).default_width(540.0).collapsible(false).show(ctx, |ui| {
+        egui::Window::new(trf("Cloud backup for {name}", &[("name", &c.name)])).open(&mut open).default_width(540.0).collapsible(false).fit(ctx).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(tr("Your side:")); ui.label(egui::RichText::new(if c.backup_mine { tr("ON") } else { tr("off") }).strong().color(if c.backup_mine { accent() } else { MUTED }));
                 ui.add_space(16.0);
@@ -672,7 +700,10 @@ fn meter(ui: &mut egui::Ui, who: &str, level: f32) {
     ui.label(egui::RichText::new(who).small().color(MUTED));
 }
 
-/// An image on the clipboard, as PNG.
+/// An image on the clipboard, as PNG (desktop only for now).
+#[cfg(target_os = "android")]
+fn clipboard_png() -> Option<Vec<u8>> { None }
+#[cfg(not(target_os = "android"))]
 fn clipboard_png() -> Option<Vec<u8>> {
     let mut cb = arboard::Clipboard::new().ok()?;
     let img = cb.get_image().ok()?;

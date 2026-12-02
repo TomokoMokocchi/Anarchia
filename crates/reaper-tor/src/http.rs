@@ -20,8 +20,7 @@ impl TorHttpFetcher {
     async fn once(&self, u: &Url, max_bytes: usize) -> Result<Resp> {
         let tor = self.client.connect((u.host.as_str(), u.port)).await.map_err(|_| Error::Image("could not connect over tor"))?;
         if u.https {
-            let cx = native_tls::TlsConnector::new().map_err(|_| Error::Image("tls init failed"))?;
-            let tls = tokio_native_tls::TlsConnector::from(cx).connect(&u.host, tor).await.map_err(|_| Error::Image("tls handshake failed"))?;
+            let tls = tls_connect(&u.host, tor).await.map_err(|_| Error::Image("tls handshake failed"))?;
             exchange(tls, u, max_bytes).await
         } else {
             exchange(tor, u, max_bytes).await
@@ -87,8 +86,7 @@ impl reaper_node::backup::Http for TorHttp {
             let client: &crate::Client = client.as_ref().unwrap_or(&self.client);
             let open = async {
                 let tor = client.connect((u.host.as_str(), u.port)).await.map_err(|e| format!("tor connect: {e}"))?;
-                let cx = native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
-                tokio_native_tls::TlsConnector::from(cx).connect(&u.host, tor).await.map_err(|e| format!("tls: {e}"))
+                tls_connect(&u.host, tor).await
             };
             match tokio::time::timeout(Duration::from_secs(40), open).await {
                 Ok(Ok(t)) => { tls = Some(t); break; }
@@ -102,6 +100,24 @@ impl reaper_node::backup::Http for TorHttp {
             .map_err(|_| BackupError::msg("request timed out"))?.map_err(|e| BackupError::msg(e.to_string()))?;
         Ok(HttpResponse { status: r.status, headers: r.headers, body: r.body })
     }
+}
+
+/// TLS over a Tor stream: the system's TLS on desktop, rustls (Mozilla's root list) on Android.
+#[cfg(not(target_os = "android"))]
+async fn tls_connect<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(host: &str, s: S) -> std::result::Result<impl AsyncRead + AsyncWrite + Unpin + Send, String> {
+    let cx = native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
+    tokio_native_tls::TlsConnector::from(cx).connect(host, s).await.map_err(|e| format!("tls: {e}"))
+}
+#[cfg(target_os = "android")]
+async fn tls_connect<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(host: &str, s: S) -> std::result::Result<impl AsyncRead + AsyncWrite + Unpin + Send, String> {
+    use std::sync::{Arc, OnceLock};
+    static CFG: OnceLock<Arc<tokio_rustls::rustls::ClientConfig>> = OnceLock::new();
+    let cfg = CFG.get_or_init(|| {
+        let roots = tokio_rustls::rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        Arc::new(tokio_rustls::rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth())
+    }).clone();
+    let name = tokio_rustls::rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| format!("tls: {e}"))?;
+    tokio_rustls::TlsConnector::from(cfg).connect(name, s).await.map_err(|e| format!("tls: {e}"))
 }
 
 fn build_request(method: &str, u: &Url, headers: &[(String, String)], body: &[u8]) -> Result<Vec<u8>> {

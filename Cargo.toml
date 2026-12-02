@@ -1,9 +1,14 @@
 [workspace]
 resolver = "2"
-members = ["crates/reaper-core", "crates/reaper-media", "crates/reaper-node", "crates/reaper-cloud", "crates/reaper-tor", "apps/reaper-desktop", "xtask"]
+members = ["crates/reaper-core", "crates/reaper-media", "crates/reaper-node", "crates/reaper-cloud", "crates/reaper-tor", "apps/reaper-desktop", "apps/anarchia-android", "xtask"]
 
 # Argon2 is intentionally slow; unoptimised it makes every test/debug unlock take many seconds.
 [profile.dev.package.argon2]
 opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
+
+# winit 0.29 never fills in the typed text for Android key events, so egui gets no letters there.
+# Patched copy (one change, marked "Anarchia patch" in src/platform_impl/android/mod.rs).
+[patch.crates-io]
+winit = { path = "third_party/winit-0.29.15" }

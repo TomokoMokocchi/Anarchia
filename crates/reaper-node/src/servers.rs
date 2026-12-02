@@ -6,7 +6,7 @@
 //! and confirm with `Done`. Members who are offline get it on a later retry, and anyone can relay
 //! anyone's messages, so a message reaches everybody as long as SOME member who has it is online
 //! at the same time as each of the others.
-use crate::node::{now, Event, Inner, Node, NodeError, Conn, mentions, DIAL_TIMEOUT, IO_TIMEOUT};
+use crate::node::{now, Event, Inner, Node, NodeError, Conn, mentions, IO_TIMEOUT};
 use crate::state::*;
 use crate::transport::read_wire;
 use reaper_core::identity::PublicId;
@@ -94,7 +94,7 @@ impl Node {
             } else { n.to_string() }
         };
         let title: String = title.chars().take(60).collect();
-        let mut f = ServerFile::create(&i.identity, &i.my_name(), &i.transport.onion(), &format!("{}{title}", server::GROUP_PREFIX), None)?;
+        let mut f = ServerFile::create(&i.identity, &i.my_name(), &i.my_member_onion(), &format!("{}{title}", server::GROUP_PREFIX), None)?;
         f.meta = f.edit(&i.identity, |m| { m.channels[0].name = "chat".into(); m.channels.push(Channel { id: server::new_channel_id(), name: format!("{}Call", server::VOICE_PREFIX) }); })?;
         let id = f.id();
         let mut ss = ServerState { file: f, muted: false, last_read: HashMap::new(), synced: HashMap::new(), mentions: vec![], left: false };
@@ -128,8 +128,10 @@ impl Node {
 
     pub fn create_server(&self, name: &str, icon: Option<Vec<u8>>) -> Result<ServerId, NodeError> {
         let i = &self.inner;
-        if !self.can_host_servers() { return Err(NodeError::other("link a cloud account first (Settings > Cloud backups): a server keeps its settings and keys there so members get updates while you're offline")); }
-        let f = ServerFile::create(&i.identity, &i.my_name(), &i.transport.onion(), name, icon)?;
+        // Communities (no member limit) live on the host's cloud bulletin. A regular server (up to 20
+        // people) works without one, fully peer to peer: members keep each other up to date.
+        if server::is_community(name) && !self.can_host_servers() { return Err(NodeError::other("link a cloud account first (Settings > Cloud backups): a community keeps its settings, keys and posts there")); }
+        let f = ServerFile::create(&i.identity, &i.my_name(), &i.my_member_onion(), name, icon)?;
         let id = f.id();
         let mut ss = ServerState { file: f, muted: false, last_read: HashMap::new(), synced: HashMap::new(), mentions: vec![], left: false };
         ss.last_read.insert(ss.file.meta.channels[0].id, now());
@@ -362,7 +364,14 @@ impl Node {
         let notice = { let st = self.inner.st(); st.servers.iter().find(|s| s.file.id() == id).map(|s| s.file.seal(&Packet::Meta(s.file.meta.clone()))) };
         self.inner.touch_pub(id);
         self.inner.emit(Event::Server(id));
-        if community { let i = self.inner.clone(); tokio::spawn(async move { let _ = i.publish_bulletin(id).await; }); }
+        if community {
+            let i = self.inner.clone();
+            tokio::spawn(async move {
+                let _ = i.publish_bulletin(id).await;
+                // Their "I joined" comment on my bulletin goes too (it said how to reach them).
+                i.drop_join_comment(id, who).await;
+            });
+        }
         else { self.inner.clone().rotate_key(id); }
         if let (Some(t), Some(f)) = (target, notice) {
             let i = self.inner.clone();
@@ -591,6 +600,9 @@ impl Inner {
     }
     async fn publish_bulletin_once(self: &Arc<Self>, id: ServerId) -> Result<(), NodeError> {
         if self.owner_of(&id) != Some(self.identity.public()) { return Ok(()); }
+        // An imported account hasn't pulled its servers back yet: publishing now would overwrite the
+        // live bulletin with the stripped-down copy.
+        if self.restore_pending() { return Err(NodeError::other("restoring the account from the cloud first")); }
         let store = self.store.read().unwrap().clone().ok_or(crate::backup::BackupError::NotLinked)?;
         let images = self.bulletin_images(id);
         let my_pic = self.my_member_pic(id);
@@ -610,7 +622,7 @@ impl Inner {
             (data, key, have)
         };
         let name = self.bulletin_name(&id);
-        store.put(&name, &data).await?;
+        store.put_text(&name, &data).await?; // plain text: Google Drive takes comments on it everywhere
         if !have_ep {
             // Commentable (Google Drive): community members leave notices on it (see `community`).
             let ep = store.share_commentable(&name).await?;
@@ -736,7 +748,7 @@ impl Inner {
     fn self_entry_edit(self: &Arc<Self>, id: ServerId) -> Result<(), NodeError> {
         let me = self.identity.public();
         let name = { let st = self.st(); st.ext6.server_names.get(&id).cloned().unwrap_or_else(|| st.profile.username.clone()) };
-        let onion = self.transport.onion();
+        let onion = self.my_member_onion();
         let t = {
             let mut st = self.st();
             let s = st.servers.iter_mut().find(|s| s.file.id() == id).ok_or(NodeError::other("no such server"))?;
@@ -759,7 +771,7 @@ impl Inner {
 
     pub(crate) fn update_my_server_entries(self: Arc<Self>) {
         let me = self.identity.public();
-        let (name, onion) = (self.my_name(), self.transport.onion());
+        let (name, onion) = (self.my_name(), self.my_member_onion());
         if onion.is_empty() { return; }
         let todo: Vec<ServerId> = self.st().servers.iter().filter(|s| !s.left)
             .filter(|s| s.file.ticket_of(&me).map_or(false, |m| !m.left && (m.member.name != name || m.member.onion != onion))).map(|s| s.file.id()).collect();
@@ -781,6 +793,7 @@ impl Inner {
     }
 
     /// Someone else's meta arrived.
+    pub(crate) fn on_remote_meta_pub(self: &Arc<Self>, id: ServerId, meta: ServerMeta) { self.on_remote_meta(id, meta) }
     fn on_remote_meta(self: &Arc<Self>, id: ServerId, meta: ServerMeta) {
         let me = self.identity.public();
         let banned = {
@@ -946,6 +959,11 @@ impl Inner {
             Packet::RelayThread(m) => self.on_relay_thread(id, from, m),
             Packet::GroupMedia { channel, track, seq, data } => self.on_group_media(id, from, channel, track, seq, data),
             Packet::Card(c) => { if c.member == from && self.take_member_card(c) { self.emit(Event::Server(id)); } }
+            // Someone's "I joined" over P2P: only their own entry counts.
+            Packet::Joined { ticket, link } => {
+                if ticket.member.id == from && ticket.server == id && ticket.verify().is_ok() { self.on_remote_tickets(id, vec![ticket]); }
+                if let Some(l) = link.filter(|l| l.member == from) { self.add_mailbox_link(id, l); }
+            }
             Packet::Bye => { self.servers_rt.seen.lock().unwrap().remove(&from); self.emit(Event::Server(id)); return false; }
         }
         true
@@ -1154,7 +1172,7 @@ impl Inner {
                 None => s.file.proof(&me),
             }
         };
-        let Ok(Ok(io)) = timeout(DIAL_TIMEOUT, self.transport.connect(&m.onion)).await else { return false };
+        let Some(io) = self.connect_member(&m.onion).await else { return false };
         let (conn, mut rd) = self.new_conn(io);
         if !self.send_wire(&conn, &Wire::ServerHi { server: id, from: me, proof }).await { return false; }
         let n = frames.len();

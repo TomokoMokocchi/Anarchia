@@ -1,0 +1,15 @@
+[package]
+name = "anarchia-android"
+version = "0.1.0"
+edition = "2021"
+description = "Anarchia for Android: the app as the native library an Android activity loads."
+
+[lib]
+name = "anarchia"
+crate-type = ["cdylib"]
+
+[dependencies]
+reaper-desktop = { path = "../reaper-desktop" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

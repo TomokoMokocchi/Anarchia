@@ -25,6 +25,12 @@ pub trait Transport: Send + Sync + 'static {
     fn onion(&self) -> String;
     /// Open a stream to a friend's address on the Anarchia port.
     async fn connect(&self, onion: &str) -> Result<BoxIo, TransportError>;
+    /// Multi-device: this device's own address. `onion()` is the account's main address, which
+    /// every device of the account hosts (whichever is online answers); this one is only this
+    /// device's (my other devices sync with it, calls go to it). None = not started.
+    fn device_onion(&self) -> Option<String> { None }
+    /// Start this device's own address (the account now has more than one device).
+    async fn enable_device_onion(&self) -> Option<String> { None }
 }
 
 pub async fn write_wire<W: AsyncWrite + Unpin + ?Sized>(w: &mut W, msg: &Wire) -> Result<(), TransportError> {
@@ -64,5 +70,10 @@ impl Transport for LateTransport {
     async fn connect(&self, onion: &str) -> Result<BoxIo, TransportError> {
         let t = self.inner.read().unwrap().clone();
         match t { Some(t) => t.connect(onion).await, None => Err(TransportError::Connect("Tor is still starting".into())) }
+    }
+    fn device_onion(&self) -> Option<String> { self.inner.read().unwrap().as_ref().and_then(|t| t.device_onion()) }
+    async fn enable_device_onion(&self) -> Option<String> {
+        let t = self.inner.read().unwrap().clone();
+        match t { Some(t) => t.enable_device_onion().await, None => None }
     }
 }

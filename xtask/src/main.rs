@@ -69,6 +69,75 @@ fn vm() {
     println!("Done: dist\\Anarchia.ova (double-click it to import into VirtualBox)");
 }
 
+/// Android: distnarchia.apk (phones: arm64; `--x86_64` adds the emulator's ABI). Needs the Android
+/// SDK + NDK (ANDROID_HOME, default %LOCALAPPDATA%\Android\Sdk) and `cargo install cargo-ndk`.
+fn apk(with_x86: bool) {
+    let r = root();
+    let sdk = std::env::var_os("ANDROID_HOME").map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("Android").join("Sdk")))
+        .filter(|p| p.exists()).unwrap_or_else(|| fail("no Android SDK: set ANDROID_HOME"));
+    let ndk = std::fs::read_dir(sdk.join("ndk")).ok().and_then(|d| d.flatten().map(|e| e.path()).max()).unwrap_or_else(|| fail("no NDK in the Android SDK"));
+    let bt = std::fs::read_dir(sdk.join("build-tools")).ok().and_then(|d| d.flatten().map(|e| e.path()).max()).unwrap_or_else(|| fail("no build-tools in the Android SDK"));
+    let platform = std::fs::read_dir(sdk.join("platforms")).ok().and_then(|d| d.flatten().map(|e| e.path()).filter(|p| p.join("android.jar").exists()).max()).unwrap_or_else(|| fail("no platform in the Android SDK"));
+    let out = r.join("target").join("apk");
+    let _ = std::fs::remove_dir_all(&out);
+    let libs = out.join("lib");
+    std::fs::create_dir_all(&libs).unwrap();
+    // 1. The native library for each ABI.
+    let mut args = vec!["ndk", "-t", "arm64-v8a"];
+    if with_x86 { args.extend(["-t", "x86_64"]); }
+    let libs_s = libs.to_string_lossy().to_string();
+    args.extend(["-P", "26", "-o", &libs_s, "build", "--release", "-p", "anarchia-android"]);
+    let ok = Command::new("cargo").args(&args).env("ANDROID_HOME", &sdk).env("ANDROID_NDK_HOME", &ndk).current_dir(&r).status().map_or(false, |s| s.success());
+    if !ok { fail("the Android build failed"); }
+    // Strip debug info (50 MB -> much less).
+    let host = if cfg!(windows) { "windows-x86_64" } else { "linux-x86_64" };
+    let strip = ndk.join("toolchains").join("llvm").join("prebuilt").join(host).join("bin").join(exe("llvm-strip"));
+    for abi in std::fs::read_dir(&libs).unwrap().flatten() { for so in std::fs::read_dir(abi.path()).unwrap().flatten() { let _ = Command::new(&strip).arg("--strip-unneeded").arg(so.path()).status(); } }
+    // 2. Resources (the icon) and the manifest.
+    let res = out.join("res").join("mipmap-xxxhdpi");
+    std::fs::create_dir_all(&res).unwrap();
+    std::fs::copy(r.join("apps").join("reaper-desktop").join("assets").join("icon.png"), res.join("ic_launcher.png")).unwrap();
+    // Extra Android resources (network rules...) from tools/android/res.
+    fn copy_dir(from: &Path, to: &Path) { for e in std::fs::read_dir(from).into_iter().flatten().flatten() { let (s, d) = (e.path(), to.join(e.file_name())); if s.is_dir() { let _ = std::fs::create_dir_all(&d); copy_dir(&s, &d); } else { let _ = std::fs::copy(&s, &d); } } }
+    copy_dir(&r.join("tools").join("android").join("res"), &out.join("res"));
+    let tool = |n: &str| bt.join(if cfg!(windows) && n == "apksigner" { format!("{n}.bat") } else { exe(n) });
+    let run = |c: &mut Command, what: &str| { if !c.status().map_or(false, |s| s.success()) { fail(what); } };
+    run(Command::new(tool("aapt2")).args(["compile", "--dir"]).arg(out.join("res")).arg("-o").arg(out.join("res.zip")), "aapt2 compile failed");
+    run(Command::new(tool("aapt2")).arg("link").arg("-o").arg(out.join("base.apk")).arg("--manifest").arg(r.join("tools").join("android").join("AndroidManifest.xml"))
+        .arg("-I").arg(platform.join("android.jar")).arg(out.join("res.zip")), "aapt2 link failed");
+    // 2b. The Java part (the background check's job): javac -> d8 -> classes.dex.
+    let jsrc = r.join("tools").join("android").join("java");
+    let classes = out.join("classes");
+    std::fs::create_dir_all(&classes).unwrap();
+    let mut java_files = vec![];
+    fn walk(d: &Path, v: &mut Vec<PathBuf>) { for e in std::fs::read_dir(d).into_iter().flatten().flatten() { let p = e.path(); if p.is_dir() { walk(&p, v); } else if p.extension().map_or(false, |x| x == "java") { v.push(p); } } }
+    walk(&jsrc, &mut java_files);
+    run(Command::new("javac").args(["--release", "11", "-nowarn", "-classpath"]).arg(platform.join("android.jar")).arg("-d").arg(&classes).args(&java_files), "javac failed (is a JDK installed?)");
+    let mut class_files = vec![];
+    fn walk_c(d: &Path, v: &mut Vec<PathBuf>) { for e in std::fs::read_dir(d).into_iter().flatten().flatten() { let p = e.path(); if p.is_dir() { walk_c(&p, v); } else if p.extension().map_or(false, |x| x == "class") { v.push(p); } } }
+    walk_c(&classes, &mut class_files);
+    let d8 = bt.join(if cfg!(windows) { "d8.bat" } else { "d8" });
+    run(Command::new(&d8).args(["--release", "--min-api", "26", "--lib"]).arg(platform.join("android.jar")).arg("--output").arg(&out).args(&class_files), "d8 failed");
+    run(Command::new(tool("aapt")).args(["add"]).arg(out.join("base.apk")).arg("classes.dex").current_dir(&out), "aapt add classes.dex failed");
+    // 3. Add the libraries (Android extracts them at install: extractNativeLibs in the manifest).
+    for abi in std::fs::read_dir(&libs).unwrap().flatten() { for so in std::fs::read_dir(abi.path()).unwrap().flatten() {
+        if so.file_name() != "libanarchia.so" { continue; } // cargo-ndk also copies other cdylibs it built
+        let rel = format!("lib/{}/{}", abi.file_name().to_string_lossy(), so.file_name().to_string_lossy());
+        run(Command::new(tool("aapt")).args(["add", "-0", "so"]).arg(out.join("base.apk")).arg(&rel).current_dir(&out), "aapt add failed");
+    } }
+    // 4. Align (16 KB pages for the libraries) and sign with a local debug key.
+    run(Command::new(tool("zipalign")).args(["-f", "-P", "16", "4"]).arg(out.join("base.apk")).arg(out.join("aligned.apk")), "zipalign failed");
+    let ks = r.join("target").join("android-debug.keystore");
+    if !ks.exists() {
+        run(Command::new("keytool").args(["-genkeypair", "-keystore"]).arg(&ks).args(["-storepass", "android", "-keypass", "android", "-alias", "androiddebugkey", "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000", "-dname", "CN=Android Debug,O=Android,C=US"]), "keytool failed");
+    }
+    let apk = r.join("dist").join("anarchia.apk");
+    std::fs::create_dir_all(r.join("dist")).unwrap();
+    run(Command::new(tool("apksigner")).args(["sign", "--ks"]).arg(&ks).args(["--ks-pass", "pass:android", "--out"]).arg(&apk).arg(out.join("aligned.apk")), "apksigner failed");
+    println!("Done: dist\\anarchia.apk ({} MB)", std::fs::metadata(&apk).map_or(0, |m| m.len() / 1_000_000));
+}
+
 fn models() {
     let r = root();
     let app = r.join("dist").join(exe("anarchia"));
@@ -90,6 +159,7 @@ fn main() {
         Some("models") => models(),
         Some("deb") => deb(true),
         Some("vm") => vm(),
-        Some(x) => fail(&format!("unknown command {x}: use test | dist | debug | models | deb | vm")),
+        Some("apk") => apk(std::env::args().nth(2).as_deref() == Some("--x86_64")),
+        Some(x) => fail(&format!("unknown command {x}: use test | dist | debug | models | deb | vm | apk")),
     }
 }

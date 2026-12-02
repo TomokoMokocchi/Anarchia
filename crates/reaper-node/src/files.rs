@@ -190,12 +190,27 @@ impl Inner {
         };
         self.files.progress.lock().unwrap().insert(offer.id, (rx.next_index() * CHUNK as u64, offer.size));
 
-        let (onion, tag) = self.dial_info(from).ok_or(NodeError::NoSuchContact)?;
-        let io = timeout(DIAL_TIMEOUT, self.transport.connect(&onion)).await.map_err(|_| NodeError::other("timed out"))??;
-        let (conn, mut rd) = self.new_conn(io);
-        if !self.send_wire(&conn, &Wire::Fetch { tag, id: offer.id, start_chunk: rx.next_index() }).await { return Err(NodeError::other("connection lost")); }
-        while !rx.is_complete() {
+        let (_, tag) = self.dial_info(from).ok_or(NodeError::NoSuchContact)?;
+        // The file is on the device that sent it: try each of their devices until one has it.
+        let targets = self.dial_targets(from);
+        let mut picked = None;
+        let mut last_err = NodeError::other("timed out");
+        for (k, onion) in targets.iter().enumerate() {
+            let last = k + 1 == targets.len();
+            let Ok(Ok(io)) = timeout(DIAL_TIMEOUT, self.transport.connect(onion)).await else { continue };
+            let (conn, mut rd) = self.new_conn(io);
+            if !self.send_wire(&conn, &Wire::Fetch { tag, id: offer.id, start_chunk: rx.next_index() }).await { last_err = NodeError::other("connection lost"); continue; }
+            if rx.is_complete() { picked = Some((conn, rd, None)); break; }
             match timeout(IO_TIMEOUT * 2, read_wire(&mut rd)).await {
+                Ok(Ok(Some(w @ Wire::Chunk { .. }))) => { picked = Some((conn, rd, Some(w))); break; }
+                Ok(Ok(Some(Wire::FileGone { id }))) if id == offer.id && last => { self.mark_remote_gone(from, offer.id); return Ok(()); }
+                _ => { last_err = NodeError::other("download interrupted"); continue; }
+            }
+        }
+        let Some((_conn, mut rd, mut first)) = picked else { return Err(last_err) };
+        while !rx.is_complete() {
+            let next = match first.take() { Some(w) => Ok(Ok(Some(w))), None => timeout(IO_TIMEOUT * 2, read_wire(&mut rd)).await };
+            match next {
                 Ok(Ok(Some(Wire::Chunk { id, index, data }))) if id == offer.id => {
                     let rate = self.st().ext6.down_kbps;
                     self.limits.down.take(data.len(), rate).await;

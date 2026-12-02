@@ -129,6 +129,10 @@ pub enum Packet {
     Bye,
     /// A member's profile card (name font/colour, status text, banner), signed by them.
     Card(MemberCard),
+    /// "I joined": a comment on the host's bulletin with my signed member entry (how to reach me
+    /// over Tor) and my member file's link if I keep one. Members read these too, so newcomers are
+    /// found without the host and without anyone passing them on.
+    Joined { ticket: MemberTicket, link: Option<MailboxLink> },
 }
 /// Messages a full thread's member hands out as a read-only preview.
 pub const PEEK_MSGS: usize = 30;
@@ -534,7 +538,8 @@ pub fn accept_meta(cur: &ServerMeta, new: &ServerMeta) -> bool {
 impl MemberTicket {
     fn signing_bytes(&self) -> Vec<u8> { postcard::to_allocvec(&(&self.server, &self.member, self.joined_at, self.seq, self.left)).unwrap() }
     pub fn verify(&self) -> Result<()> {
-        if self.member.name.chars().count() > 64 || self.member.onion.len() > 100 { return Err(Error::FriendString("bad member entry")); }
+        // `onion`: every device's address, space-separated (one account on up to 8 devices).
+        if self.member.name.chars().count() > 64 || self.member.onion.len() > 600 { return Err(Error::FriendString("bad member entry")); }
         self.member.id.verify(&self.signing_bytes(), &self.sig)
     }
 }

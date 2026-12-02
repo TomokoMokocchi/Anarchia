@@ -42,6 +42,33 @@ pub fn trusted_embed(page_url: &str) -> Option<(&'static str, String)> {
             let id = seg(0).filter(|i| id_ok(i) && i != "e")?;
             Some(("Streamable", format!("https://streamable.com/e/{id}?autoplay=1")))
         }
+        "x.com" | "twitter.com" | "mobile.twitter.com" | "fxtwitter.com" | "vxtwitter.com" => {
+            // /<user>/status/<id>
+            let id = (seg(1).as_deref() == Some("status")).then(|| seg(2)).flatten().filter(|i| i.chars().all(|c| c.is_ascii_digit()) && i.len() <= 25)?;
+            Some(("X", format!("https://platform.twitter.com/embed/Tweet.html?id={id}&theme=dark&dnt=true")))
+        }
+        "instagram.com" => {
+            let kind = seg(0)?;
+            let kind = match kind.as_str() { "p" => "p", "reel" | "reels" => "reel", "tv" => "tv", _ => return None };
+            let code = seg(1).filter(|i| id_ok(i))?;
+            Some(("Instagram", format!("https://www.instagram.com/{kind}/{code}/embed/")))
+        }
+        "tiktok.com" => {
+            // /@user/video/<id>
+            let id = (seg(1).as_deref() == Some("video")).then(|| seg(2)).flatten().filter(|i| i.chars().all(|c| c.is_ascii_digit()) && i.len() <= 25)?;
+            Some(("TikTok", format!("https://www.tiktok.com/embed/v2/{id}")))
+        }
+        "facebook.com" | "fb.watch" => {
+            let video = host == "fb.watch" || path.contains("/videos/") || path.starts_with("watch") || path.starts_with("reel/");
+            if !video { return None; }
+            let href: String = page_url.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+            Some(("Facebook", format!("https://www.facebook.com/plugins/video.php?href={href}&show_text=false&autoplay=true")))
+        }
+        "reddit.com" | "old.reddit.com" | "new.reddit.com" => {
+            // /r/<sub>/comments/<id>/...
+            let (sub, id) = match (seg(0), seg(1), seg(2), seg(3)) { (Some(r), Some(sub), Some(c), Some(id)) if r == "r" && c == "comments" && id_ok(&sub) && id_ok(&id) => (sub, id), _ => return None };
+            Some(("Reddit", format!("https://embed.reddit.com/r/{sub}/comments/{id}/?embed=true&theme=dark")))
+        }
         "twitch.tv" | "clips.twitch.tv" => {
             let p = "parent=anarchia.player";
             if host == "clips.twitch.tv" { return seg(0).filter(|i| id_ok(i)).map(|c| ("Twitch", format!("https://clips.twitch.tv/embed?clip={c}&{p}"))); }
@@ -59,9 +86,83 @@ pub fn trusted_embed(page_url: &str) -> Option<(&'static str, String)> {
 /// Hosts the player page may load (everything else opens in the real browser).
 fn allowed(url: &str) -> bool {
     let host = url.split("://").nth(1).unwrap_or("").split(['/', '?', '#', ':']).next().unwrap_or("").to_ascii_lowercase();
-    ["anarchia.player", "youtube-nocookie.com", "youtube.com", "googlevideo.com", "ytimg.com", "google.com", "gstatic.com", "doubleclick.net", "vimeo.com", "vimeocdn.com",
-     "dailymotion.com", "dmcdn.net", "streamable.com", "twitch.tv", "ttvnw.net", "jtvnw.net"]
+    ["anarchia.player", "localhost", "youtube-nocookie.com", "youtube.com", "googlevideo.com", "ytimg.com", "google.com", "gstatic.com", "doubleclick.net", "vimeo.com", "vimeocdn.com",
+     "dailymotion.com", "dmcdn.net", "streamable.com", "twitch.tv", "ttvnw.net", "jtvnw.net",
+     "twitter.com", "x.com", "twimg.com", "instagram.com", "cdninstagram.com", "facebook.com", "facebook.net", "fbcdn.net",
+     "tiktok.com", "tiktokcdn.com", "tiktokcdn-us.com", "tiktokv.com", "ttwstatic.com", "byteimg.com", "ibyteimg.com",
+     "reddit.com", "redditmedia.com", "redditstatic.com", "redd.it"]
         .iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
+/// Portrait players (posts, reels, short videos) get a taller box.
+pub fn tall_site(site: &str) -> bool { matches!(site, "X" | "Instagram" | "TikTok" | "Reddit") }
+
+/// What the embedded player shows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Content {
+    /// A site's own player page (iframe).
+    Embed(String),
+    /// A direct video/audio link (the system's web view decodes it: mp4, webm, mp3, ...).
+    Remote { url: String, audio: bool },
+    /// A file on this computer (an attachment), served to the player with seeking.
+    File { path: std::path::PathBuf, audio: bool },
+}
+
+/// Audio files the player handles (by extension), and the type to serve them as.
+pub fn media_mime(name: &str) -> Option<(&'static str, bool)> {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "mp4" | "m4v" => ("video/mp4", false), "webm" => ("video/webm", false), "mov" => ("video/quicktime", false), "mkv" => ("video/x-matroska", false), "ogv" => ("video/ogg", false),
+        "mp3" => ("audio/mpeg", true), "m4a" | "aac" => ("audio/mp4", true), "ogg" | "oga" | "opus" => ("audio/ogg", true), "wav" => ("audio/wav", true), "flac" => ("audio/flac", true),
+        _ => return None,
+    })
+}
+
+fn esc(s: &str) -> String { s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;") }
+
+/// The player page for a direct video/audio source.
+fn media_page(src: &str, audio: bool) -> String {
+    let src = esc(src);
+    if audio {
+        format!(r#"<!doctype html><html><head><meta charset="utf-8"><style>html,body{{margin:0;height:100%;background:#2b2d31;overflow:hidden;display:flex;align-items:center}}audio{{width:100%}}</style></head>
+<body><audio src="{src}" controls autoplay></audio></body></html>"#)
+    } else {
+        format!(r#"<!doctype html><html><head><meta charset="utf-8"><style>html,body{{margin:0;height:100%;background:#000;overflow:hidden}}video{{width:100%;height:100%;background:#000}}</style></head>
+<body><video src="{src}" controls autoplay playsinline></video></body></html>"#)
+    }
+}
+
+/// Files the player may read, by number (only what was opened in the player).
+static FILES: std::sync::Mutex<Vec<(u64, std::path::PathBuf)>> = std::sync::Mutex::new(Vec::new());
+static FILE_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+fn share_file(p: &std::path::Path) -> u64 {
+    let n = FILE_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut f = FILES.lock().unwrap();
+    if f.len() > 16 { f.remove(0); }
+    f.push((n, p.to_path_buf()));
+    n
+}
+/// A served file: (status, headers, body). Range requests get one chunk at a time (seeking).
+fn file_response(n: u64, range: Option<&str>) -> (u16, Vec<(&'static str, String)>, Vec<u8>) {
+    use std::io::{Read, Seek, SeekFrom};
+    const CHUNK: u64 = 4 * 1024 * 1024;
+    let Some(path) = FILES.lock().unwrap().iter().find(|(k, _)| *k == n).map(|(_, p)| p.clone()) else { return (404, vec![], vec![]) };
+    let Ok(mut f) = std::fs::File::open(&path) else { return (404, vec![], vec![]) };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mime = media_mime(&path.to_string_lossy()).map(|m| m.0).unwrap_or("application/octet-stream");
+    let (start, want_end) = range.and_then(|r| r.trim().strip_prefix("bytes=")).and_then(|r| r.split(',').next()).and_then(|r| {
+        let (a, b) = r.split_once('-')?;
+        let a: u64 = a.trim().parse().ok()?;
+        Some((a, b.trim().parse::<u64>().ok()))
+    }).unwrap_or((0, None));
+    if len > 0 && start >= len { return (416, vec![("Content-Range", format!("bytes */{len}"))], vec![]); }
+    let end = want_end.unwrap_or(len.saturating_sub(1)).min(len.saturating_sub(1)).min(start + CHUNK - 1);
+    let mut buf = vec![0u8; (end + 1).saturating_sub(start) as usize];
+    if f.seek(SeekFrom::Start(start)).is_err() || f.read_exact(&mut buf).is_err() { return (500, vec![], vec![]); }
+    let partial = range.is_some() || end + 1 < len;
+    let mut h = vec![("Content-Type", mime.to_string()), ("Accept-Ranges", "bytes".to_string()), ("Cache-Control", "no-store".to_string())];
+    if partial { h.push(("Content-Range", format!("bytes {start}-{end}/{len}"))); }
+    (if partial { 206 } else { 200 }, h, buf)
 }
 
 fn page(embed: &str) -> String {
@@ -71,6 +172,102 @@ fn page(embed: &str) -> String {
 <body><iframe src="{src}" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe></body></html>"#)
 }
 
+/// Serves player pages on http://localhost:<port>/p/<n> (started on first use, one thread).
+fn local_page(html: String) -> Result<String, String> {
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::{Mutex, OnceLock};
+    static PAGES: OnceLock<(u16, Mutex<HashMap<u64, String>>)> = OnceLock::new();
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let srv = match PAGES.get() {
+        Some(s) => s,
+        None => {
+            let l = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("player page server: {e}"))?;
+            let port = l.local_addr().map_err(|e| e.to_string())?.port();
+            let _ = PAGES.set((port, Mutex::new(HashMap::new())));
+            std::thread::Builder::new().name("player-pages".into()).spawn(move || {
+                for c in l.incoming().flatten() {
+                    let mut line = String::new();
+                    let mut rd = BufReader::new(&c);
+                    if rd.read_line(&mut line).is_err() { continue; }
+                    // The headers (only Range matters).
+                    let mut range = None;
+                    loop {
+                        let mut h = String::new();
+                        if rd.read_line(&mut h).map_or(true, |n| n == 0) || h.trim().is_empty() { break; }
+                        if let Some((k, v)) = h.split_once(':') { if k.trim().eq_ignore_ascii_case("range") { range = Some(v.trim().to_string()); } }
+                    }
+                    let target = line.split_whitespace().nth(1).unwrap_or("").to_string();
+                    if let Some(fnum) = target.strip_prefix("/f/").and_then(|x| x.parse::<u64>().ok()) {
+                        let (code, headers, body) = file_response(fnum, range.as_deref());
+                        let mut c = &c;
+                        let mut head = format!("HTTP/1.1 {code} {}\r\nContent-Length: {}\r\nConnection: close\r\n", if code < 300 { "OK" } else { "Error" }, body.len());
+                        for (k, v) in headers { head.push_str(&format!("{k}: {v}\r\n")); }
+                        head.push_str("\r\n");
+                        let _ = c.write_all(head.as_bytes()).and_then(|_| c.write_all(&body));
+                        continue;
+                    }
+                    let n: Option<u64> = target.strip_prefix("/p/").and_then(|x| x.parse().ok());
+                    let body = n.and_then(|n| PAGES.get().and_then(|s| s.1.lock().unwrap().get(&n).cloned()));
+                    let mut c = &c;
+                    let crlf = "\r\n";
+                    let _ = match body {
+                        Some(b) => write!(c, "HTTP/1.1 200 OK{crlf}Content-Type: text/html; charset=utf-8{crlf}Content-Length: {}{crlf}Cache-Control: no-store{crlf}Connection: close{crlf}{crlf}{}", b.len(), b),
+                        None => write!(c, "HTTP/1.1 404 Not Found{crlf}Content-Length: 0{crlf}Connection: close{crlf}{crlf}"),
+                    };
+                }
+            }).map_err(|e| e.to_string())?;
+            PAGES.get().unwrap()
+        }
+    };
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut m = srv.1.lock().unwrap();
+    if m.len() > 32 { m.clear(); }
+    m.insert(n, html);
+    Ok(format!("http://localhost:{}/p/{n}", srv.0))
+}
+/// Where the player reads a shared file: `/f/<n>` on the same origin as its page.
+fn file_url(n: u64) -> String { format!("/f/{n}") }
+
+
+#[cfg(target_os = "android")]
+pub use self::android_stub::*;
+#[cfg(target_os = "android")]
+mod android_stub {
+    use eframe::egui;
+    const NOT_YET: &str = "The built-in browser isn't on Android yet.";
+    pub struct SignInView { pub url: String }
+    impl SignInView {
+        pub fn new<W>(_w: &W, _url: &str, _data: &std::path::Path) -> Result<SignInView, String> { Err(NOT_YET.into()) }
+        pub fn load(&self, _url: &str) {}
+        pub fn place(&self, _r: egui::Rect, _ppp: f32) {}
+    }
+    /// Phones: the player opens in Anarchia's own web window (full screen, "Close" / back to leave),
+    /// with the page from the local page server (a real origin, so YouTube's embeds play).
+    pub struct WebPlayer { pub key: crate::FsKey, opened: std::time::Instant }
+    impl WebPlayer {
+        pub fn new<W>(_w: &W, key: crate::FsKey, content: super::Content, _ctx: egui::Context) -> Result<WebPlayer, String> {
+            let html = match &content {
+                super::Content::Embed(u) => super::page(&u.replace("parent=anarchia.player", "parent=localhost")),
+                super::Content::Remote { url, audio } => super::media_page(url, *audio),
+                super::Content::File { path, audio } => super::media_page(&super::file_url(super::share_file(path)), *audio),
+            };
+            let url = super::local_page(html)?;
+            crate::platform::open_web(&url);
+            Ok(WebPlayer { key, opened: std::time::Instant::now() })
+        }
+        pub fn place(&mut self, _rect: Option<egui::Rect>, _ppp: f32) {}
+        /// Still on screen (the user hasn't closed the window). The first moments count as open:
+        /// Android shows it a little later.
+        pub fn is_open(&self) -> bool { self.opened.elapsed() < std::time::Duration::from_secs(3) || crate::platform::web_open() }
+    }
+    impl Drop for WebPlayer { fn drop(&mut self) { crate::platform::close_sign_in(); } }
+}
+#[cfg(not(target_os = "android"))]
+pub use self::web::*;
+#[cfg(not(target_os = "android"))]
+mod web {
+use super::*;
 /// A small browser inside Anarchia for cloud sign-in (the VM has no other browser). The provider's
 /// redirect back to 127.0.0.1 then reaches Anarchia's own listener on this same machine.
 pub struct SignInView { view: wry::WebView, pub url: String, _ctx: Box<wry::WebContext> }
@@ -111,19 +308,42 @@ impl SignInView {
 pub struct WebPlayer { view: wry::WebView, pub key: crate::FsKey, shown: bool }
 
 impl WebPlayer {
-    pub fn new(window: &impl wry::raw_window_handle::HasWindowHandle, key: crate::FsKey, embed_url: String, ctx: egui::Context) -> Result<WebPlayer, String> {
-        let html = page(&embed_url);
+    pub fn new(window: &impl wry::raw_window_handle::HasWindowHandle, key: crate::FsKey, content: Content, ctx: egui::Context) -> Result<WebPlayer, String> {
+        // Not Windows: the page comes from a small server on localhost (YouTube refuses embeds on a
+        // page without a real http(s) origin: "Error 153"), and Twitch needs that host as `parent`.
+        // The player's own site may load too (players from any site that declares one).
+        let host_of = |u: &str| u.split("://").nth(1).unwrap_or("").split(['/', '?', '#', ':']).next().unwrap_or("").to_ascii_lowercase();
+        let site_domain = |u: &str| { let h = host_of(u); let parts: Vec<&str> = h.split('.').collect(); if parts.len() >= 2 { parts[parts.len() - 2..].join(".") } else { h } };
+        let (html, extra) = match &content {
+            Content::Embed(u) => {
+                let u = if cfg!(windows) { u.clone() } else { u.replace("parent=anarchia.player", "parent=localhost") };
+                (page(&u), Some(site_domain(&u)))
+            }
+            Content::Remote { url, audio } => (media_page(url, *audio), Some(site_domain(url))),
+            Content::File { path, audio } => (media_page(&file_url(share_file(path)), *audio), None),
+        };
+        let start = if cfg!(windows) { "https://anarchia.player/".to_string() } else { local_page(html.clone())? };
         let (ctx2, ctx3) = (ctx.clone(), ctx.clone());
         let builder = wry::WebViewBuilder::new()
-            .with_custom_protocol("anarchia".into(), move |_id, _req| {
+            .with_custom_protocol("anarchia".into(), move |_id, req| {
+                // Windows: https://anarchia.player/ is the page, /f/<n> a shared file.
+                if let Some(n) = req.uri().path().strip_prefix("/f/").and_then(|x| x.parse::<u64>().ok()) {
+                    let range = req.headers().get("range").and_then(|v| v.to_str().ok()).map(String::from);
+                    let (code, headers, body) = file_response(n, range.as_deref());
+                    let mut b = wry::http::Response::builder().status(code);
+                    for (k, v) in headers { b = b.header(k, v); }
+                    return b.body(Cow::Owned(body)).unwrap();
+                }
                 wry::http::Response::builder().header("Content-Type", "text/html; charset=utf-8").body(Cow::Owned(html.clone().into_bytes())).unwrap()
             })
-            .with_url(if cfg!(windows) { "https://anarchia.player/" } else { "anarchia://player/" })
+            .with_url(&start)
             .with_autoplay(true)
             .with_bounds(wry::Rect { position: wry::dpi::LogicalPosition::new(0, 0).into(), size: wry::dpi::LogicalSize::new(1, 1).into() })
             .with_visible(false)
             .with_navigation_handler(move |url| {
-                if allowed(&url) || url.starts_with("anarchia:") || url.starts_with("about:") || url.starts_with("data:") { return true; }
+                let h = url.split("://").nth(1).unwrap_or("").split(['/', '?', '#', ':']).next().unwrap_or("").to_ascii_lowercase();
+                let own = extra.as_ref().map_or(false, |d| !d.is_empty() && (h == *d || h.ends_with(&format!(".{d}"))));
+                if own || allowed(&url) || url.starts_with("anarchia:") || url.starts_with("about:") || url.starts_with("data:") || url.starts_with("blob:") { return true; }
                 ctx2.open_url(egui::OpenUrl::new_tab(&url));
                 false
             })
@@ -158,8 +378,16 @@ mod tests {
         assert!(trusted_embed("https://www.youtube.com/shorts/dQw4w9WgXcQ").is_some());
         assert_eq!(trusted_embed("https://vimeo.com/76979871").unwrap().1, "https://player.vimeo.com/video/76979871?autoplay=1");
         assert!(trusted_embed("https://www.twitch.tv/somechannel").unwrap().1.contains("parent=anarchia.player"));
+        assert_eq!(trusted_embed("https://x.com/someone/status/1234567890123").unwrap().0, "X");
+        assert!(trusted_embed("https://www.instagram.com/reel/AbC_123/").unwrap().1.ends_with("/reel/AbC_123/embed/"));
+        assert!(trusted_embed("https://www.tiktok.com/@user/video/7300000000000000000").unwrap().1.contains("/embed/v2/7300000000000000000"));
+        assert!(trusted_embed("https://www.reddit.com/r/rust/comments/abc123/title/").is_some());
+        assert!(trusted_embed("https://x.com/someone").is_none());
+        assert_eq!(super::media_mime("song.MP3"), Some(("audio/mpeg", true)));
         assert!(trusted_embed("https://evil.example/watch?v=dQw4w9WgXcQ").is_none());
         assert!(trusted_embed("https://youtube.com.evil.example/watch?v=dQw4w9WgXcQ").is_none());
         assert!(trusted_embed("https://www.youtube.com/watch?v=bad\"quote").is_none());
     }
+}
+
 }

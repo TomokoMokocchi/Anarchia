@@ -427,6 +427,8 @@ impl State {
 #[derive(Clone, Debug)]
 pub struct ContactView {
     pub id: PublicId,
+    /// The conversation was deleted and nothing new has happened with them since: not in the DM list.
+    pub hidden: bool,
     pub name: String,
     pub tag: String,
     pub bio: String,
@@ -502,7 +504,7 @@ pub enum VaultError {
 
 pub struct Vault { path: PathBuf, salt: [u8; 16], key: [u8; 32], destroyed: bool }
 
-fn derive(pass: &str, salt: &[u8]) -> [u8; 32] {
+pub(crate) fn derive(pass: &str, salt: &[u8]) -> [u8; 32] {
     // 64 MiB, 3 passes: ~0.3 s on a laptop, paid once per unlock (not per save).
     let params = Params::new(64 * 1024, 3, 1, Some(32)).expect("argon2 params");
     let mut k = [0u8; 32];

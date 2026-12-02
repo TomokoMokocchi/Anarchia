@@ -140,15 +140,26 @@ impl Inner {
             if member.onion.is_empty() { return Err(NodeError::other("the poster's address isn't known yet")); }
             let me = self.identity.public();
             let proof = { let st = self.st(); st.servers.iter().find(|s| s.file.id() == id).map(|s| s.file.proof(&me)) }.ok_or(NodeError::other("no such server"))?;
-            let io = timeout(DIAL_TIMEOUT, self.transport.connect(&member.onion)).await.map_err(|_| NodeError::other("the poster is offline"))??;
-            let (conn, mut rd) = self.new_conn(io);
             let req = { let st = self.st(); st.servers.iter().find(|s| s.file.id() == id).map(|s| s.file.seal(&Packet::FileReq { att: a.id, start: 0 })) }.ok_or(NodeError::other("no such server"))?;
-            if !self.send_wire(&conn, &Wire::ServerHi { server: id, from: me, proof }).await || !self.send_wire(&conn, &Wire::ServerFrame(req)).await { return Err(NodeError::other("the poster is offline")); }
+            // Their entry lists all their devices; the file is on the one that posted it: try each.
+            let mut picked = None;
+            for onion in member.onion.split_whitespace() {
+                let Ok(Ok(io)) = timeout(DIAL_TIMEOUT, self.transport.connect(onion)).await else { continue };
+                let (conn, mut rd) = self.new_conn(io);
+                if !self.send_wire(&conn, &Wire::ServerHi { server: id, from: me, proof }).await || !self.send_wire(&conn, &Wire::ServerFrame(req.clone())).await { continue; }
+                let Ok(Ok(Some(Wire::ServerFrame(f)))) = timeout(IO_TIMEOUT * 2, read_wire(&mut rd)).await else { continue };
+                let gone = { let st = self.st(); st.servers.iter().find(|s| s.file.id() == id).and_then(|s| s.file.open(&f).ok()) };
+                if matches!(gone, Some(Packet::FileGone { .. })) { continue; }
+                picked = Some((conn, rd, f));
+                break;
+            }
+            let Some((_conn, mut rd, first)) = picked else { return Err(NodeError::other("the poster is offline, or none of their devices has the file")) };
+            let mut first = Some(first);
             let part = PathBuf::from(format!("{}.part", target.display()));
             let mut out = std::fs::File::create(&part)?;
             let mut have = 0u64;
             while have < a.size {
-                let frame = match timeout(IO_TIMEOUT * 2, read_wire(&mut rd)).await { Ok(Ok(Some(Wire::ServerFrame(d)))) => d, _ => { let _ = std::fs::remove_file(&part); return Err(NodeError::other("download interrupted")); } };
+                let frame = match first.take() { Some(f) => f, None => match timeout(IO_TIMEOUT * 2, read_wire(&mut rd)).await { Ok(Ok(Some(Wire::ServerFrame(d)))) => d, _ => { let _ = std::fs::remove_file(&part); return Err(NodeError::other("download interrupted")); } } };
                 let pkt = { let st = self.st(); st.servers.iter().find(|s| s.file.id() == id).and_then(|s| s.file.open(&frame).ok()) };
                 match pkt {
                     Some(Packet::FileData { att, offset, data, .. }) if att == a.id && offset == have => {

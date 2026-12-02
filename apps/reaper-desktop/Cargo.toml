@@ -3,6 +3,10 @@ name = "reaper-desktop"
 version = "0.1.0"
 edition = "2021"
 
+[lib]
+name = "reaper_desktop"
+path = "src/lib.rs"
+
 [[bin]]
 name = "anarchia"
 path = "src/main.rs"
@@ -17,12 +21,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 eframe = { version = "0.27", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 image = { version = "0.25", default-features = false, features = ["gif", "png", "jpeg", "webp"] }
 cpal = "0.18"
-xcap = "0.9"
-rfd = "0.18"
-arboard = { version = "3", default-features = false, features = ["image-data"] }
-sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+postcard = { version = "1", features = ["alloc"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 tracing = "0.1"
 ar-reshaper = "1.5"
@@ -32,11 +33,27 @@ whatlang = "0.18"
 rqrr = "0.9"
 blake3 = "1"
 sys-locale = "0.3"
-wry = "0.58"
-nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 
 # The web view (embeds, in-app sign-in) runs on GTK on Linux: it has to be started and pumped.
+# Desktop only (no Android versions): screen capture, file dialogs, clipboard images, running
+# programs (game activity), the embedded browser, cameras.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+xcap = "0.9"
+rfd = "0.18"
+arboard = { version = "3", default-features = false, features = ["image-data"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+wry = "0.58"
+nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.27", default-features = false, features = ["glow", "default_fonts", "android-native-activity"] }
+winit = { version = "0.29", default-features = false, features = ["android-native-activity", "rwh_06"] }
+# The on-screen keyboard: Android's InputMethodManager, called through JNI.
+jni = "0.21"
+# Two TLS crypto backends end up linked (ring via the translator, aws-lc via Tor): pick one at start.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+ndk-context = "0.1"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = { version = "3", features = ["v2_40"] }
 gtk = "0.19"

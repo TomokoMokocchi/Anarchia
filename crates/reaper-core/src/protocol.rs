@@ -58,6 +58,28 @@ pub enum Payload {
     Edit { id: MsgId, body: String },
     /// My pronouns (empty = none).
     Pronouns(String),
+    /// The servers I let my friends see (empty = none, or I turned it off). Replaces the last list.
+    Servers(Vec<FriendServer>),
+    // ---- appended (multi-device) ----
+    /// My devices' Tor addresses (device number, onion), newest `ver` wins. Reach me through any.
+    Devices { ver: u64, devs: Vec<(u32, String)> },
+    /// Sent before a call invite or answer: this call is on my device at `onion` (media and call
+    /// signals go there, not to my other devices).
+    CallDevice { call_id: [u8; 16], onion: String },
+}
+
+/// A server a friend is in, as they chose to show it.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct FriendServer {
+    pub id: [u8; 16],
+    pub name: String,
+    /// Small icon (PNG/JPEG, at most 32 KB), if it has one.
+    pub icon: Option<Vec<u8>>,
+    pub members: u32,
+    pub community: bool,
+    /// How to join, if my friend allows joining from their list: a server invite (QR text or server
+    /// string). None = visible only ("ask them for an invite").
+    pub join: Option<String>,
 }
 
 /// Extra profile fields (v3). Sent in `Payload::Card` and kept per friend.
@@ -130,6 +152,11 @@ pub enum Wire {
     ServerHi { server: [u8; 16], from: crate::identity::PublicId, proof: [u8; 32] },
     /// Server packet sealed with the server key.
     ServerFrame(Vec<u8>),
+    // ---- appended (multi-device) ----
+    /// First frame from another device of the same account: `tag` comes from the account's sibling key.
+    SibHi { tag: [u8; 16], dev: u32 },
+    /// A message between devices of the same account, sealed with the sibling key.
+    SibFrame { seq: u64, data: Vec<u8> },
 }
 
 pub const MAX_FRAME: usize = 1 << 20;

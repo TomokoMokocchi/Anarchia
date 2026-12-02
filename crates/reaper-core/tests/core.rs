@@ -287,3 +287,40 @@ mod linkpreview_tests {
         assert!(p.validate().is_err());
     }
 }
+
+/// Multi-device: two devices of one account share a session but send on their own chains;
+/// every device of the friend opens frames from either, independently.
+#[test] fn per_device_chains() {
+    use reaper_core::session::{frame_counter, frame_device, DevChains};
+    let body = |p: Payload| match p { Payload::Text { body, .. } => body, _ => panic!() };
+    let (a0, b0, _, _) = pair();
+    // Alice's second device (number 7) and Bob's second device (number 9) start from copies.
+    let (mut a0, mut a7, mut b0, mut b9) = (a0.clone(), a0, b0.clone(), b0);
+    let (mut ca0, mut ca7, mut cb0, mut cb9) = (DevChains::default(), DevChains::default(), DevChains::default(), DevChains::default());
+    let f1 = a0.seal_as(&mut ca0, 0, &text("from a0"), usize::MAX).unwrap();
+    let f2 = a7.seal_as(&mut ca7, 7, &text("from a7"), usize::MAX).unwrap();
+    let f3 = a7.seal_as(&mut ca7, 7, &text("a7 again"), usize::MAX).unwrap();
+    assert_eq!((frame_device(&f1), frame_device(&f2)), (0, 7));
+    assert_eq!((frame_counter(&f1), frame_counter(&f2), frame_counter(&f3)), (Some(0), Some(0), Some(1)), "own counters per device");
+    // Both of Bob's devices open everything, each on its own.
+    for (s, c) in [(&mut b0, &mut cb0), (&mut b9, &mut cb9)] {
+        assert_eq!(body(s.open_any(c, &f2).unwrap()), "from a7");
+        assert_eq!(body(s.open_any(c, &f1).unwrap()), "from a0");
+        assert_eq!(body(s.open_any(c, &f3).unwrap()), "a7 again");
+        assert!(s.open_any(c, &f3).is_err(), "no replays");
+    }
+    // Bob's device 9 answers; both of Alice's devices read it.
+    let g = b9.seal_as(&mut cb9, 9, &text("hi from b9"), usize::MAX).unwrap();
+    assert_eq!(body(a0.open_any(&mut ca0, &g).unwrap()), "hi from b9");
+    assert_eq!(body(a7.open_any(&mut ca7, &g).unwrap()), "hi from b9");
+    // Alice's device 7 was away while Bob's device 0 sent 1500 messages to device 0: it still reads the next one.
+    for i in 0..1500 { let f = b0.seal_as(&mut cb0, 0, &text(&format!("m{i}")), usize::MAX).unwrap(); a0.open_any(&mut ca0, &f).unwrap(); }
+    let late = b0.seal_as(&mut cb0, 0, &text("are you there?"), usize::MAX).unwrap();
+    assert_eq!(body(a7.open_any(&mut ca7, &late).unwrap()), "are you there?");
+    // A frame claiming another device can't be forged or misread.
+    let mut forged = f2.clone(); forged[8] = 8;
+    assert!(b0.open_any(&mut cb0, &forged).is_err());
+    // Old devices' frames still open with the classic call.
+    let legacy = a0.seal(&text("classic")).unwrap();
+    assert_eq!(body(b0.open(&legacy).unwrap()), "classic");
+}

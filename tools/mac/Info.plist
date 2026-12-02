@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>Anarchia</string>
+    <key>CFBundleDisplayName</key><string>Anarchia</string>
+    <key>CFBundleIdentifier</key><string>org.anarchia.app</string>
+    <key>CFBundleExecutable</key><string>anarchia</string>
+    <key>CFBundleIconFile</key><string>Anarchia</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>VERSION</string>
+    <key>CFBundleShortVersionString</key><string>VERSION</string>
+    <key>LSMinimumSystemVersion</key><string>11.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>LSApplicationCategoryType</key><string>public.app-category.social-networking</string>
+    <!-- macOS shows these when Anarchia first uses the camera / microphone (calls, video). -->
+    <key>NSCameraUsageDescription</key><string>Anarchia uses your camera for video calls and for scanning friend QR codes.</string>
+    <key>NSMicrophoneUsageDescription</key><string>Anarchia uses your microphone for voice and video calls.</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <!-- Embedded players and sign-in pages are served from 127.0.0.1 inside the app. -->
+        <key>NSAllowsLocalNetworking</key><true/>
+    </dict>
+</dict>
+</plist>

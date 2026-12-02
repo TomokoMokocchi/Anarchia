@@ -217,7 +217,6 @@ async fn servers_join_sync_cap_and_ban() {
     let nodes: Vec<(Node, Events)> = (0..6).map(|i| start_cloud(&net, &cloud, dirs[i].path(), names[i], &format!("n{i}.onion"))).collect();
     let n = |i: usize| &nodes[i].0;
     for (x, _) in &nodes { x.transport_ready(); }
-    assert!(n(0).create_server("Club", None).is_err(), "hosting needs a cloud account");
     n(0).set_backup_store(Some(cloud.store("Own")));
     let sid = n(0).create_server("Club", Some(vec![1, 2, 3])).unwrap();
     let invite = n(0).export_server_string(sid, Some("srvpass"), true).unwrap();
@@ -504,7 +503,7 @@ async fn communities_threads_and_mailbox_pings() {
     n(&nodes, 2).send_server_message(sid, tc, "looks great").unwrap();
     wait_until("Bo got the reply live", || n(&nodes, 1).server_messages(sid, tc).iter().any(|m| m.body == "looks great")).await;
     // Bo started the thread: the reply is in his inbox.
-    assert!(n(&nodes, 1).inbox().iter().any(|x| x.snippet == "looks great" && !x.ping && !x.read), "reply in my thread goes to my inbox");
+    wait_until("reply in my thread goes to my inbox", || n(&nodes, 1).inbox().iter().any(|x| x.snippet == "looks great" && !x.ping && !x.read)).await;
 
     // Profile pictures reach members who aren't friends: the host's through the bulletin, Bo's
     // only P2P (Cy is connected to him in the thread).
@@ -1037,4 +1036,158 @@ async fn banned_members_old_threads_still_reach_everyone() {
     assert_eq!(late.import_server_qr(&code).await.unwrap(), sid);
     wait_until("a later joiner sees it from the bulletin", || late.threads(sid, forum).iter().any(|x| x.0.id == th)).await;
     for (x, _) in &nodes { x.shutdown(); }
+}
+
+/// Friends see my servers only when I turn it on, can join only when I allow it, and a server I
+/// hide disappears from their list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn friends_discover_and_join_servers() {
+    use reaper_node::Share;
+    let net = MemNet::new();
+    let cloud = MemCloud::new();
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes: Vec<(Node, Events)> = (0..2).map(|i| start_cloud(&net, &cloud, dirs[i].path(), ["Ann", "Ben"][i], &format!("ds{i}.onion"))).collect();
+    for (x, _) in &nodes { x.transport_ready(); }
+    nodes[0].0.set_backup_store(Some(cloud.store("Ann")));
+    let (a, b) = (nodes[0].0.clone(), nodes[1].0.clone());
+    friends(&a, &b).await;
+    let big = a.create_community("Big", None).unwrap();
+    let small = a.create_server("Small", None).unwrap();
+    wait_until("bulletin", || a.server_has_bulletin(big)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(b.discover_servers().is_empty(), "off by default");
+    a.set_servers_visible(true);
+    wait_until("Ben sees both servers", || b.discover_servers().len() == 2).await;
+    assert!(b.discover_servers().iter().all(|d| d.joinable_via.is_none()), "visible, but no joining yet");
+    assert!(b.join_friend_server(a.my_id(), big).await.is_err());
+    a.set_servers_joinable(true);
+    wait_until("joinable now", || b.discover_servers().iter().all(|d| d.joinable_via == Some(a.my_id()))).await;
+    a.set_server_share(small, Share::Off, Share::Default);
+    wait_until("Small is hidden", || b.discover_servers().len() == 1).await;
+    assert_eq!(b.join_friend_server(a.my_id(), big).await.unwrap(), big);
+    wait_until("Ann lists Ben", || a.servers().iter().find(|s| s.id == big).map_or(false, |s| s.members.iter().any(|(m, _)| m.id == b.my_id()))).await;
+    assert!(b.discover_servers().is_empty(), "servers I'm in aren't suggested");
+    a.set_servers_visible(false);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!b.servers().is_empty());
+    for (x, _) in &nodes { x.shutdown(); }
+}
+
+/// A permanent friend code works for several people, and still after the app restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn permanent_friend_codes_work() {
+    let net = MemNet::new();
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (a, _ea) = start(&net, dirs[0].path(), "Ann", "pc0.onion");
+    let (b, _eb) = start(&net, dirs[1].path(), "Ben", "pc1.onion");
+    let (c, _ec) = start(&net, dirs[2].path(), "Cat", "pc2.onion");
+    for x in [&a, &b, &c] { x.transport_ready(); }
+    let code = a.create_invite_full(None, 0, false, true, "my link").unwrap();
+    b.add_friend(&code, None).await.unwrap();
+    wait_until("Ben's request arrives", || a.contacts().iter().any(|x| x.id == b.my_id())).await;
+    // Ann restarts.
+    a.shutdown(); drop(_ea);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (a, _ea) = start(&net, dirs[0].path(), "Ann", "pc0.onion");
+    a.transport_ready();
+    assert!(a.invites().iter().any(|i| i.permanent), "the permanent code is still listed");
+    c.add_friend(&code, None).await.unwrap();
+    wait_until("Cat's request arrives", || a.contacts().iter().any(|x| x.id == c.my_id())).await;
+    for x in [&a, &b, &c] { x.shutdown(); }
+}
+
+/// "I joined" comments carry how to reach the newcomer over Tor; other members read them straight
+/// from the host's file (host away), and the host keeps one per member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn newcomers_found_through_the_hosts_comments() {
+    let net = MemNet::new();
+    let cloud = MemCloud::new();
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes: Vec<(Node, Events)> = (0..3).map(|i| start_cloud(&net, &cloud, dirs[i].path(), ["Host", "Amy", "Neo"][i], &format!("jc{i}.onion"))).collect();
+    for (x, _) in &nodes { x.transport_ready(); }
+    for (i, n) in ["Host", "Amy", "Neo"].iter().enumerate() { nodes[i].0.set_backup_store(Some(cloud.store(n))); }
+    let (h, a, n) = (nodes[0].0.clone(), nodes[1].0.clone(), nodes[2].0.clone());
+    let sid = h.create_community("Big", None).unwrap();
+    wait_until("bulletin", || h.server_has_bulletin(sid)).await;
+    let inv = h.export_server_string(sid, None, false).unwrap();
+    a.import_server_string(&inv, None).unwrap();
+    a.notice_granted(sid); // Amy picked the host's file once
+    wait_until("host lists Amy", || h.servers().iter().find(|s| s.id == sid).map_or(false, |s| s.members.iter().any(|(m, _)| m.id == a.my_id()))).await;
+    // The host goes away; Neo joins and leaves his "I joined" comment.
+    net.take_offline("jc0.onion");
+    net.take_offline("jc1.onion"); // nobody can reach Amy over P2P either: only the cloud is left
+    n.import_server_string(&inv, None).unwrap();
+    n.notice_granted(sid);
+    wait_until("Amy found Neo through the host's file", || a.servers().iter().find(|s| s.id == sid).map_or(false, |s| s.members.iter().any(|(m, _)| m.id == n.my_id()))).await;
+    // The host comes back: it keeps one comment per member (Neo's, Amy's), not more.
+    net.bring_back("jc0.onion"); net.bring_back("jc1.onion");
+    wait_until("host lists Neo", || h.servers().iter().find(|s| s.id == sid).map_or(false, |s| s.members.iter().any(|(m, _)| m.id == n.my_id()))).await;
+    n.notice_granted(sid); // posted again (e.g. a new address)
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let left = cloud.comments_on_file(&h.server_bulletin_locator(sid).unwrap());
+    assert!(left <= 2, "one comment per member: {left}");
+    for (x, _) in &nodes { x.shutdown(); }
+}
+
+/// Deleting a conversation removes my copy and takes it out of the DM list; it stays out (even when
+/// I friend someone else) until there's a new message with that person.
+#[tokio::test]
+async fn deleted_conversation_stays_hidden_until_a_new_message() {
+    let net = MemNet::new();
+    let (da, db, dc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, _ea) = start(&net, da.path(), "Ann", "dha.onion");
+    let (b, _eb) = start(&net, db.path(), "Bob", "dhb.onion");
+    let (c, _ec) = start(&net, dc.path(), "Cat", "dhc.onion");
+    friends(&a, &b).await;
+    let bid = b.my_id();
+    b.send_text(a.my_id(), "hello", None).await.unwrap();
+    wait_until("message", || a.messages(bid).len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    a.delete_conversation(bid).await;
+    let hidden = |n: &Node| n.contacts().iter().find(|x| x.id == bid).map(|x| x.hidden);
+    assert_eq!(a.messages(bid).len(), 0, "messages deleted");
+    assert_eq!(hidden(&a), Some(true), "out of the DM list, still a friend");
+    // Friending someone else doesn't bring it back.
+    friends(&a, &c).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(hidden(&a), Some(true), "still hidden after another friendship");
+    // A new message does.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    b.send_text(a.my_id(), "you there?", None).await.unwrap();
+    wait_until("back in the list", || hidden(&a) == Some(false)).await;
+    a.shutdown(); b.shutdown(); c.shutdown();
+}
+
+/// A small server with no cloud anywhere: fully peer to peer. Changes reach a member who was offline
+/// through any other member, and members keep talking with the host gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn small_server_without_any_cloud() {
+    let net = MemNet::new();
+    let (d0, d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (own, _e0) = start(&net, d0.path(), "Own", "p2pown.onion");
+    let (b, _e1) = start(&net, d1.path(), "Ben", "p2pben.onion");
+    let (c, _e2) = start(&net, d2.path(), "Cid", "p2pcid.onion");
+    for n in [&own, &b, &c] { n.transport_ready(); }
+    assert!(!own.can_host_servers(), "no cloud linked");
+    let sid = own.create_server("Garage", None).expect("a small server needs no cloud");
+    let code = own.export_server_string(sid, None, false).unwrap();
+    b.import_server_string(&code, None).unwrap();
+    c.import_server_string(&code, None).unwrap();
+    wait_until("three members everywhere", || [&own, &b, &c].iter().all(|n| n.servers().iter().any(|s| s.id == sid && s.members.len() == 3))).await;
+    let ch = own.servers().into_iter().find(|s| s.id == sid).unwrap().channels[0].0.id;
+    let has = |n: &Node, t: &str| n.server_messages(sid, ch).iter().any(|m| m.body == t);
+    own.send_server_message(sid, ch, "welcome").unwrap();
+    wait_until("everyone has it", || has(&b, "welcome") && has(&c, "welcome")).await;
+    // Cid is away while the host renames the server, then the host goes away too.
+    net.take_offline("p2pcid.onion");
+    own.edit_server(sid, |m| m.name = "Garage Band".into()).unwrap();
+    wait_until("Ben has the new name", || b.servers().iter().any(|s| s.id == sid && s.name == "Garage Band")).await;
+    own.shutdown(); net.take_offline("p2pown.onion");
+    net.bring_back("p2pcid.onion");
+    wait_until("Cid gets the new name from Ben", || c.servers().iter().any(|s| s.id == sid && s.name == "Garage Band")).await;
+    b.send_server_message(sid, ch, "host is out, still here").unwrap();
+    wait_until("Cid gets Ben's post", || has(&c, "host is out, still here")).await;
+    c.send_server_message(sid, ch, "same").unwrap();
+    wait_until("Ben gets Cid's", || has(&b, "same")).await;
+    b.shutdown(); c.shutdown();
 }

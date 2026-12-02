@@ -42,10 +42,16 @@ pub trait BackupStore: Send + Sync {
     fn provider(&self) -> String;
     /// Create or overwrite `name`. Must keep the SAME file so an existing share link keeps working.
     async fn put(&self, name: &str, data: &[u8]) -> Result<(), BackupError>;
+    /// Like `put`, but stored as a plain-text file (Google Drive takes comments on those everywhere,
+    /// its website included). The bytes are the same; only the file's type differs.
+    async fn put_text(&self, name: &str, data: &[u8]) -> Result<(), BackupError> { self.put(name, data).await }
     /// Make `name` readable (read-only) by whoever holds the returned locator.
     async fn share(&self, name: &str) -> Result<Endpoint, BackupError>;
     /// Delete the file, which also kills its share link.
     async fn remove(&self, name: &str) -> Result<(), BackupError>;
+    /// Read my own file `name` back (None = there's no such file). Works on a new device signed in
+    /// to the same account (that's what account exports rely on).
+    async fn get(&self, _name: &str) -> Result<Option<Vec<u8>>, BackupError> { Err(BackupError::msg("this cloud can't read files back")) }
     /// Like `share`, but whoever has the link may also leave comments (Google Drive). Providers
     /// without comments just share read-only.
     async fn share_commentable(&self, name: &str) -> Result<Endpoint, BackupError> { self.share(name).await }
@@ -54,6 +60,9 @@ pub trait BackupStore: Send + Sync {
     async fn delete_comment(&self, _name: &str, _id: &str) -> Result<(), BackupError> { Ok(()) }
     /// Leave a comment on someone else's shared file.
     async fn comment_on(&self, _ep: &Endpoint, _text: &str) -> Result<(), BackupError> { Err(BackupError::msg("this cloud can't comment on files")) }
+    /// Comments on a file (mine or someone else's I was given access to) changed after `since`
+    /// (the provider's own time format; None = all): (id, text, modified). Sorted oldest first.
+    async fn comments_on(&self, _ep: &Endpoint, _since: Option<&str>) -> Result<Vec<(String, String, String)>, BackupError> { Ok(vec![]) }
 }
 
 /// Read side: fetch a friend's shared file. Has no write methods by design.
@@ -127,6 +136,26 @@ pub fn open_container(key: &[u8; 32], data: &[u8]) -> Option<Vec<Vec<u8>>> {
     postcard::from_bytes(pt.get(4..4 + n)?).ok()
 }
 
+// ---- "anything new for me?" without the vault (phones' background check) ----
+
+/// Key for the small "newest message" tag after a friend's entry. Derived one-way from the pair's
+/// backup key: it reveals a counter, never a message.
+pub fn notify_key(backup_key: &[u8; 32]) -> [u8; 32] { blake3::derive_key("anarchia 2026 backup entry notify", backup_key) }
+/// The tag written after an entry: the newest message counter, masked with a fresh nonce.
+pub fn entry_trailer(nkey: &[u8; 32], newest: u64) -> Vec<u8> {
+    let mut nonce = [0u8; 16];
+    OsRng.fill_bytes(&mut nonce);
+    let pad = u64::from_le_bytes(blake3::keyed_hash(nkey, &nonce).as_bytes()[..8].try_into().unwrap());
+    postcard::to_allocvec(&(nonce, newest ^ pad)).unwrap_or_default()
+}
+/// Read that tag from a whole entry (`(tag, inner)` then the trailer). None = an older app wrote it.
+pub fn read_trailer(nkey: &[u8; 32], entry: &[u8]) -> Option<u64> {
+    let (_, rest) = postcard::take_from_bytes::<([u8; 16], Vec<u8>)>(entry).ok()?;
+    let (nonce, masked): ([u8; 16], u64) = postcard::from_bytes(rest).ok()?;
+    let pad = u64::from_le_bytes(blake3::keyed_hash(nkey, &nonce).as_bytes()[..8].try_into().ok()?);
+    Some(masked ^ pad)
+}
+
 /// What a friend's endpoint looks like when they turn backups off.
 pub fn revoked() -> Endpoint { Endpoint { provider: String::new(), locator: String::new() } }
 pub fn is_revoked(e: &Endpoint) -> bool { e.provider.is_empty() || e.locator.is_empty() }
@@ -147,15 +176,26 @@ pub mod mem {
         pub fn store(self: &Arc<Self>, owner: &str) -> Arc<MemStore> { Arc::new(MemStore { cloud: self.clone(), owner: owner.into() }) }
         pub fn file_count(&self) -> usize { self.files.lock().unwrap().len() }
         pub fn all_bytes(&self) -> Vec<Vec<u8>> { self.files.lock().unwrap().values().cloned().collect() }
+        /// How many comments a shared file (by its link) has right now.
+        pub fn comments_on_file(&self, locator: &str) -> usize {
+            let Some(path) = self.shared.lock().unwrap().get(locator).cloned() else { return 0 };
+            self.comments.lock().unwrap().get(&path).map_or(0, |v| v.len())
+        }
     }
     #[async_trait]
     impl BackupStore for MemStore {
         fn provider(&self) -> String { "mem".into() }
         async fn put(&self, name: &str, data: &[u8]) -> Result<(), BackupError> {
+            // Same rule as the real providers (reaper-cloud): hex names only.
+            if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(BackupError::msg("bad backup name")); }
             if *self.cloud.broken.lock().unwrap() { return Err(BackupError::msg("cloud is down")); }
             *self.cloud.puts.lock().unwrap() += 1;
             self.cloud.files.lock().unwrap().insert(format!("{}/{name}", self.owner), data.to_vec());
             Ok(())
+        }
+        async fn get(&self, name: &str) -> Result<Option<Vec<u8>>, BackupError> {
+            if *self.cloud.broken.lock().unwrap() { return Err(BackupError::msg("cloud is down")); }
+            Ok(self.cloud.files.lock().unwrap().get(&format!("{}/{name}", self.owner)).cloned())
         }
         async fn share(&self, name: &str) -> Result<Endpoint, BackupError> {
             let link = format!("link-{}-{name}", self.owner);
@@ -173,6 +213,14 @@ pub mod mem {
         async fn delete_comment(&self, name: &str, id: &str) -> Result<(), BackupError> {
             if let Some(v) = self.cloud.comments.lock().unwrap().get_mut(&format!("{}/{name}", self.owner)) { v.retain(|c| c.0 != id); }
             Ok(())
+        }
+        async fn comments_on(&self, ep: &Endpoint, since: Option<&str>) -> Result<Vec<(String, String, String)>, BackupError> {
+            let Some(path) = self.cloud.shared.lock().unwrap().get(&ep.locator).cloned() else { return Ok(vec![]) };
+            // Ids are "c<n>" with a growing n: that's the "modified" time here.
+            let v: Vec<(String, String, String)> = self.cloud.comments.lock().unwrap().get(&path).cloned().unwrap_or_default().into_iter()
+                .map(|(id, t)| { let n: u64 = id.trim_start_matches('c').parse().unwrap_or(0); (id, t, format!("{n:020}")) })
+                .filter(|c| since.map_or(true, |s| c.2.as_str() > s)).collect();
+            Ok(v)
         }
         async fn comment_on(&self, ep: &Endpoint, text: &str) -> Result<(), BackupError> {
             if !self.cloud.commentable.lock().unwrap().contains(&ep.locator) { return Err(BackupError::msg("not commentable")); }

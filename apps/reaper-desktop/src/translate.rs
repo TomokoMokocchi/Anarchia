@@ -117,7 +117,12 @@ pub struct Translator {
     queued: Mutex<HashSet<u64>>,
 }
 
-fn bundled_dir() -> Option<PathBuf> { std::env::current_exe().ok()?.parent().map(|p| p.join("models")) }
+fn bundled_dir() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    // macOS: inside Anarchia.app the program is in Contents/MacOS and bundled files in Contents/Resources.
+    let mac = exe_dir.parent().map(|c| c.join("Resources").join("models")).filter(|p| cfg!(target_os = "macos") && p.is_dir());
+    Some(mac.unwrap_or_else(|| exe_dir.join("models")))
+}
 
 /// Model files for one direct pair, from the bundled folder or the downloaded one.
 fn find_model(dl: &PathBuf, src: &str, trg: &str) -> Option<fxtranslate::cache::ModelFiles> {

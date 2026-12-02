@@ -152,6 +152,8 @@ pub struct CloudStore {
     label: String,
     secret: Mutex<Secret>,
     on_update: OnUpdate,
+    /// Google Drive: files already moved into the Anarchia folder this run.
+    tidied: std::sync::atomic::AtomicBool,
 }
 
 impl CloudStore {
@@ -159,7 +161,7 @@ impl CloudStore {
     pub fn from_link(link: &CloudLink, keys: AppKeys, http: Arc<dyn Http>, on_update: OnUpdate) -> Option<Arc<CloudStore>> {
         let p = Provider::from_id(&link.provider)?;
         let secret: Secret = serde_json::from_slice(&link.secret).ok()?;
-        Some(Arc::new(CloudStore { p, keys, http, label: link.account_label.clone(), secret: Mutex::new(secret), on_update }))
+        Some(Arc::new(CloudStore { p, keys, http, label: link.account_label.clone(), secret: Mutex::new(secret), on_update, tidied: Default::default() }))
     }
     pub fn provider_kind(&self) -> Provider { self.p }
 
@@ -209,31 +211,94 @@ impl CloudStore {
     }
 
     fn file_id(&self, name: &str) -> Option<String> { self.secret.lock().unwrap().files.get(name).cloned() }
+    /// Google Drive: the id of my file `name`, looked up among this app's files if this device
+    /// doesn't know it yet (e.g. after importing an account), so the SAME file (and its share link)
+    /// keeps being used.
+    /// Google Drive: the "Anarchia" folder everything goes in (made once; the app only sees folders it made).
+    async fn gdrive_folder(&self) -> Option<String> {
+        const KEY: &str = "folder:Anarchia";
+        if let Some(id) = self.file_id(KEY) { return Some(id); }
+        let q = "name = 'Anarchia' and mimeType = 'application/vnd.google-apps.folder' and trashed = false";
+        let enc: String = q.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+        let url = format!("https://www.googleapis.com/drive/v3/files?q={enc}&fields=files(id)&spaces=drive");
+        let r = self.call(|| HttpRequest::new("GET", url.clone()), MAX_JSON).await.ok()?;
+        let found = if r.ok() { json_of(&r)["files"].as_array().and_then(|a| a.first()).and_then(|f| f["id"].as_str()).map(String::from) } else { None };
+        let id = match found {
+            Some(id) => id,
+            None => {
+                let body = json!({ "name": "Anarchia", "mimeType": "application/vnd.google-apps.folder" }).to_string();
+                let r = self.call(|| HttpRequest::new("POST", "https://www.googleapis.com/drive/v3/files?fields=id").header("Content-Type", "application/json").body(body.clone()), MAX_JSON).await.ok()?;
+                if !r.ok() { return None; }
+                json_of(&r)["id"].as_str()?.to_string()
+            }
+        };
+        self.secret.lock().unwrap().files.insert(KEY.into(), id.clone());
+        self.persist();
+        Some(id)
+    }
+    /// Google Drive, once per run: move Anarchia's files that are loose in My Drive into its folder
+    /// (links and comments follow the files, so nothing breaks).
+    async fn gdrive_tidy(&self) {
+        if self.tidied.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
+        let Some(folder) = self.gdrive_folder().await else { return };
+        let q = "'root' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'";
+        let enc: String = q.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+        let url = format!("https://www.googleapis.com/drive/v3/files?q={enc}&fields=files(id,name)&pageSize=1000&spaces=drive");
+        let Ok(r) = self.call(|| HttpRequest::new("GET", url.clone()), MAX_JSON).await else { return };
+        if !r.ok() { return; }
+        let files: Vec<String> = json_of(&r)["files"].as_array().map(|a| a.iter()
+            .filter(|f| f["name"].as_str().map_or(false, |n| n.ends_with(".bin")))
+            .filter_map(|f| f["id"].as_str().map(String::from)).collect()).unwrap_or_default();
+        for id in files {
+            let url = format!("https://www.googleapis.com/drive/v3/files/{id}?addParents={folder}&removeParents=root&fields=id");
+            let _ = self.call(|| HttpRequest::new("PATCH", url.clone()).header("Content-Type", "application/json").body(b"{}".to_vec()), MAX_JSON).await;
+        }
+    }
+    async fn gdrive_id(&self, name: &str) -> Result<Option<String>, BackupError> {
+        if let Some(id) = self.file_id(name) { return Ok(Some(id)); }
+        let q = format!("name = '{name}.bin' and trashed = false");
+        let enc: String = q.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+        let url = format!("https://www.googleapis.com/drive/v3/files?q={enc}&fields=files(id)&spaces=drive");
+        let r = self.call(|| HttpRequest::new("GET", url.clone()), MAX_JSON).await?;
+        if !r.ok() { return Err(fail("search", &r)); }
+        let Some(id) = json_of(&r)["files"].as_array().and_then(|a| a.first()).and_then(|f| f["id"].as_str()).map(String::from) else { return Ok(None) };
+        self.secret.lock().unwrap().files.insert(name.into(), id.clone());
+        self.persist();
+        Ok(Some(id))
+    }
 }
 
-fn checked(name: &str) -> Result<&str, BackupError> {
-    if !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_hexdigit()) { Ok(name) } else { Err(BackupError::msg("bad backup name")) }
-}
-
-#[async_trait]
-impl BackupStore for CloudStore {
-    fn provider(&self) -> String { self.p.id().into() }
-
-    async fn put(&self, name: &str, data: &[u8]) -> Result<(), BackupError> {
+impl CloudStore {
+    /// Create or overwrite `name` with this file type (Google Drive; the others ignore the type).
+    /// An existing Drive file switches to the type too (e.g. a bulletin that was binary becomes
+    /// plain text, so it takes comments everywhere).
+    async fn put_mime(&self, name: &str, data: &[u8], mime: &str) -> Result<(), BackupError> {
         let name = checked(name)?;
         match self.p {
             Provider::ICloud => self.ck_put(name, data).await,
             Provider::GoogleDrive => {
-                if let Some(id) = self.file_id(name) {
+                self.gdrive_tidy().await;
+                if let Some(id) = self.gdrive_id(name).await? {
                     let url = format!("https://www.googleapis.com/upload/drive/v3/files/{id}?uploadType=media");
-                    let r = self.call(|| HttpRequest::new("PATCH", url.clone()).header("Content-Type", "application/octet-stream").body(data.to_vec()), MAX_JSON).await?;
-                    if r.ok() { return Ok(()); }
+                    let r = self.call(|| HttpRequest::new("PATCH", url.clone()).header("Content-Type", mime).body(data.to_vec()), MAX_JSON).await?;
+                    if r.ok() {
+                        if mime != "application/octet-stream" {
+                            let meta = format!("https://www.googleapis.com/drive/v3/files/{id}?fields=id");
+                            let body = json!({ "mimeType": mime }).to_string();
+                            let _ = self.call(|| HttpRequest::new("PATCH", meta.clone()).header("Content-Type", "application/json").body(body.clone()), MAX_JSON).await;
+                        }
+                        return Ok(());
+                    }
                     if r.status != 404 { return Err(fail("upload", &r)); }
                     self.secret.lock().unwrap().files.remove(name); // deleted on the web: recreate
                 }
                 let boundary = format!("reaper{:016x}", rand::random::<u64>());
-                let meta = json!({ "name": format!("{name}.bin"), "mimeType": "application/octet-stream" }).to_string();
-                let mut body = format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta}\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n").into_bytes();
+                // In the Anarchia folder (My Drive's top level if it couldn't be made).
+                let meta = match self.gdrive_folder().await {
+                    Some(f) => json!({ "name": format!("{name}.bin"), "mimeType": mime, "parents": [f] }),
+                    None => json!({ "name": format!("{name}.bin"), "mimeType": mime }),
+                }.to_string();
+                let mut body = format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta}\r\n--{boundary}\r\nContent-Type: {mime}\r\n\r\n").into_bytes();
                 body.extend_from_slice(data);
                 body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
                 let r = self.call(|| HttpRequest::new("POST", "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id")
@@ -257,12 +322,26 @@ impl BackupStore for CloudStore {
             }
         }
     }
+}
+
+fn checked(name: &str) -> Result<&str, BackupError> {
+    if !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_hexdigit()) { Ok(name) } else { Err(BackupError::msg("bad backup name")) }
+}
+
+#[async_trait]
+impl BackupStore for CloudStore {
+    fn provider(&self) -> String { self.p.id().into() }
+
+    async fn put(&self, name: &str, data: &[u8]) -> Result<(), BackupError> { self.put_mime(name, data, "application/octet-stream").await }
+    async fn put_text(&self, name: &str, data: &[u8]) -> Result<(), BackupError> { self.put_mime(name, data, "text/plain").await }
 
     async fn share_commentable(&self, name: &str) -> Result<Endpoint, BackupError> {
         if self.p != Provider::GoogleDrive { return self.share(name).await; }
         let name = checked(name)?;
-        let id = self.file_id(name).ok_or_else(|| BackupError::msg("file not uploaded yet"))?;
+        // (A new device finds the file by name: the same file, the same link.)
+        let id = self.gdrive_id(name).await?.ok_or_else(|| BackupError::msg("file not uploaded yet"))?;
         let url = format!("https://www.googleapis.com/drive/v3/files/{id}/permissions?fields=id");
+        // "Anyone with the link can comment" (also upgrades a file shared read-only before).
         let body = json!({ "role": "commenter", "type": "anyone", "allowFileDiscovery": false }).to_string();
         let r = self.call(|| HttpRequest::new("POST", url.clone()).header("Content-Type", "application/json").body(body.clone()), MAX_JSON).await?;
         if !r.ok() { return Err(fail("share", &r)); }
@@ -284,6 +363,31 @@ impl BackupStore for CloudStore {
         let r = self.call(|| HttpRequest::new("DELETE", url.clone()), MAX_JSON).await?;
         if r.ok() || r.status == 404 { Ok(()) } else { Err(fail("delete comment", &r)) }
     }
+    async fn comments_on(&self, ep: &Endpoint, since: Option<&str>) -> Result<Vec<(String, String, String)>, BackupError> {
+        if self.p != Provider::GoogleDrive || ep.provider != Provider::GoogleDrive.id() { return Ok(vec![]); }
+        if !ep.locator.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { return Err(BackupError::msg("bad link")); }
+        let enc = |s: &str| -> String { s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect() };
+        let mut out = vec![];
+        let mut page: Option<String> = None;
+        // Only what changed since the last read: cheap even with thousands of comments.
+        for _ in 0..100 {
+            let mut url = format!("https://www.googleapis.com/drive/v3/files/{}/comments?fields=comments(id,content,modifiedTime,deleted),nextPageToken&pageSize=100", ep.locator);
+            if let Some(s) = since { url.push_str(&format!("&startModifiedTime={}", enc(s))); }
+            if let Some(p) = &page { url.push_str(&format!("&pageToken={}", enc(p))); }
+            let r = self.call(|| HttpRequest::new("GET", url.clone()), 4 * MAX_JSON).await?;
+            if !r.ok() { return Err(fail("read comments", &r)); }
+            let j = json_of(&r);
+            for c in j["comments"].as_array().cloned().unwrap_or_default() {
+                if c["deleted"].as_bool() == Some(true) { continue; }
+                if let (Some(id), Some(t), Some(m)) = (c["id"].as_str(), c["content"].as_str(), c["modifiedTime"].as_str()) { out.push((id.to_string(), t.to_string(), m.to_string())); }
+            }
+            page = j["nextPageToken"].as_str().map(String::from);
+            if page.is_none() { break; }
+        }
+        out.sort_by(|a, b| a.2.cmp(&b.2));
+        Ok(out)
+    }
+
     async fn comment_on(&self, ep: &Endpoint, text: &str) -> Result<(), BackupError> {
         if self.p != Provider::GoogleDrive || ep.provider != Provider::GoogleDrive.id() { return Err(BackupError::msg("comments need Google Drive on both sides")); }
         if !ep.locator.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { return Err(BackupError::msg("bad link")); }
@@ -325,6 +429,37 @@ impl BackupStore for CloudStore {
             }
         };
         Ok(Endpoint { provider: self.p.id().into(), locator })
+    }
+
+    async fn get(&self, name: &str) -> Result<Option<Vec<u8>>, BackupError> {
+        let name = checked(name)?;
+        const MAX: usize = 64 * 1024 * 1024;
+        let r = match self.p {
+            Provider::ICloud => return Err(BackupError::msg("iCloud can't read files back yet")),
+            Provider::GoogleDrive => {
+                // A new device doesn't know the file id yet: look it up among the files this app made.
+                let Some(id) = self.gdrive_id(name).await? else { return Ok(None) };
+                let url = format!("https://www.googleapis.com/drive/v3/files/{id}?alt=media");
+                self.call(|| HttpRequest::new("GET", url.clone()), MAX).await?
+            }
+            Provider::OneDrive => {
+                let url = format!("https://graph.microsoft.com/v1.0/me/drive/special/approot:/{name}.bin:/content");
+                let r = self.call(|| HttpRequest::new("GET", url.clone()), MAX).await?;
+                // OneDrive answers with a redirect to a pre-signed download link.
+                match (r.status, r.header("location").map(String::from)) {
+                    (300..=399, Some(loc)) if loc.starts_with("https://") => self.http.send(HttpRequest::new("GET", loc), MAX).await?,
+                    _ => r,
+                }
+            }
+            Provider::Dropbox => {
+                let arg = json!({ "path": format!("/{name}.bin") }).to_string();
+                let r = self.call(|| HttpRequest::new("POST", "https://content.dropboxapi.com/2/files/download").header("Dropbox-API-Arg", arg.clone()), MAX).await?;
+                if r.status == 409 && String::from_utf8_lossy(&r.body).contains("not_found") { return Ok(None); }
+                r
+            }
+        };
+        if r.status == 404 { return Ok(None); }
+        if r.ok() { Ok(Some(r.body)) } else { Err(fail("download", &r)) }
     }
 
     async fn remove(&self, name: &str) -> Result<(), BackupError> {
@@ -460,8 +595,16 @@ mod tests {
     async fn google_drive_create_then_overwrite_same_file_and_share() {
         let (http, saved) = (MockHttp::new(), Arc::new(Mutex::new(vec![])));
         let s = store(Provider::GoogleDrive, &http, &saved, now() + 3600);
+        http.on("GET", "https://www.googleapis.com/drive/v3/files?q=", 200, r#"{"files":[{"id":"FOLDER1"}]}"#); // the Anarchia folder
+        http.on("GET", "https://www.googleapis.com/drive/v3/files?q=", 200, r#"{"files":[{"id":"LOOSE1","name":"aaaa.bin"},{"id":"OTHER","name":"holiday.jpg"}]}"#); // loose in My Drive
+        http.on("PATCH", "https://www.googleapis.com/drive/v3/files/LOOSE1?addParents=FOLDER1&removeParents=root", 200, "{}");
+        http.on("GET", "https://www.googleapis.com/drive/v3/files?q=", 200, r#"{"files":[]}"#); // not there yet
         http.on("POST", "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart", 200, r#"{"id":"FILEid_123456"}"#);
         s.put(NAME, b"v1").await.unwrap();
+        let reqs = http.requests();
+        assert!(reqs.iter().any(|r| r.method == "PATCH" && r.url.contains("LOOSE1?addParents=FOLDER1")), "Anarchia's loose file moved into the folder");
+        assert!(!reqs.iter().any(|r| r.url.contains("OTHER")), "anything that isn't Anarchia's is left alone");
+        assert!(reqs.iter().any(|r| r.method == "POST" && String::from_utf8_lossy(&r.body).contains(r#""parents":["FOLDER1"]"#)), "new files go in the folder");
         http.on("PATCH", "https://www.googleapis.com/upload/drive/v3/files/FILEid_123456", 200, "{}");
         s.put(NAME, b"v2").await.unwrap();
         http.on("POST", "https://www.googleapis.com/drive/v3/files/FILEid_123456/permissions", 200, r#"{"id":"anyoneWithLink"}"#);
@@ -469,10 +612,27 @@ mod tests {
         assert_eq!((ep.provider.as_str(), ep.locator.as_str()), ("gdrive", "FILEid_123456"));
         let reqs = http.requests();
         assert!(reqs.iter().all(|r| r.headers.iter().any(|(k, v)| k == "Authorization" && v == "Bearer AT")));
-        assert!(String::from_utf8_lossy(&reqs[2].body).contains(r#""type":"anyone""#) && String::from_utf8_lossy(&reqs[2].body).contains(r#""role":"reader""#));
+        let perm = reqs.iter().find(|r| r.url.contains("/permissions")).unwrap();
+        assert!(String::from_utf8_lossy(&perm.body).contains(r#""type":"anyone""#) && String::from_utf8_lossy(&perm.body).contains(r#""role":"reader""#));
         assert!(saved.lock().unwrap().last().unwrap().secret.windows(13).any(|w| w == b"FILEid_123456"), "file id persisted to vault");
         http.on("DELETE", "https://www.googleapis.com/drive/v3/files/FILEid_123456", 204, "");
         s.remove(NAME).await.unwrap();
+    }
+
+    /// A new device (an imported account) finds the existing file by name: same file, same share
+    /// link, and it can read it back.
+    #[tokio::test]
+    async fn google_drive_new_device_finds_the_same_file() {
+        let (http, saved) = (MockHttp::new(), Arc::new(Mutex::new(vec![])));
+        let s = store(Provider::GoogleDrive, &http, &saved, now() + 3600);
+        http.on("GET", "https://www.googleapis.com/drive/v3/files?q=", 200, r#"{"files":[{"id":"FOLDER1"}]}"#); // the folder
+        http.on("GET", "https://www.googleapis.com/drive/v3/files?q=", 200, r#"{"files":[]}"#); // nothing loose
+        http.on("GET", "https://www.googleapis.com/drive/v3/files?q=", 200, r#"{"files":[{"id":"OLDfile_987"}]}"#);
+        http.on("PATCH", "https://www.googleapis.com/upload/drive/v3/files/OLDfile_987", 200, "{}");
+        s.put(NAME, b"v2").await.unwrap();
+        assert!(!http.requests().iter().any(|r| r.method == "POST"), "no duplicate file");
+        http.on("GET", "https://www.googleapis.com/drive/v3/files/OLDfile_987?alt=media", 200, "v2");
+        assert_eq!(s.get(NAME).await.unwrap().as_deref(), Some(&b"v2"[..]));
     }
 
     #[tokio::test]

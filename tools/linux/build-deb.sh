@@ -77,8 +77,8 @@ Section: net
 Priority: optional
 Architecture: amd64
 Installed-Size: \$SIZE
-Depends: \$DEPS, libwebkit2gtk-4.1-0, xdg-utils
-Recommends: fonts-noto-core, fonts-noto-cjk, fonts-noto-color-emoji, ffmpeg
+Depends: \$DEPS, libwebkit2gtk-4.1-0, xdg-utils, zenity
+Recommends: fonts-noto-core, fonts-noto-cjk, fonts-noto-color-emoji, gstreamer1.0-plugins-good, gstreamer1.0-libav
 Maintainer: Anarchia <noreply@localhost>
 Description: Anarchia - private chat over Tor
  End-to-end encrypted chat, servers, communities, calls and screen sharing,

@@ -261,7 +261,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(label);
                         if ui.button(tr("Choose…")).clicked() {
-                            if let Some(p) = rfd::FileDialog::new().add_filter(tr("Images"), &["png", "jpg", "jpeg", "webp", "gif"]).pick_file() {
+                            if let Some(p) = crate::platform::FileDialog::new().add_filter(tr("Images"), &["png", "jpg", "jpeg", "webp", "gif"]).pick_file() {
                                 match prepare_picture(&p, banner) {
                                     Ok(b) => match node.set_picture(banner, Some(b)) { Ok(()) => { self.refresh_my_pics(node); self.profile_msg = tr("Saved and sent to your friends.").into(); } Err(e) => self.profile_msg = e.to_string() },
                                     Err(e) => self.profile_msg = e,

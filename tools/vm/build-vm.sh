@@ -38,7 +38,7 @@ PKGS=(
   xserver-xorg-legacy matchbox-window-manager
   xserver-xorg-core xserver-xorg-video-vmware xserver-xorg-video-fbdev xserver-xorg-input-libinput xinit x11-xserver-utils
   libgl1-mesa-dri libegl1 libgles2 libglx-mesa0
-  libgtk-3-0t64 libwebkit2gtk-4.1-0 gstreamer1.0-plugins-good
+  libgtk-3-0t64 libwebkit2gtk-4.1-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav gstreamer1.0-alsa
   libasound2t64 alsa-utils libv4l-0t64 libxdo3 libpipewire-0.3-0t64 libdbus-1-3 libxkbcommon0 libxkbcommon-x11-0
   fonts-noto-core fonts-noto-color-emoji xdg-utils
 )
@@ -48,9 +48,16 @@ mkdir -p "$OUT" "$MNT"
 truncate -s "$SIZE" "$WORK/disk.raw"
 parted -s "$WORK/disk.raw" mklabel msdos mkpart primary ext4 1MiB 100% set 1 boot on
 LOOP=$(losetup --find --show --partscan "$WORK/disk.raw")
-# Some kernels (WSL) don't create partition nodes: map the partition by offset instead.
-PART=${LOOP}p1
-if [ ! -b "$PART" ]; then PART=$(losetup --find --show --offset $((1024*1024)) "$WORK/disk.raw"); fi
+# The partition must be a real partition of $LOOP: grub-install has to see that /boot sits on the
+# disk it installs to (a separate offset loop device left GRUB unable to find /boot at boot, "grub>").
+# WSL may not create /dev/loopNp1, or leave a stale one from an earlier run: (re)make the node from
+# what the kernel reports in sysfs.
+partx -u "$LOOP" 2>/dev/null || partprobe "$LOOP" 2>/dev/null || true
+LN=$(basename "$LOOP")
+for i in $(seq 1 40); do [ -e "/sys/block/$LN/${LN}p1/dev" ] && break; sleep 0.25; done
+[ -e "/sys/block/$LN/${LN}p1/dev" ] || { echo "the kernel didn't create the partition for $LOOP"; exit 1; }
+PART="${LOOP}p1"
+rm -f "$PART"; mknod "$PART" b $(tr ':' ' ' < "/sys/block/$LN/${LN}p1/dev")
 mkfs.ext4 -q -L anarchia "$PART"
 mount "$PART" "$MNT"
 
@@ -130,7 +137,7 @@ for d in dev/pts dev proc sys; do umount -l "$MNT/$d"; done
 dd if=/dev/zero of="$MNT/zero.fill" bs=4M status=none 2>/dev/null || true
 rm -f "$MNT/zero.fill"; sync
 umount "$MNT"
-[ "$PART" != "${LOOP}p1" ] && losetup -d "$PART"
+PART=""
 losetup -d "$LOOP"; LOOP=""
 
 echo "== appliance"

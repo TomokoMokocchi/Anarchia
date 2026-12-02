@@ -16,6 +16,7 @@ rand = "0.8"
 thiserror = "1"
 tracing = "0.1"
 blake3 = "1"
+base64 = "0.21"
 miniz_oxide = { version = "0.8", features = ["std"] }
 
 [dev-dependencies]

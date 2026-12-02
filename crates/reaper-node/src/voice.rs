@@ -245,7 +245,7 @@ impl Inner {
     async fn video_writer(self: Arc<Self>, sid: ServerId, m: Member, mut rx: mpsc::Receiver<Vec<u8>>) {
         let me = self.identity.public();
         let proof = { let st = self.st(); match st.servers.iter().find(|s| s.file.id() == sid) { Some(s) => s.file.proof(&me), None => return } };
-        let Ok(Ok(io)) = timeout(DIAL_TIMEOUT, self.transport.connect(&m.onion)).await else { self.voice.vout.lock().unwrap().remove(&m.id); return };
+        let Some(io) = self.connect_member(&m.onion).await else { self.voice.vout.lock().unwrap().remove(&m.id); return };
         let (conn, _rd) = self.new_conn(io);
         if !self.send_wire(&conn, &Wire::ServerHi { server: sid, from: me, proof }).await { self.voice.vout.lock().unwrap().remove(&m.id); return; }
         while let Ok(Some(f)) = timeout(std::time::Duration::from_secs(crate::servers::CONNECTED_SECS), rx.recv()).await {
@@ -257,7 +257,7 @@ impl Inner {
     async fn voice_writer(self: Arc<Self>, sid: ServerId, m: Member, mut rx: mpsc::Receiver<Vec<u8>>) {
         let me = self.identity.public();
         let proof = { let st = self.st(); match st.servers.iter().find(|s| s.file.id() == sid) { Some(s) => s.file.proof(&me), None => return } };
-        let Ok(Ok(io)) = timeout(DIAL_TIMEOUT, self.transport.connect(&m.onion)).await else { self.voice.out.lock().unwrap().remove(&m.id); return };
+        let Some(io) = self.connect_member(&m.onion).await else { self.voice.out.lock().unwrap().remove(&m.id); return };
         let (conn, _rd) = self.new_conn(io);
         if !self.send_wire(&conn, &Wire::ServerHi { server: sid, from: me, proof }).await { self.voice.out.lock().unwrap().remove(&m.id); return; }
         // Nothing to send for 3 minutes: disconnect (reconnects when there is).

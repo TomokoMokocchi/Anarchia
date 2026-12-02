@@ -30,11 +30,13 @@ struct CallState { info: CallInfo, senders: HashMap<Track, mpsc::Sender<Vec<u8>>
 
 pub(crate) struct Calls {
     cur: Mutex<Option<CallState>>,
+    /// The peer's device this call is on (multi-device accounts): (call, its address).
+    pub(crate) peer_dev: Mutex<Option<([u8; 16], String)>>,
     tx: mpsc::Sender<MediaPacket>,
     rx: Mutex<Option<mpsc::Receiver<MediaPacket>>>,
 }
 impl Default for Calls {
-    fn default() -> Self { let (tx, rx) = mpsc::channel(1024); Calls { cur: Mutex::new(None), tx, rx: Mutex::new(Some(rx)) } }
+    fn default() -> Self { let (tx, rx) = mpsc::channel(1024); Calls { cur: Mutex::new(None), peer_dev: Mutex::new(None), tx, rx: Mutex::new(Some(rx)) } }
 }
 impl Calls {
     pub(crate) fn peer(&self) -> Option<PublicId> { self.cur.lock().unwrap().as_ref().map(|c| c.info.peer) }
@@ -61,6 +63,7 @@ impl Node {
             *g = Some(CallState { info: CallInfo { peer, call_id, stage: CallStage::Ringing { incoming: false }, remote_tracks: vec![], my_tracks: vec![Track::Audio], since: now() }, senders: HashMap::new() });
         }
         i.emit(Event::Call(CallEvent::Tracks(peer)));
+        let _ = i.send_ephemeral_dial(peer, Payload::CallDevice { call_id, onion: i.own_onion() }).await;
         if !i.send_ephemeral_dial(peer, Payload::Call(CallSignal::Invite { call_id, tracks: vec![Track::Audio], route: CallRoute::Tor })).await {
             i.end_local(call_id, "they're offline");
             return Err(NodeError::other("they're offline"));
@@ -69,7 +72,7 @@ impl Node {
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(RING_SECS)).await;
             let still = i2.calls.cur.lock().unwrap().as_ref().map_or(false, |c| c.info.call_id == call_id && c.info.stage != CallStage::Active);
-            if still { i2.send_ephemeral(peer, Payload::Call(CallSignal::End { call_id })).await; i2.end_local(call_id, "no answer"); }
+            if still { i2.call_send(peer, call_id, CallSignal::End { call_id }).await; i2.end_local(call_id, "no answer"); }
         });
         Ok(())
     }
@@ -83,7 +86,9 @@ impl Node {
             c.info.stage = CallStage::Active; c.info.since = now();
             (c.info.peer, c.info.call_id)
         };
-        if !i.send_ephemeral_dial(peer, Payload::Call(CallSignal::Accept { call_id, route: CallRoute::Tor })).await {
+        i.ring_stop_siblings(call_id);
+        i.call_send_payload(peer, call_id, Payload::CallDevice { call_id, onion: i.own_onion() }).await;
+        if !i.call_send(peer, call_id, CallSignal::Accept { call_id, route: CallRoute::Tor }).await {
             i.end_local(call_id, "connection lost");
             return Err(NodeError::other("connection lost"));
         }
@@ -97,7 +102,8 @@ impl Node {
         let Some((peer, call_id, ringing_in)) = i.calls.cur.lock().unwrap().as_ref().map(|c| (c.info.peer, c.info.call_id, c.info.stage == CallStage::Ringing { incoming: true })) else { return };
         let sig = if ringing_in { CallSignal::Decline { call_id } } else { CallSignal::End { call_id } };
         i.end_local(call_id, "ended");
-        let _ = timeout(Duration::from_secs(5), i.send_ephemeral(peer, Payload::Call(sig))).await;
+        if ringing_in { i.ring_stop_siblings(call_id); }
+        let _ = timeout(Duration::from_secs(5), i.call_send(peer, call_id, sig)).await;
     }
 
     /// Start/stop sending screen video (+ its audio) in the current call.
@@ -112,7 +118,7 @@ impl Node {
             })
         }) else { return };
         let sig = if on { CallSignal::AddTrack { call_id, track } } else { CallSignal::RemoveTrack { call_id, track } };
-        i.send_ephemeral(peer, Payload::Call(sig)).await;
+        i.call_send(peer, call_id, sig).await;
         i.emit(Event::Call(CallEvent::Tracks(peer)));
     }
 
@@ -141,6 +147,60 @@ impl Node {
 }
 
 impl Inner {
+    /// Their device for this call said where it is (before an invite or an answer).
+    pub(crate) fn on_call_device(&self, peer: PublicId, call_id: [u8; 16], onion: String) {
+        // Only one of their known addresses.
+        if !self.dial_targets(peer).contains(&onion) { return; }
+        *self.calls.peer_dev.lock().unwrap() = Some((call_id, onion));
+    }
+    /// A call signal (or the device hint), straight to their device the call is on if I know it,
+    /// otherwise over the usual stream.
+    pub(crate) async fn call_send(self: &Arc<Self>, peer: PublicId, call_id: [u8; 16], sig: CallSignal) -> bool {
+        self.call_send_payload(peer, call_id, Payload::Call(sig)).await
+    }
+    pub(crate) async fn call_send_payload(self: &Arc<Self>, peer: PublicId, call_id: [u8; 16], p: Payload) -> bool {
+        let dev = self.calls.peer_dev.lock().unwrap().clone().filter(|(c, _)| *c == call_id).map(|(_, o)| o);
+        if let Some(onion) = dev {
+            if self.send_to_device(peer, &onion, &p).await { return true; }
+        }
+        self.send_ephemeral_dial(peer, p).await
+    }
+    /// One payload to one particular device of a friend, on a short stream of its own.
+    async fn send_to_device(self: &Arc<Self>, peer: PublicId, onion: &str, p: &Payload) -> bool {
+        let Some((_, tag)) = self.dial_info(peer) else { return false };
+        let Ok(Ok(io)) = timeout(DIAL_TIMEOUT, self.transport.connect(onion)).await else { return false };
+        let (conn, rd) = self.new_conn(io);
+        if !self.send_wire(&conn, &Wire::Hi { tag }).await { return false; }
+        let frame = { let mut st = self.st(); match crate::devices::seal_to(&mut st, peer, p) { Ok(f) => f, Err(_) => return false } };
+        self.save();
+        let ok = self.send_wire(&conn, &Wire::Sealed(frame)).await;
+        // Keep reading it (acks, their answer) like any other stream to them.
+        tokio::spawn(self.clone().run_reader(rd, conn, crate::node::Kind::Friend(peer), None));
+        ok
+    }
+    /// My other device answered/declined: stop ringing here.
+    pub(crate) fn ring_stopped(&self, call_id: [u8; 16]) {
+        let ringing = self.calls.cur.lock().unwrap().as_ref().map_or(false, |c| c.info.call_id == call_id && c.info.stage == (CallStage::Ringing { incoming: true }));
+        if ringing { self.end_local(call_id, "answered on your other device"); }
+    }
+    /// My other device was called (the caller reached it, not me): ring here too.
+    pub(crate) fn ring_here(self: &Arc<Self>, peer: PublicId, call_id: [u8; 16], caller_dev: Option<String>) {
+        {
+            let mut g = self.calls.cur.lock().unwrap();
+            if g.is_some() { return; }
+            *g = Some(CallState { info: CallInfo { peer, call_id, stage: CallStage::Ringing { incoming: true }, remote_tracks: vec![Track::Audio], my_tracks: vec![Track::Audio], since: now() }, senders: HashMap::new() });
+        }
+        if let Some(o) = caller_dev { *self.calls.peer_dev.lock().unwrap() = Some((call_id, o)); }
+        let name = self.st().contacts.get(&peer).map(|c| c.display_name()).unwrap_or_default();
+        self.emit(Event::Call(CallEvent::Incoming(peer)));
+        self.emit(Event::Notify { title: name, body: "is calling you".into(), ping: true });
+        let me = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(RING_SECS + 5)).await;
+            let still = me.calls.cur.lock().unwrap().as_ref().map_or(false, |c| c.info.call_id == call_id && c.info.stage != CallStage::Active);
+            if still { me.end_local(call_id, "missed call"); }
+        });
+    }
     fn end_local(&self, call_id: [u8; 16], why: &str) {
         let peer = {
             let mut g = self.calls.cur.lock().unwrap();
@@ -165,6 +225,8 @@ impl Inner {
                     tokio::spawn(async move { me.send_ephemeral(peer, Payload::Call(CallSignal::Decline { call_id })).await; });
                     return;
                 }
+                let caller_dev = self.calls.peer_dev.lock().unwrap().clone().filter(|(c, _)| *c == call_id).map(|(_, o)| o);
+                self.ring_siblings(peer, call_id, caller_dev);
                 let name = self.st().contacts.get(&peer).map(|c| c.display_name()).unwrap_or_default();
                 self.emit(Event::Call(CallEvent::Incoming(peer)));
                 self.emit(Event::Notify { title: name, body: "is calling you".into(), ping: true });
@@ -188,7 +250,12 @@ impl Inner {
                 if ok { self.emit(Event::Call(CallEvent::Started(peer))); }
             }
             CallSignal::Decline { call_id } => self.end_local(call_id, "declined"),
-            CallSignal::End { call_id } => self.end_local(call_id, "ended"),
+            CallSignal::End { call_id } => {
+                // Still ringing (here, maybe on my other devices too): they hung up.
+                let ringing = self.calls.cur.lock().unwrap().as_ref().map_or(false, |c| c.info.call_id == call_id && c.info.stage == (CallStage::Ringing { incoming: true }));
+                if ringing { self.ring_stop_siblings(call_id); }
+                self.end_local(call_id, "ended")
+            }
             CallSignal::AddTrack { call_id, track } | CallSignal::RemoveTrack { call_id, track } => {
                 let add = matches!(sig, CallSignal::AddTrack { .. });
                 let ok = {
@@ -217,6 +284,7 @@ impl Inner {
         'outer: loop {
             if !self.calls.accepts_media(peer, call_id) || self.stopping() { break; }
             let Some((onion, tag)) = self.dial_info(peer) else { break };
+            let onion = self.calls.peer_dev.lock().unwrap().clone().filter(|(c, _)| *c == call_id).map_or(onion, |(_, o)| o);
             let conn = match timeout(DIAL_TIMEOUT, self.transport.connect(&onion)).await {
                 Ok(Ok(io)) => self.new_conn(io).0,
                 _ => { tokio::time::sleep(Duration::from_secs(2)).await; continue; }

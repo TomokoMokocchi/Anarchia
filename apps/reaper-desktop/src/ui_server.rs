@@ -1,5 +1,6 @@
 //! Servers (max 20 members): channel list, channel chat, members, and the create / import / export /
 //! settings popups. Also the generic popups (image viewer, share picker, account transfer).
+use crate::Fit;
 use crate::i18n::{tr, trf};
 use crate::theme::*;
 use crate::widgets::{self, badge};
@@ -394,6 +395,7 @@ impl App {
             self.compose_bar(ui);
             egui::Frame::none().fill(ACTIVE).rounding(8.0).inner_margin(egui::Margin::symmetric(10.0, 8.0)).show(ui, |ui| { ui.horizontal(|ui| {
                 if ui.button("📎").on_hover_text(tr("Attach a file")).clicked() { self.pick_server_file(node, sid, chan.id); }
+                if let Some(p) = self.gif_button(ui, node, "srv-gif") { self.srv_file = Some((sid, chan.id, p)); self.modal = crate::Modal::PostFile; }
                 // Enter sends, Shift+Enter starts a new line (taken before the box sees it).
                 let send = ui.ctx().memory(|m| m.has_focus(egui::Id::new("srv-input"))) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                 let r = ui.add(egui::TextEdit::multiline(&mut self.input).id(egui::Id::new("srv-input")).desired_rows(1).hint_text(if group { trf("Message {group}", &[("group", &crate::ui_home::group_title(&s.name))]) } else { trf("Message #{channel}", &[("channel", &chan.name)]) }).frame(false).desired_width(f32::INFINITY));
@@ -555,7 +557,7 @@ impl App {
             Modal::LeaveServer(id) => {
                 let name = self.server(id).map(|s| s.name).unwrap_or_default();
                 let mut open = true;
-                egui::Window::new(trf("Leave '{name}'", &[("name", &name)])).open(&mut open).collapsible(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+                egui::Window::new(trf("Leave '{name}'", &[("name", &name)])).open(&mut open).collapsible(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).fit(ctx).show(ctx, |ui| {
                     ui.label(tr("You won't get its messages any more. You can come back with the server file or string if you still have it (unless you were banned)."));
                     if ui.add(egui::Button::new(egui::RichText::new(tr("Leave server")).color(Color32::WHITE)).fill(DND)).clicked() {
                         let n = node.clone(); self.rt.spawn(async move { n.leave_server(id).await; });
@@ -579,7 +581,38 @@ impl App {
 
     fn add_server_modal(&mut self, ctx: &egui::Context, node: &Node) {
         let mut open = true;
-        egui::Window::new(tr("Add a Server")).open(&mut open).collapsible(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        egui::Window::new(tr("Add a Server")).open(&mut open).collapsible(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).fit(ctx).show(ctx, |ui| {
+            // Servers my friends are in (only what they chose to show).
+            let found = node.discover_servers();
+            if !found.is_empty() {
+                ui.label(egui::RichText::new(tr("Your friends' servers")).strong().color(BRIGHT));
+                egui::ScrollArea::vertical().id_source("discover").max_height(220.0).show(ui, |ui| {
+                    for d in found {
+                        ui.horizontal(|ui| {
+                            let tex = d.server.icon.as_ref().and_then(|b| self.server_tex(ctx, &d.server.id, b));
+                            widgets::server_icon(ui, tex.as_ref(), &d.server.name, 36.0, false);
+                            ui.vertical(|ui| {
+                                ui.label(egui::RichText::new(&d.server.name).strong().color(BRIGHT));
+                                let who: Vec<&str> = d.friends.iter().map(|f| f.1.as_str()).take(3).collect();
+                                ui.label(egui::RichText::new(trf("{n} members · {who}", &[("n", &d.server.members.to_string()), ("who", &who.join(", "))])).small().color(MUTED));
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                match d.joinable_via {
+                                    Some(f) => if ui.add(egui::Button::new(egui::RichText::new(tr("Join")).color(Color32::WHITE)).fill(GREEN)).clicked() {
+                                        self.toast(tr("Joining…").to_string());
+                                        let (n, slot, c, sid) = (node.clone(), self.qr_join.clone(), ctx.clone(), d.server.id);
+                                        self.rt.spawn(async move { let r = n.join_friend_server(f, sid).await.map_err(|e| e.to_string()); *slot.lock().unwrap() = Some(r); c.request_repaint(); });
+                                        self.modal = Modal::None;
+                                    },
+                                    None => { ui.label(egui::RichText::new(tr("Ask them for an invite")).small().color(DIM)); }
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                });
+                ui.separator();
+            }
             ui.label(egui::RichText::new(tr("Create your own")).strong().color(BRIGHT));
             ui.label(egui::RichText::new(trf("Servers hold up to {max} people. They live on members' computers, not on any company's server.", &[("max", &MAX_MEMBERS.to_string())])).small().color(MUTED));
             ui.horizontal(|ui| {
@@ -592,13 +625,17 @@ impl App {
             });
             let can_host = node.can_host_servers();
             if !can_host {
-                ui.colored_label(IDLE, tr("To host a server, link a cloud account first (Settings > Cloud backups). The server keeps its settings and keys there, so members who were offline still get changes, like a new key after you remove someone."));
-                if ui.button(tr("Open settings")).clicked() { self.show_settings = true; self.settings_tab = crate::ui_settings::STab::Cloud; }
+                if self.srv_community {
+                    ui.colored_label(IDLE, tr("A community needs a linked cloud account (Settings > Cloud backups): its settings, keys and posts live there."));
+                    if ui.button(tr("Open settings")).clicked() { self.show_settings = true; self.settings_tab = crate::ui_settings::STab::Cloud; }
+                } else {
+                    ui.label(egui::RichText::new(trf("No cloud linked: the server runs fully peer to peer (up to {max} people). Members keep each other up to date whenever they're online together, so changes reach someone who was offline once any member is online with them. Invite with the server file or string (QR invites need a cloud).", &[("max", &MAX_MEMBERS.to_string())])).small().color(MUTED));
+                }
             }
             ui.label(egui::RichText::new(tr("Google Drive is recommended for hosting: members can leave notices on your server's bulletin, so new threads and members are found without connecting to anyone. Dropbox works too (members then find each other through other members).")).small().color(DIM));
             ui.checkbox(&mut self.srv_community, tr("Community (no member limit)"))
                 .on_hover_text(tr("Only you (and roles you allow) post in its channels; everyone else talks in threads. Each thread connects at most 30 people at a time and everything else goes through cloud storage, so it stays fast however big the community gets."));
-            if ui.add_enabled(can_host && !self.srv_name.trim().is_empty(), egui::Button::new(egui::RichText::new(tr("Create")).color(Color32::WHITE)).fill(accent())).clicked() {
+            if ui.add_enabled((can_host || !self.srv_community) && !self.srv_name.trim().is_empty(), egui::Button::new(egui::RichText::new(tr("Create")).color(Color32::WHITE)).fill(accent())).clicked() {
                 let made = if self.srv_community { node.create_community(&self.srv_name, self.srv_icon.take()) } else { node.create_server(&self.srv_name, self.srv_icon.take()) };
                 match made {
                     Ok(id) => { let ch = node.servers().into_iter().find(|s| s.id == id).and_then(|s| s.channels.first().map(|c| c.0.id)).unwrap_or_default(); self.view = View::Server(id, ch); self.modal = Modal::None; self.srv_name.clear(); self.dirty = true; }
@@ -620,9 +657,9 @@ impl App {
                         match node.import_server_string(&self.srv_import, pass) { Ok(id) => self.joined(node, id), Err(e) => self.srv_msg = e.to_string() }
                     }
                 }
-                if ui.button(format!("📷 {}", tr("Read a QR image"))).clicked() { self.read_qr_image(node); }
+                self.qr_buttons(ui, node);
                 if ui.button(format!("📂 {}", tr("Open server file…"))).clicked() {
-                    if let Some(p) = rfd::FileDialog::new().add_filter("Anarchia server", &["anarchiaserver", "reaperserver"]).pick_file() {
+                    if let Some(p) = crate::platform::FileDialog::new().add_filter("Anarchia server", &["anarchiaserver", "reaperserver"]).pick_file() {
                         match std::fs::read(&p) {
                             Ok(data) => {
                                 let pass = (!self.srv_pass.is_empty()).then_some(self.srv_pass.as_str());
@@ -650,6 +687,8 @@ impl App {
     fn notice_banner(&mut self, ui: &mut egui::Ui, node: &Node, sid: ServerId) {
         if self.notice_skip.contains(&sid) || !reaper_cloud::picker::available(&self.keys) { return; }
         let Some(file) = node.notice_file(sid) else { return };
+        // Already picked once (any feature): reuse it, no need to ask again.
+        if node.picked(&file) { node.notice_granted(sid); return; }
         let status = self.notice_busy.lock().unwrap().clone();
         egui::Frame::none().fill(SIDEBAR).rounding(6.0).inner_margin(8.0).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -658,7 +697,7 @@ impl App {
                     Some(s) => { ui.label(egui::RichText::new(s).small().color(MUTED)); }
                     None => {
                         if ui.button(tr("Connect")).clicked() {
-                            let (n, keys, busy, ctx, web) = (node.clone(), self.keys.clone(), self.notice_busy.clone(), ui.ctx().clone(), self.web_cmd.clone());
+                            let (n, keys, busy, ctx, web, file2) = (node.clone(), self.keys.clone(), self.notice_busy.clone(), ui.ctx().clone(), self.web_cmd.clone(), file.clone());
                             *busy.lock().unwrap() = Some(tr("Waiting for you in the browser…").into());
                             self.rt.spawn(async move {
                                 let res = async {
@@ -667,11 +706,13 @@ impl App {
                                     let p = reaper_cloud::picker::begin_pick(&keys, &token, &file).await?;
                                     // No browser (the VM): Google's picker opens inside Anarchia.
                                     if crate::vm_no_browser() { *web.lock().unwrap() = Some(Some(p.url.clone())); *busy.lock().unwrap() = Some(tr("Pick the file in the window…").into()); ctx.request_repaint(); }
-                                    else { ctx.open_url(egui::OpenUrl::new_tab(&p.url)); }
-                                    p.finish(std::time::Duration::from_secs(300)).await
+                                    else { crate::platform::open_sign_in(&ctx, &p.url); }
+                                    let r = p.finish(std::time::Duration::from_secs(300)).await;
+                                    crate::platform::close_sign_in();
+                                    r
                                 }.await;
                                 if crate::vm_no_browser() { *web.lock().unwrap() = Some(None); }
-                                match res { Ok(()) => { n.notice_granted(sid); *busy.lock().unwrap() = None; } Err(e) => { *busy.lock().unwrap() = Some(format!("{}: {e}", tr("Didn't work"))); } }
+                                match res { Ok(()) => { n.remember_pick(&file2); n.notice_granted(sid); *busy.lock().unwrap() = None; } Err(e) => { *busy.lock().unwrap() = Some(format!("{}: {e}", tr("Didn't work"))); } }
                                 ctx.request_repaint();
                             });
                         }
@@ -685,7 +726,7 @@ impl App {
     /// Replies in my threads and pings: click one to go there.
     fn inbox_modal(&mut self, ctx: &egui::Context, node: &Node) {
         let mut open = true;
-        egui::Window::new(format!("🔔 {}", tr("Inbox"))).open(&mut open).collapsible(false).default_width(460.0).default_height(480.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        egui::Window::new(format!("🔔 {}", tr("Inbox"))).open(&mut open).collapsible(false).default_width(460.0).default_height(480.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).fit(ctx).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.inbox_pings_only, false, tr("All"));
                 ui.selectable_value(&mut self.inbox_pings_only, true, format!("📍 {}", tr("Mentions")));
@@ -736,7 +777,7 @@ impl App {
     fn server_profile_modal(&mut self, ctx: &egui::Context, node: &Node, id: ServerId) {
         let sname = self.server(id).map(|s| s.name).unwrap_or_default();
         let mut open = true;
-        egui::Window::new(trf("Your profile in {server}", &[("server", &sname)])).open(&mut open).collapsible(false).default_width(380.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        egui::Window::new(trf("Your profile in {server}", &[("server", &sname)])).open(&mut open).collapsible(false).default_width(380.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).fit(ctx).show(ctx, |ui| {
             ui.label(egui::RichText::new(tr("Want a different name or picture just for this server? Leave them empty to use your usual ones.")).small().color(MUTED));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -762,7 +803,7 @@ impl App {
         if !open { self.modal = Modal::None; }
     }
     fn pick_sp_pic(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().add_filter(tr("Images"), &["png", "jpg", "jpeg", "gif", "webp"]).pick_file() {
+        if let Some(p) = crate::platform::FileDialog::new().add_filter(tr("Images"), &["png", "jpg", "jpeg", "gif", "webp"]).pick_file() {
             match std::fs::read(&p) {
                 Ok(b) if b.len() <= reaper_core::protocol::MAX_CARD_IMAGE => self.sp_pic = Some(b),
                 Ok(_) => self.toast(tr("That image is too big").to_string()),
@@ -772,7 +813,7 @@ impl App {
     }
 
     fn pick_icon(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().add_filter(tr("Images"), &["png", "jpg", "jpeg", "gif", "webp", "bmp"]).pick_file() {
+        if let Some(p) = crate::platform::FileDialog::new().add_filter(tr("Images"), &["png", "jpg", "jpeg", "gif", "webp", "bmp"]).pick_file() {
             match icon_from_file(&p) { Ok(b) => self.srv_icon = Some(b), Err(e) => self.srv_msg = e }
         }
     }
@@ -780,7 +821,7 @@ impl App {
     fn export_modal(&mut self, ctx: &egui::Context, node: &Node, id: ServerId) {
         let Some(s) = self.server(id) else { self.modal = Modal::None; return };
         let mut open = true;
-        egui::Window::new(trf("Invite people to {name}", &[("name", &s.name)])).open(&mut open).collapsible(false).default_width(480.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        egui::Window::new(trf("Invite people to {name}", &[("name", &s.name)])).open(&mut open).collapsible(false).default_width(480.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).fit(ctx).show(ctx, |ui| {
             if s.members.len() >= MAX_MEMBERS && !s.is_community { ui.colored_label(IDLE, tr("The server is full right now.")); }
             // Send it to friends: they get an invite with a Join button in their DMs.
             ui.label(egui::RichText::new(tr("SEND INVITE TO A FRIEND")).small().strong().color(MUTED));
@@ -819,7 +860,7 @@ impl App {
                 if ui.button(format!("💾 {}", tr("Save server file…"))).clicked() {
                     let pass = (!self.srv_pass.is_empty()).then_some(self.srv_pass.clone());
                     let fname: String = s.name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect();
-                    if let Some(p) = rfd::FileDialog::new().set_file_name(format!("{fname}.anarchiaserver")).add_filter("Anarchia server", &["anarchiaserver"]).save_file() {
+                    if let Some(p) = crate::platform::FileDialog::new().set_file_name(format!("{fname}.anarchiaserver")).add_filter("Anarchia server", &["anarchiaserver"]).save_file() {
                         match node.export_server_file(id, pass.as_deref()).map(|b| std::fs::write(&p, b)) { Some(Ok(())) => self.toast(trf("Saved {file}", &[("file", &p.display().to_string())])), Some(Err(e)) => self.toast(e.to_string()), None => {} }
                     }
                 }
@@ -850,7 +891,7 @@ impl App {
         let Some(s) = self.server(id) else { self.modal = Modal::None; return };
         let mut open = true;
         let is_owner = s.owner == node.my_id();
-        egui::Window::new(tr("Server settings")).open(&mut open).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        egui::Window::new(tr("Server settings")).open(&mut open).collapsible(false).default_width(520.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).fit(ctx).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if is_owner && ui.selectable_label(self.srv_tab == 0, tr("Overview")).clicked() { self.srv_tab = 0; }
                 if ui.selectable_label(self.srv_tab == 1, tr("Roles")).clicked() { self.srv_tab = 1; }

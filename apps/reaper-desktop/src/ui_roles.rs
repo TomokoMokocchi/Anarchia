@@ -1,4 +1,5 @@
 //! Server roles & permissions, channel categories, and files posted in servers.
+use crate::Fit;
 use crate::i18n::{tr, trf};
 use crate::theme::*;
 use crate::widgets;
@@ -106,7 +107,8 @@ impl App {
             return;
         }
         let ch_mentions = if mentions.is_empty() { 0 } else { node.server_messages(sid, ch.id).iter().filter(|m| mentions.contains(&m.id)).count() };
-        let sel = ch.id == cur || matches!(self.view, View::Server(vs, vc) if vs == sid && node.thread_starter(sid, vc).map_or(false, |m| m.channel == ch.id));
+        // (Phones: nothing shows as selected on the list screen.)
+        let sel = (ch.id == cur || matches!(self.view, View::Server(vs, vc) if vs == sid && node.thread_starter(sid, vc).map_or(false, |m| m.channel == ch.id))) && !crate::phone(ui.ctx());
         if sel { ui.painter().rect_filled(rect, 4.0, ACTIVE); } else if resp.hovered() { ui.painter().rect_filled(rect, 4.0, HOVER); }
         let bright = sel || (unread > 0 && !s.muted) || ch_mentions > 0;
         if bright && !sel { ui.painter().rect_filled(egui::Rect::from_center_size(rect.left_center() - Vec2::new(10.0, 0.0), Vec2::new(4.0, 8.0)), 2.0, BRIGHT); }
@@ -165,7 +167,7 @@ impl App {
 
     pub fn new_channel_modal(&mut self, ctx: &egui::Context, node: &Node, sid: ServerId, cat: Option<[u8; 8]>) {
         let mut open = true;
-        egui::Window::new(tr("Create channel")).open(&mut open).collapsible(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        egui::Window::new(tr("Create channel")).open(&mut open).collapsible(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).fit(ctx).show(ctx, |ui| {
             ui.add(egui::TextEdit::singleline(&mut self.new_channel).hint_text(tr("new-channel")).desired_width(260.0));
             ui.horizontal(|ui| {
                 if ui.radio(!self.new_channel_voice && !self.new_channel_thread, tr("Text")).clicked() { self.new_channel_voice = false; self.new_channel_thread = false; }
@@ -184,7 +186,7 @@ impl App {
     }
     pub fn new_category_modal(&mut self, ctx: &egui::Context, node: &Node, sid: ServerId) {
         let mut open = true;
-        egui::Window::new(tr("Create category")).open(&mut open).collapsible(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        egui::Window::new(tr("Create category")).open(&mut open).collapsible(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).fit(ctx).show(ctx, |ui| {
             ui.add(egui::TextEdit::singleline(&mut self.cat_name).hint_text(tr("Main channels")).desired_width(260.0));
             if ui.add_enabled(!self.cat_name.trim().is_empty(), egui::Button::new(egui::RichText::new(tr("Create category")).color(Color32::WHITE)).fill(accent())).clicked() {
                 let name: String = self.cat_name.trim().chars().take(48).collect();
@@ -279,7 +281,7 @@ impl App {
 
     // ---------------- files in servers ----------------
     pub fn pick_server_file(&mut self, _node: &Node, sid: ServerId, ch: ChannelId) {
-        if let Some(p) = rfd::FileDialog::new().set_title(tr("Attach a file")).pick_file() {
+        if let Some(p) = crate::platform::FileDialog::new().set_title(tr("Attach a file")).pick_file() {
             self.srv_file = Some((sid, ch, p));
             self.modal = Modal::PostFile;
         }
@@ -289,7 +291,7 @@ impl App {
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let cloud = node.goes_in_bulletin(sid, ch, &path);
         let mut open = true;
-        egui::Window::new(tr("Post a file")).open(&mut open).collapsible(false).default_width(420.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        egui::Window::new(tr("Post a file")).open(&mut open).collapsible(false).default_width(420.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).fit(ctx).show(ctx, |ui| {
             ui.label(egui::RichText::new(format!("📎 {}  ({})", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), fmt_size(size))).strong());
             ui.add(egui::TextEdit::singleline(&mut self.srv_caption).hint_text(tr("Add a message (optional)")).desired_width(f32::INFINITY));
             ui.label(egui::RichText::new(if cloud {
@@ -342,6 +344,12 @@ impl App {
                 if r.clicked() { self.modal = Modal::Image(p.clone()); }
                 return;
             }
+        }
+        // Video / audio once it's here: plays in the built-in web view.
+        if let (Some((_, audio)), Some(p)) = (crate::embed::media_mime(&a.name), path.as_ref()) {
+            let sub = format!("{} · {}", a.name, fmt_size(a.size));
+            self.video_embed_card(ui, crate::FsKey::File(a.id), "", &sub, crate::embed::Content::File { path: p.clone(), audio }, None, None);
+            return;
         }
         egui::Frame::none().fill(ACTIVE).rounding(6.0).inner_margin(egui::Margin::symmetric(10.0, 8.0)).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -413,8 +421,12 @@ impl App {
     /// Pick a screenshot/photo of a QR code and use it: a friend code goes into the friend box,
     /// a server invite (QR or string) joins the server.
     pub fn read_qr_image(&mut self, node: &Node) {
-        let Some(p) = rfd::FileDialog::new().set_title(tr("Choose a QR code image")).add_filter(tr("Images"), &["png", "jpg", "jpeg", "webp", "bmp", "gif"]).pick_file() else { return };
-        let text = match crate::qr::read(&p) { Ok(t) => t, Err(e) => { self.toast(e); return; } };
+        let Some(Some(p)) = crate::platform::start_pick(crate::platform::PickKind::Image, &tr("Choose a QR code image")) else { return };
+        self.use_qr_image(node, &p);
+    }
+    /// A picture with a QR code in it (screenshot, photo): friend code, server invite...
+    pub fn use_qr_image(&mut self, node: &Node, p: &std::path::Path) {
+        let text = match crate::qr::read(p) { Ok(t) => t, Err(e) => { self.toast(e); return; } };
         if reaper_core::server::QrInvite::is(&text) {
             self.toast(tr("Joining the server… (reading its bulletin over Tor)").to_string());
             let (n, slot, ctx) = (node.clone(), self.qr_join.clone(), self.ctx.clone());
@@ -441,7 +453,16 @@ impl App {
     /// Save a QR code as a PNG.
     pub fn save_qr(&mut self, text: &str, name: &str) {
         let Some(m) = reaper_core::friend::Invite::qr_matrix(text) else { self.toast(tr("Too long for a QR code").to_string()); return };
-        if let Some(p) = rfd::FileDialog::new().set_file_name(format!("{name}.png")).add_filter("PNG", &["png"]).save_file() {
+        // Phones: no save dialog; the picture goes to Downloads.
+        if cfg!(target_os = "android") {
+            let tmp = crate::data_dir().join(format!("{name}.png"));
+            let r = crate::qr::save_png(&m, &tmp).and_then(|_| std::fs::read(&tmp).map_err(|e| e.to_string()))
+                .and_then(|b| crate::platform::save_file_as(&format!("{name}.png"), &b, "PNG", "png"));
+            let _ = std::fs::remove_file(&tmp);
+            match r { Ok(Some(w)) => self.toast(trf("Saved {file}", &[("file", &w)])), Ok(None) => {}, Err(e) => self.toast(e) }
+            return;
+        }
+        if let Some(p) = crate::platform::FileDialog::new().set_file_name(format!("{name}.png")).add_filter("PNG", &["png"]).save_file() {
             match crate::qr::save_png(&m, &p) { Ok(()) => self.toast(trf("Saved {file}", &[("file", &p.display().to_string())])), Err(e) => self.toast(e) }
         }
     }

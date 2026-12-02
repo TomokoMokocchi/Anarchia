@@ -28,6 +28,8 @@ pub type Client = TorClient<tor_rtcompat::PreferredRuntime>;
 /// Virtual port the onion service listens on.
 pub const REAPER_PORT: u16 = 4242;
 const NICKNAME: &str = "reaper";
+/// This device's own address (multi-device); the main one (`reaper`) is the account's, shared by its devices.
+const DEVICE_NICKNAME: &str = "device";
 
 #[derive(Debug, thiserror::Error)]
 pub enum TorError {
@@ -42,6 +44,10 @@ pub struct TorTransport {
     // Dropping the RunningOnionService shuts the service down, so keep it alive.
     _service: Arc<RunningOnionService>,
     onion: String,
+    /// Inbound streams (both addresses feed the same channel).
+    tx: mpsc::Sender<BoxIo>,
+    device: std::sync::Mutex<Option<(Arc<RunningOnionService>, String)>>,
+    starting_device: tokio::sync::Mutex<()>,
 }
 
 impl TorTransport {
@@ -63,8 +69,18 @@ impl TorTransport {
 
         let onion = wait_for_address(&service).await?;
         let (tx, rx) = mpsc::channel::<BoxIo>(64);
-        tokio::spawn(accept_loop(rend, tx));
-        Ok((Arc::new(Self { client, _service: service, onion }), rx))
+        tokio::spawn(accept_loop(rend, tx.clone()));
+        Ok((Arc::new(Self { client, _service: service, onion, tx, device: Default::default(), starting_device: Default::default() }), rx))
+    }
+
+    /// A client only (no onion service), e.g. for a phone's background check of cloud files.
+    /// Uses its own state/cache under `data_dir` so it never clashes with a running app.
+    pub async fn client_only(data_dir: &Path) -> Result<Arc<Client>, TorError> {
+        let state = data_dir.join("state");
+        let cache = data_dir.join("cache");
+        for d in [data_dir.to_path_buf(), state.clone(), cache.clone()] { private_dir(&d)?; }
+        let cfg = TorClientConfigBuilder::from_directories(state, cache).build().map_err(|e| TorError::Service(e.to_string()))?;
+        Ok(TorClient::create_bootstrapped(cfg).await?)
     }
 
     /// The bootstrapped client, for sharing with [`TorHttpFetcher`].
@@ -74,6 +90,18 @@ impl TorTransport {
 #[async_trait]
 impl Transport for TorTransport {
     fn onion(&self) -> String { self.onion.clone() }
+    fn device_onion(&self) -> Option<String> { self.device.lock().unwrap().as_ref().map(|d| d.1.clone()) }
+    async fn enable_device_onion(&self) -> Option<String> {
+        let _one = self.starting_device.lock().await;
+        if let Some(o) = self.device_onion() { return Some(o); }
+        let nickname: HsNickname = DEVICE_NICKNAME.parse().ok()?;
+        let cfg = OnionServiceConfigBuilder::default().nickname(nickname).build().ok()?;
+        let (service, rend) = self.client.launch_onion_service(cfg).ok()??;
+        let onion = wait_for_address(&service).await.ok()?;
+        tokio::spawn(accept_loop(rend, self.tx.clone()));
+        *self.device.lock().unwrap() = Some((service, onion.clone()));
+        Some(onion)
+    }
 
     async fn connect(&self, onion: &str) -> Result<BoxIo, TransportError> {
         let host = onion.trim().trim_end_matches('.').to_ascii_lowercase();

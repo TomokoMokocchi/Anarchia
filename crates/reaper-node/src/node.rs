@@ -47,6 +47,7 @@ const Q_CARD: MsgId = [0xC1; 16];
 const Q_PRONOUNS: MsgId = [0xC4; 16];
 const Q_AVATAR: MsgId = [0xC2; 16];
 const Q_BANNER: MsgId = [0xC3; 16];
+pub(crate) const Q_SERVERS: MsgId = [0xC5; 16];
 /// How far back catch-up sync looks for missing messages.
 const CATCHUP_DAYS: u64 = 14;
 
@@ -165,6 +166,8 @@ pub(crate) enum Kind {
     Media { peer: PublicId, call_id: [u8; 16], track: Track },
     Server { id: ServerId, from: PublicId },
     Sync,
+    /// Another device of my own account.
+    Sibling(u32),
 }
 
 pub(crate) struct Inner {
@@ -191,9 +194,29 @@ pub(crate) struct Inner {
     next_conn: AtomicU64,
     pub(crate) shutdown: watch::Sender<bool>,
     pub(crate) store: RwLock<Option<Arc<dyn BackupStore>>>,
+    /// The cloud as linked (`store` may be a read-only view of it on a device that doesn't write).
+    pub(crate) raw_store: RwLock<Option<Arc<dyn BackupStore>>>,
     last_poll: Mutex<HashMap<PublicId, u64>>,
     /// Last real exchange (messages, typing, calls; not presence heartbeats) per friend.
     pub(crate) friend_active: Mutex<HashMap<PublicId, u64>>,
+    /// When my server list was last checked for friends (0 = now, something changed).
+    pub(crate) srv_list_at: Mutex<u64>,
+    /// When the friend inbox was last read.
+    pub(crate) inbox_at: Mutex<u64>,
+    /// Waiting friend requests are being retried.
+    pub(crate) queue_busy: Mutex<std::collections::HashSet<PublicId>>,
+    pub(crate) gif_at: Mutex<u64>,
+    pub(crate) gif_busy: std::sync::atomic::AtomicBool,
+    pub(crate) gifs_pulled: std::sync::atomic::AtomicBool,
+    pub(crate) sib_at: Mutex<u64>,
+    pub(crate) sib_busy: std::sync::atomic::AtomicBool,
+    /// One account-copy upload at a time (two at once could each make a different key).
+    pub(crate) ca_busy: tokio::sync::Mutex<()>,
+    pub(crate) old_copy_removed: std::sync::atomic::AtomicBool,
+    /// My shared files' comment permission was checked this run.
+    pub(crate) comments_checked: std::sync::atomic::AtomicBool,
+    /// An imported account's restore from the cloud is running.
+    pub(crate) restoring: std::sync::atomic::AtomicBool,
     /// Friends whose cloud file still has to be read this session (None = the launch scan hasn't run).
     to_scan: Mutex<Option<HashSet<PublicId>>>,
     backup_busy: AsyncMutex<()>,
@@ -248,7 +271,7 @@ impl Node {
             conns: Default::default(), presence: Default::default(), activities: Default::default(), my_activity: Default::default(),
             locks: Default::default(), retry: Default::default(), catchup: Default::default(), typing_sent: Default::default(), events: etx, cfg,
             next_conn: AtomicU64::new(1), shutdown: watch::channel(false).0,
-            store: RwLock::new(None), last_poll: Default::default(), friend_active: Default::default(), to_scan: Mutex::new(None), backup_busy: AsyncMutex::new(()),
+            store: RwLock::new(None), raw_store: RwLock::new(None), last_poll: Default::default(), friend_active: Default::default(), srv_list_at: Mutex::new(0), inbox_at: Mutex::new(0), queue_busy: Default::default(), gif_at: Mutex::new(0), gif_busy: Default::default(), gifs_pulled: Default::default(), sib_at: Mutex::new(0), sib_busy: Default::default(), ca_busy: Default::default(), old_copy_removed: Default::default(), comments_checked: Default::default(), restoring: Default::default(), to_scan: Mutex::new(None), backup_busy: AsyncMutex::new(()),
             files: Default::default(), servers_rt: Default::default(), calls: Default::default(), voice: Default::default(), threads: Default::default(), limits: Default::default(), pics: Default::default(), transfer: Mutex::new(None),
             rt: tokio::runtime::Handle::current(),
         });
@@ -293,6 +316,7 @@ impl Node {
         if new.chars().count() < 8 { return Err(NodeError::other("use at least 8 characters")); }
         let st = self.inner.st().clone();
         self.inner.vault.lock().unwrap().change_passphrase(&st, old, new)?;
+        self.inner.cloud_passphrase_changed(new);
         Ok(())
     }
     pub fn check_passphrase(&self, pass: &str) -> bool { self.inner.vault.lock().unwrap().check(pass) }
@@ -304,11 +328,14 @@ impl Node {
         // One pass over the history for everyone's unread counts (not one pass per friend).
         let mut unseen: HashMap<PublicId, (usize, usize)> = HashMap::new();
         for m in st.messages.iter().filter(|m| !m.outgoing && !m.seen) { let e = unseen.entry(m.contact).or_default(); e.0 += 1; e.1 += m.mentions_me as usize; }
+        let hidden_at: HashMap<PublicId, u64> = st.ext7.get("dm_hidden").unwrap_or_default();
         let mut v: Vec<ContactView> = st.contacts.values().map(|c| {
             let online = conns.contains_key(&c.id) && c.accepted();
             let status = if online { pres.get(&c.id).map(|(s, seen)| presence::effective(*s, *seen, t)).unwrap_or(Status::Online) } else { Status::Offline };
             let (unread, mentions) = unseen.get(&c.id).copied().unwrap_or((0, 0));
             ContactView {
+                // Hidden until something new happens with them (a message either way, a new request...).
+                hidden: hidden_at.get(&c.id).map_or(false, |h| *h >= c.last_activity),
                 id: c.id, name: c.display_name(), tag: c.tag(), bio: c.profile.bio.clone(), status, online,
                 blocked: c.blocked, verified: c.verified, queued: c.queue.len(),
                 backup_mine: c.backup, backup_theirs: c.their_outbox.is_some(), backup_error: c.backup_error.clone(),
@@ -341,7 +368,10 @@ impl Node {
         let t = now();
         let ttl = if permanent { u64::MAX } else { ttl_secs };
         let (inv, secret) = { let st = i.st(); Invite::create(&i.identity, &onion, &st.profile.username, t, ttl) };
-        let enc = inv.encode(passphrase);
+        // With my friend inbox (Google Drive): requests can be left there while I'm offline.
+        let inbox: Option<reaper_core::mailbox::Endpoint> = i.st().ext7.get::<reaper_core::mailbox::Endpoint>("inbox_ep");
+        let inv = inv.with_inbox(&i.identity, inbox);
+        let enc = inv.encode_signed(passphrase, Some(&i.identity));
         {
             let mut st = i.st();
             st.pending_invites.retain(|p| p.invite.expires_at >= t);
@@ -426,6 +456,11 @@ impl Node {
             let ids: Vec<(MsgId, u64)> = st.messages.iter().filter(|m| m.contact == id && !m.outgoing).map(|m| (m.id, t)).collect();
             st.messages.retain(|m| m.contact != id);
             st.ext.tombstones.entry(id).or_default().extend(ids);
+            // Out of the DM list too, until there's something new with them.
+            let mut hidden: HashMap<PublicId, u64> = st.ext7.get("dm_hidden").unwrap_or_default();
+            let last = st.contacts.get(&id).map_or(t, |c| c.last_activity.max(t));
+            hidden.insert(id, last);
+            st.ext7.set("dm_hidden", &hidden);
             st.contacts.get(&id).map_or(false, |c| c.accepted() || c.blocked)
         };
         self.inner.save();
@@ -696,7 +731,10 @@ impl Node {
     /// on, every friend not switched off by hand is added to my outbox file right away.
     pub fn set_backup_store(&self, s: Option<Arc<dyn BackupStore>>) {
         let linked = s.is_some();
+        *self.inner.raw_store.write().unwrap() = s.clone();
+        let s = s.map(|s| self.inner.cloud_for_this_device(s));
         *self.inner.store.write().unwrap() = s;
+        self.inner.gifs_pulled.store(false, std::sync::atomic::Ordering::SeqCst); // a (new) cloud: see what GIFs it has
         if linked { let i = self.inner.clone(); tokio::spawn(async move { i.backup_everyone().await; }); }
     }
     pub fn has_backup_store(&self) -> bool { self.inner.store.read().unwrap().is_some() }
@@ -863,6 +901,7 @@ impl Inner {
         self.send_replacing(to, Payload::Pronouns(p), Q_PRONOUNS)
     }
     pub(crate) fn profile_targets_pub(&self, st: &State) -> Vec<PublicId> { self.profile_targets(st) }
+    pub(crate) fn send_replacing_pub(self: &Arc<Self>, to: PublicId, p: Payload, mark: MsgId) -> Result<(), NodeError> { self.send_replacing(to, p, mark) }
     fn send_replacing(self: &Arc<Self>, to: PublicId, p: Payload, mark: MsgId) -> Result<(), NodeError> {
         if let Some(c) = self.st().contacts.get_mut(&to) { c.queue.retain(|q| q.msg_id != Some(mark)); }
         self.send_durable(to, p, Some(mark))
@@ -968,9 +1007,11 @@ impl Inner {
             let c = st.contacts.get_mut(&to).ok_or(NodeError::NoSuchContact)?;
             if c.blocked { return Err(NodeError::Blocked); }
             // Text, deletes and my profile (so friends get it while I'm offline). Never attachments.
-            let backup = matches!(p, Payload::Text { .. } | Payload::Delete { .. } | Payload::Card { .. } | Payload::Avatar(_) | Payload::Banner(_) | Payload::Profile(_) | Payload::Pronouns(_) | Payload::Edit { .. });
-            let frame = c.session.seal(&p)?;
+            let backup = matches!(p, Payload::Text { .. } | Payload::Delete { .. } | Payload::Card { .. } | Payload::Avatar(_) | Payload::Banner(_) | Payload::Profile(_) | Payload::Pronouns(_) | Payload::Edit { .. } | Payload::Servers(_));
+            let _ = c;
+            let frame = crate::devices::seal_to(&mut st, to, &p)?;
             let counter = frame_counter(&frame).ok_or(reaper_core::Error::Crypto)?;
+            let Some(c) = st.contacts.get_mut(&to) else { return Err(NodeError::NoSuchContact) };
             c.queue.push(Queued { counter, frame, msg_id, queued_at: now(), backup });
         }
         self.save();
@@ -984,7 +1025,8 @@ impl Inner {
         let Some(conn) = self.conn_for(to) else { return false };
         let frame = {
             let mut st = self.st();
-            match st.contacts.get_mut(&to).filter(|c| !c.blocked).map(|c| c.session.seal(&p)) { Some(Ok(f)) => f, _ => return false }
+            if st.contacts.get(&to).map_or(true, |c| c.blocked) { return false; }
+            match crate::devices::seal_to(&mut st, to, &p) { Ok(f) => f, _ => return false }
         };
         let ok = self.send_wire(&conn, &Wire::Sealed(frame)).await;
         if !ok { self.drop_conn(to, conn.id); }
@@ -1027,8 +1069,8 @@ impl Inner {
     pub(crate) fn dial(self: &Arc<Self>, id: PublicId) -> BoxFut<'static, Option<Arc<Conn>>> {
         let this = self.clone();
         Box::pin(async move {
-            let (onion, tag) = this.dial_info(id)?;
-            let io = match timeout(DIAL_TIMEOUT, this.transport.connect(&onion)).await { Ok(Ok(io)) => io, _ => return None };
+            let (_, tag) = this.dial_info(id)?;
+            let io = this.connect_any(this.dial_targets(id)).await?;
             let (conn, rd) = this.new_conn(io);
             if !this.send_wire(&conn, &Wire::Hi { tag }).await { return None; }
             this.register_conn(id, conn.clone());
@@ -1038,6 +1080,24 @@ impl Inner {
             Some(conn)
         })
     }
+    /// Connect to the first of `onions` that answers (a friend's devices, tried at once).
+    pub(crate) async fn connect_any(&self, onions: Vec<String>) -> Option<BoxIo> {
+        if onions.len() <= 1 {
+            let o = onions.into_iter().next()?;
+            return match timeout(DIAL_TIMEOUT, self.transport.connect(&o)).await { Ok(Ok(io)) => Some(io), _ => None };
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for o in onions {
+            let t = self.transport.clone();
+            set.spawn(async move { timeout(DIAL_TIMEOUT, t.connect(&o)).await.ok().and_then(|r| r.ok()) });
+        }
+        while let Some(r) = set.join_next().await {
+            if let Ok(Some(io)) = r { set.abort_all(); return Some(io); }
+        }
+        None
+    }
+    /// A server member: their entry lists every device's address (space-separated).
+    pub(crate) async fn connect_member(&self, onions: &str) -> Option<BoxIo> { self.connect_any(onions.split_whitespace().map(String::from).collect()).await }
     /// First ephemeral frames on a new stream: presence + activity.
     async fn greet(self: &Arc<Self>, id: PublicId) {
         if !self.st().contacts.get(&id).map_or(false, |c| c.accepted()) { return; }
@@ -1048,6 +1108,7 @@ impl Inner {
         let a = self.my_activity.lock().unwrap().clone();
         if a.is_some() { self.send_ephemeral(id, Payload::Activity(a)).await; }
         self.send_have(id).await;
+        self.send_devices_if_needed(id);
     }
 
     /// Make sure there's a stream, then write everything in the queue the peer hasn't acked.
@@ -1055,6 +1116,14 @@ impl Inner {
         if self.stopping() { return false; }
         let lock = self.lock_for(id);
         let _g = lock.lock().await;
+        let had_conn = self.conn_for(id).is_some();
+        if self.flush_once(id).await { return true; }
+        // The stream I had just died (that device went offline?): dial again at once, which
+        // tries all their devices, instead of waiting for the retry backoff.
+        if had_conn && !self.stopping() && self.flush_once(id).await { return true; }
+        false
+    }
+    async fn flush_once(self: &Arc<Self>, id: PublicId) -> bool {
         let conn = match self.conn_for(id) {
             Some(c) => c,
             None => match self.dial(id).await {
@@ -1176,6 +1245,8 @@ impl Inner {
                 ok
             }
             (Wire::SyncDone, Kind::Sync) => { self.on_sync_done(); false }
+            (Wire::SibHi { tag, dev }, Kind::Unknown) => self.on_sib_hi(tag, dev, kind),
+            (Wire::SibFrame { seq, data }, Kind::Sibling(dev)) => { let dev = *dev; self.on_sib_frame(dev, seq, data, conn).await }
             (Wire::Sealed(frame), Kind::Friend(id)) => { let id = *id; self.on_sealed(id, frame, conn).await; true }
             (Wire::Ack { n }, Kind::Friend(id)) => { self.on_ack(*id, n); true }
             (Wire::Refused { .. }, _) => false,
@@ -1188,7 +1259,9 @@ impl Inner {
         }
     }
 
-    async fn on_hello(self: &Arc<Self>, h: Hello, conn: &Arc<Conn>, kind: &mut Kind) -> bool {
+    /// A friend request (a Hello) made with one of my friend strings: the same checks whether it came
+    /// over Tor or was left in my cloud. Ok = a new incoming request.
+    pub(crate) fn take_hello(self: &Arc<Self>, h: &Hello) -> Result<PublicId, &'static str> {
         let t = now();
         let outcome: Result<PublicId, &'static str> = {
             let mut st = self.st();
@@ -1212,30 +1285,38 @@ impl Inner {
                 }
             }
         };
-        match outcome {
+        if let Ok(id) = outcome {
+            self.save();
+            let name = self.st().contacts.get(&id).map(|c| c.display_name()).unwrap_or_default();
+            self.emit(Event::FriendRequest(id));
+            self.emit(Event::Notify { title: "Friend request".into(), body: name, ping: true });
+            let _ = self.send_profile(id); // tells them our name (names are the only thing allowed before accepting)
+        }
+        outcome
+    }
+    async fn on_hello(self: &Arc<Self>, h: Hello, conn: &Arc<Conn>, kind: &mut Kind) -> bool {
+        // Hold their send lock until this stream is registered: otherwise the reply queued by
+        // `take_hello` can race ahead, dial a second stream, and they wait on this one for nothing.
+        let lock = self.lock_for(h.id);
+        let _g = lock.lock().await;
+        match self.take_hello(&h) {
             Err(reason) => { let _ = self.send_wire(conn, &Wire::Refused { reason: reason.into() }).await; false }
-            Ok(id) => {
-                self.save();
-                *kind = Kind::Friend(id);
-                self.register_conn(id, conn.clone());
-                let name = self.st().contacts.get(&id).map(|c| c.display_name()).unwrap_or_default();
-                self.emit(Event::FriendRequest(id));
-                self.emit(Event::Notify { title: "Friend request".into(), body: name, ping: true });
-                let _ = self.send_profile(id); // tells them our name (names are the only thing allowed before accepting)
-                true
-            }
+            Ok(id) => { *kind = Kind::Friend(id); self.register_conn(id, conn.clone()); true }
         }
     }
 
     async fn on_sealed(self: &Arc<Self>, id: PublicId, frame: Vec<u8>, conn: &Arc<Conn>) {
         let Some(n) = frame_counter(&frame) else { return };
-        let (res, dup, blocked) = {
+        let (res, dup, blocked, refused) = {
             let mut st = self.st();
-            let Some(c) = st.contacts.get_mut(&id) else { return };
-            let r = c.session.open(&frame);
-            let dup = matches!(r, Err(reaper_core::Error::Replay)) && n < c.session.recv_position();
-            (r, dup, c.blocked)
+            let Some(blocked) = st.contacts.get(&id).map(|c| c.blocked) else { return };
+            let (r, dup) = crate::devices::open_from(&mut st, id, &frame);
+            // From a device they unlinked: acknowledged (so it stops resending) but not used.
+            let dev = reaper_core::session::frame_device(&frame);
+            let refused = matches!(&r, Ok(p) if !crate::devices::device_allowed(&st, id, dev, p));
+            (r, dup, blocked, refused)
         };
+        if refused { self.save(); let _ = self.send_wire(conn, &Wire::Ack { n }).await; return; }
         if blocked { return; }
         match res {
             Ok(p) => {
@@ -1389,6 +1470,8 @@ impl Inner {
             }
             Payload::Have { since, ids } => self.on_have(id, since, ids),
             Payload::GroupInvite { file } => { if file.len() <= 4 * 1024 * 1024 { self.on_group_invite(id, &file); } }
+            Payload::Servers(list) => self.on_friend_servers(id, list),
+            Payload::Devices { ver, devs } => self.on_friend_devices(id, ver, devs),
             Payload::Pronouns(p) => {
                 let p: String = p.trim().chars().take(40).collect();
                 let mut st = self.st();
@@ -1463,6 +1546,7 @@ impl Inner {
                 self.emit(Event::ContactUpdated(id));
             }
             Payload::Call(sig) => self.on_call_signal(id, sig),
+            Payload::CallDevice { call_id, onion } => self.on_call_device(id, call_id, onion),
             Payload::Ack { .. } => {}
         }
     }
@@ -1531,7 +1615,9 @@ impl Inner {
         if onion.is_empty() { return; }
         let (changed, ids) = {
             let mut st = self.st();
-            let changed = !st.my_onion.is_empty() && st.my_onion != onion;
+            // With several devices the device list says where I am (each device has its own address).
+            let several = st.ext7.get::<crate::devices::DeviceList>("my_devices").map_or(false, |l| l.devs.len() > 1);
+            let changed = !st.my_onion.is_empty() && st.my_onion != onion && !several;
             st.my_onion = onion.clone();
             (changed, st.contacts.values().filter(|c| !c.blocked && c.request != FriendState::Removed).map(|c| c.id).collect::<Vec<_>>())
         };
@@ -1576,6 +1662,12 @@ impl Inner {
             self.backup_pass().await;
             self.launch_scan(t).await;
             self.poll_unconnected_friends(t).await;
+            self.share_servers_tick(t);
+            { let i = self.clone(); tokio::spawn(async move { i.friend_inbox_tick(t).await; }); }
+            { let i = self.clone(); tokio::spawn(async move { i.gif_tick(t).await; }); }
+            { let i = self.clone(); tokio::spawn(async move { i.devices_tick(t).await; }); }
+            { let i = self.clone(); tokio::spawn(async move { i.cloud_account_tick(t, false).await; }); }
+            if self.restore_pending() { let i = self.clone(); tokio::spawn(async move { i.restore_from_cloud().await; }); }
         }
     }
 
@@ -1674,7 +1766,12 @@ impl Inner {
                     .filter(|q| q.backup && q.queued_at + grace <= t && oldest.map_or(true, |o| q.queued_at >= o))
                     .map(|q| (q.counter, q.frame.clone(), q.msg_id, q.queued_at)).collect();
                 frames.sort_by_key(|f| f.0);
-                let counters: Vec<u64> = frames.iter().map(|f| f.0).collect();
+                // My other devices' undelivered texts for them (only device 0 writes the cloud).
+                let relayed: Vec<(u64, Vec<u8>, Option<MsgId>, u64)> = crate::devices::relayed_frames(&st, &c.id).into_iter()
+                    .filter(|f| oldest.map_or(true, |o| f.2 >= o)).map(|(n, f, at)| (n, f, None, at)).collect();
+                let mut counters: Vec<u64> = frames.iter().map(|f| f.0).collect();
+                counters.extend(relayed.iter().map(|f| *blake3::hash(&f.1).as_bytes()).map(|h| u64::from_le_bytes(h[..8].try_into().unwrap())));
+                frames.extend(relayed);
                 let digest = *blake3::hash(&postcard::to_allocvec(&counters).unwrap_or_default()).as_bytes();
                 if c.backup_digest != Some(digest) { changed = true; }
                 let me_init = c.session.is_initiator();
@@ -1688,7 +1785,11 @@ impl Inner {
         let data = loop {
             let raw: Option<Vec<Vec<u8>>> = entries.iter().map(|e| {
                 let inner = backup::seal_container(&e.key, &e.frames.iter().map(|f| f.1.clone()).collect::<Vec<_>>())?;
-                postcard::to_allocvec(&(e.tag, inner)).ok()
+                // Then the newest message number, for the friend's phone to see "something new" (see bgcheck).
+                let newest = e.frames.iter().map(|f| f.0).max().unwrap_or(0);
+                let mut entry = postcard::to_allocvec(&(e.tag, inner)).ok()?;
+                entry.extend(backup::entry_trailer(&backup::notify_key(&e.key), newest));
+                Some(entry)
             }).collect();
             if let Some(d) = raw.and_then(|r| backup::seal_container(&outer, &r)) { break d; }
             let Some(e) = entries.iter_mut().filter(|e| !e.frames.is_empty()).min_by_key(|e| e.frames[0].3) else { return };
@@ -1752,6 +1853,12 @@ impl Inner {
                 }).or_else(|| backup::open_container(&ok, &data).map(|_| vec![])), // I'm not in it (yet): nothing for me
                 None => backup::open_container(&key, &data),
             };
+            // For the phone's background check: how big my entry is now (it compares against this).
+            if let Some(ok) = outer {
+                let nkey = backup::notify_key(&key);
+                let ctr = backup::open_container(&ok, &data).and_then(|es| es.iter().find(|e| postcard::from_bytes::<([u8; 16], Vec<u8>)>(e).map_or(false, |(t, _)| t == tag)).map(|e| backup::read_trailer(&nkey, e))).flatten();
+                if let Some(ctr) = ctr { let mut st = self.st(); let mut m: HashMap<PublicId, u64> = st.ext7.get("bg_len").unwrap_or_default(); m.insert(id, ctr); st.ext7.set("bg_len", &m); }
+            }
             let Some(frames) = frames else { continue };
             for f in frames { self.ingest(id, f); }
             if let Some(c) = self.st().contacts.get_mut(&id) { c.their_digest = Some(digest); }
@@ -1762,11 +1869,20 @@ impl Inner {
 
     /// Open a frame that arrived without a stream (from a friend's backup).
     fn ingest(self: &Arc<Self>, id: PublicId, frame: Vec<u8>) {
-        let res = { let mut st = self.st(); match st.contacts.get_mut(&id) { Some(c) if !c.blocked && c.accepted() => c.session.open(&frame), _ => return } };
+        let res = {
+            let mut st = self.st();
+            match st.contacts.get(&id).map(|c| !c.blocked && c.accepted()) {
+                Some(true) => match crate::devices::open_from(&mut st, id, &frame).0 {
+                    Ok(p) if !crate::devices::device_allowed(&st, id, reaper_core::session::frame_device(&frame), &p) => return,
+                    r => r,
+                },
+                _ => return,
+            }
+        };
         if let Ok(p) = res {
             self.save();
             // Only text, deletes and profile parts are ever published; ignore anything else defensively.
-            if matches!(p, Payload::Text { .. } | Payload::Delete { .. } | Payload::Card { .. } | Payload::Avatar(_) | Payload::Banner(_) | Payload::Profile(_) | Payload::Pronouns(_) | Payload::Edit { .. }) { self.on_payload(id, p); }
+            if matches!(p, Payload::Text { .. } | Payload::Delete { .. } | Payload::Card { .. } | Payload::Avatar(_) | Payload::Banner(_) | Payload::Profile(_) | Payload::Pronouns(_) | Payload::Edit { .. } | Payload::Servers(_)) { self.on_payload(id, p); }
         }
     }
 }

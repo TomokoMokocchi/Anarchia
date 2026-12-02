@@ -6,3 +6,6 @@ dist/*.deb
 dist/vm/
 dist/*.WebView2/
 dist/anarchia.exe
+dist/*.apk
+dist/Anarchia.app/
+dist/*.dmg

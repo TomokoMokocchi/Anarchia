@@ -166,6 +166,18 @@ pub fn install_fonts(ctx: &eframe::egui::Context) {
             &["C:\\Windows\\Fonts\\LeelawUI.ttf", "C:\\Windows\\Fonts\\leelawad.ttf", "C:\\Windows\\Fonts\\tahoma.ttf"],
             &["C:\\Windows\\Fonts\\seguisym.ttf"],
         ]
+    } else if cfg!(target_os = "android") {
+        &[
+            &["/system/fonts/NotoSansCJK-Regular.ttc", "/system/fonts/DroidSansFallback.ttf"],
+            &["/system/fonts/NotoNaskhArabic-Regular.ttf", "/system/fonts/NotoSansArabic-Regular.ttf"],
+            &["/system/fonts/NotoSansDevanagari-VF.ttf", "/system/fonts/NotoSansDevanagari-Regular.ttf"],
+            &["/system/fonts/NotoSansBengali-VF.ttf", "/system/fonts/NotoSansBengali-Regular.ttf"],
+            &["/system/fonts/NotoSansThai-Regular.ttf"],
+            // Arrows, dots and other symbols the default font lacks.
+            &["/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf"],
+            &["/system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf"],
+            &["/system/fonts/DroidSans.ttf", "/system/fonts/Roboto-Regular.ttf"],
+        ]
     } else if cfg!(target_os = "macos") {
         &[
             &["/System/Library/Fonts/Hiragino Sans GB.ttc", "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc"],

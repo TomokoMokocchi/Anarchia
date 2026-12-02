@@ -163,7 +163,8 @@ impl CallAudio {
         let knobs = Knobs::new(v, peer_vol, share_vol);
         let play = Arc::new(Mutex::new(Playback::new()));
         let mut errors = vec![];
-        let input = find_input(v.input_device.as_deref()).ok_or_else(|| "no microphone found".to_string()).and_then(|d| {
+        let mic_ok = crate::platform::mic_allowed(true);
+        let input = if !mic_ok { Err(crate::platform::MIC_WAIT.to_string()) } else { find_input(v.input_device.as_deref()).ok_or_else(|| "no microphone found".to_string()) }.and_then(|d| {
             let (k, n) = (knobs.clone(), node.clone());
             capture_stream(&d, false, move |mut pcm| {
                 apply_gain(&mut pcm, k.input_gain.get()); // my mic boost happens before anything is sent
@@ -234,6 +235,7 @@ pub enum Source { Monitor(u32), Window(u32) }
 pub struct SourceInfo { pub source: Source, pub label: String, pub app: String }
 
 /// Monitors first, then visible program windows.
+#[cfg(not(target_os = "android"))]
 pub fn list_sources() -> Vec<SourceInfo> {
     let mut v = vec![];
     if let Ok(ms) = xcap::Monitor::all() {
@@ -256,6 +258,7 @@ pub fn list_sources() -> Vec<SourceInfo> {
     v
 }
 
+#[cfg(not(target_os = "android"))]
 fn capture(src: &Source) -> Option<Frame> {
     let img = match src {
         Source::Monitor(id) => xcap::Monitor::all().ok()?.into_iter().find(|m| m.id().ok() == Some(*id))?.capture_image().ok()?,
@@ -265,6 +268,16 @@ fn capture(src: &Source) -> Option<Frame> {
 }
 
 /// Live screenshare settings (changeable while sharing).
+/// Phones: the whole screen (Android asks the user when sharing starts).
+#[cfg(target_os = "android")]
+pub fn list_sources() -> Vec<SourceInfo> { vec![SourceInfo { source: Source::Monitor(0), label: "Phone screen".into(), app: String::new() }] }
+#[cfg(target_os = "android")]
+fn capture(_src: &Source) -> Option<Frame> {
+    let jpg = crate::platform::screen_take()?;
+    let img = image::load_from_memory(&jpg).ok()?.to_rgba8();
+    Some(Frame::from_rgba(img.width(), img.height(), img.as_raw()))
+}
+
 pub struct ShareKnobs { pub fps: AtomicU32, pub height: AtomicU32, pub quality: AtomicU32, pub audio_volume: AtomicF32, pub stop: AtomicBool, pub sent: AtomicU32, pub error: Mutex<Option<String>> }
 
 pub struct ScreenShare { pub knobs: Arc<ShareKnobs>, _audio: Option<cpal::Stream>, pub audio_error: Option<String> }
@@ -276,9 +289,20 @@ impl ScreenShare {
             audio_volume: AtomicF32::new(s.audio_volume), stop: AtomicBool::new(false), sent: AtomicU32::new(0), error: Mutex::new(None),
         });
         let (k, n) = (knobs.clone(), node.clone());
+        // Phones: Android asks the user first; frames start once they've said yes.
+        #[cfg(target_os = "android")]
+        crate::platform::screen_request();
         std::thread::Builder::new().name("screenshare".into()).spawn(move || {
             let mut fails = 0;
             while !k.stop.load(Ordering::Relaxed) {
+                #[cfg(target_os = "android")]
+                {
+                    let s = crate::platform::screen_state();
+                    if s == "asking" { std::thread::sleep(Duration::from_millis(200)); continue; }
+                    if s == "denied" { *k.error.lock().unwrap() = Some("Screen sharing wasn't allowed.".into()); break; }
+                    if let Some(e) = s.strip_prefix("error: ") { *k.error.lock().unwrap() = Some(format!("Screen sharing failed: {e}")); break; }
+                    if s.is_empty() { *k.error.lock().unwrap() = Some("Screen sharing stopped.".into()); break; }
+                }
                 let t0 = Instant::now();
                 let frame_time = Duration::from_secs_f64(1.0 / k.fps.load(Ordering::Relaxed).max(1) as f64);
                 match capture(&src) {
@@ -288,17 +312,24 @@ impl ScreenShare {
                             if n.send_media(Track::Screen, jpg) { k.sent.fetch_add(1, Ordering::Relaxed); }
                         }
                     }
-                    None => { fails += 1; if fails > 20 { *k.error.lock().unwrap() = Some("The window or screen can't be captured any more (closed?).".into()); break; } }
+                    // (Phones: the screen only sends a frame when something on it changes.)
+                    None => { fails += 1; if fails > 20 && !cfg!(target_os = "android") { *k.error.lock().unwrap() = Some("The window or screen can't be captured any more (closed?).".into()); break; } }
                 }
                 if let Some(rest) = frame_time.checked_sub(t0.elapsed()) { std::thread::sleep(rest); }
             }
         }).ok();
-        let (audio, audio_error) = if s.audio { match share_audio(node, &knobs, output_device) { Ok(a) => (Some(a), None), Err(e) => (None, Some(e)) } } else { (None, None) };
+        let (audio, audio_error) = if s.audio && !cfg!(target_os = "android") { match share_audio(node, &knobs, output_device) { Ok(a) => (Some(a), None), Err(e) => (None, Some(e)) } } else { (None, None) };
         ScreenShare { knobs, _audio: audio, audio_error }
     }
     pub fn has_audio(&self) -> bool { self._audio.is_some() }
 }
-impl Drop for ScreenShare { fn drop(&mut self) { self.knobs.stop.store(true, Ordering::Relaxed); } }
+impl Drop for ScreenShare {
+    fn drop(&mut self) {
+        self.knobs.stop.store(true, Ordering::Relaxed);
+        #[cfg(target_os = "android")]
+        crate::platform::screen_stop();
+    }
+}
 
 /// The computer's sound, for a screenshare.
 fn share_audio(node: &Node, k: &Arc<ShareKnobs>, output_device: Option<&str>) -> Result<cpal::Stream, String> {
@@ -319,6 +350,7 @@ fn share_audio(node: &Node, k: &Arc<ShareKnobs>, output_device: Option<&str>) ->
 pub struct MicTest { _s: cpal::Stream, pub level: Arc<AtomicF32> }
 impl MicTest {
     pub fn start(device: Option<&str>, gain: Arc<AtomicF32>) -> Result<MicTest, String> {
+        if !crate::platform::mic_allowed(true) { return Err(crate::platform::MIC_WAIT.into()); }
         let d = find_input(device).ok_or("no microphone found")?;
         let level_out = Arc::new(AtomicF32::new(0.0));
         let l2 = level_out.clone();
@@ -366,7 +398,8 @@ impl GroupAudio {
         let knobs = Knobs::new(v, 1.0, 1.0);
         let mixer = Arc::new(Mutex::new(Mixer::default()));
         let mut errors = vec![];
-        let input = find_input(v.input_device.as_deref()).ok_or_else(|| "no microphone found".to_string()).and_then(|d| {
+        let mic_ok = crate::platform::mic_allowed(true);
+        let input = if !mic_ok { Err(crate::platform::MIC_WAIT.to_string()) } else { find_input(v.input_device.as_deref()).ok_or_else(|| "no microphone found".to_string()) }.and_then(|d| {
             let (k, n) = (knobs.clone(), node.clone());
             capture_stream(&d, false, move |mut pcm| {
                 apply_gain(&mut pcm, k.input_gain.get());
@@ -400,7 +433,17 @@ pub fn spawn_voice_receiver(rt: &tokio::runtime::Runtime, mut rx: tokio::sync::m
 // through `nokhwa`: nothing extra to install. Frames come as MJPEG, YUYV or NV12 and are decoded here.
 
 /// Cameras on this computer, by name.
+#[cfg(target_os = "android")]
+pub fn list_cameras() -> Vec<String> { crate::platform::cam_list().into_iter().map(|(_, n)| n).collect() }
+#[cfg(not(target_os = "android"))]
 pub fn list_cameras() -> Vec<String> {
+    // macOS asks the user once for camera access; cameras can't be listed before that.
+    #[cfg(target_os = "macos")]
+    {
+        static ASKED: std::sync::Once = std::sync::Once::new();
+        ASKED.call_once(|| nokhwa::nokhwa_initialize(|_granted| {}));
+        if !nokhwa::nokhwa_check() { return vec![]; }
+    }
     nokhwa::query(nokhwa::utils::ApiBackend::Auto).map(|v| v.into_iter().map(|c| c.human_name()).collect()).unwrap_or_default()
 }
 
@@ -408,6 +451,7 @@ const CAM_W: u32 = 640;
 const CAM_H: u32 = 360;
 
 /// One camera frame -> RGBA at its own size.
+#[cfg(not(target_os = "android"))]
 fn decode_frame(f: &nokhwa::Buffer) -> Option<image::RgbaImage> {
     use nokhwa::utils::FrameFormat;
     let (w, h) = (f.resolution().width(), f.resolution().height());
@@ -458,6 +502,36 @@ fn letterbox(img: &image::RgbaImage) -> image::RgbaImage {
 
 /// My camera, sent as the call's video track (360p, ~15 FPS). Keeps the last frame for the self-view.
 pub struct Camera { stop: Arc<AtomicBool>, pub preview: Arc<Mutex<Option<ColorImage>>>, pub error: Arc<Mutex<Option<String>>>, pub sent: Arc<AtomicU32> }
+#[cfg(target_os = "android")]
+impl Camera {
+    /// Android's camera (CamCapture.java hands over JPEG frames), sent like the desktop camera.
+    pub fn start(node: Option<&Node>, device: Option<&str>, ctx: eframe::egui::Context) -> Result<Camera, String> {
+        let id = device.and_then(|d| crate::platform::cam_list().into_iter().find(|(_, n)| n == d).map(|(i, _)| i)).unwrap_or_default();
+        let turn = crate::platform::cam_start(&id)?;
+        let (stop, preview, error, sent) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)), Arc::new(AtomicU32::new(0)));
+        let (st, pv, er, se, n) = (stop.clone(), preview.clone(), error.clone(), sent.clone(), node.cloned());
+        std::thread::Builder::new().name("camera".into()).spawn(move || {
+            while !st.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(66)); // ~15 FPS
+                if let Some(e) = crate::platform::cam_error() { *er.lock().unwrap() = Some(e); ctx.request_repaint(); break; }
+                let Some(jpg) = crate::platform::cam_take() else { continue };
+                let Ok(img) = image::load_from_memory(&jpg) else { continue };
+                // Upright as the phone is held (portrait).
+                let img = match turn { 90 => img.rotate90(), 180 => img.rotate180(), 270 => img.rotate270(), _ => img };
+                let img = letterbox(&img.to_rgba8());
+                *pv.lock().unwrap() = Some(ColorImage::from_rgba_unmultiplied([CAM_W as usize, CAM_H as usize], img.as_raw()));
+                if let Some(n) = &n {
+                    let fr = Frame::from_rgba(CAM_W, CAM_H, img.as_raw());
+                    if let Ok(jpg) = encode_screen(&fr, CAM_H, 55) { if n.send_media(Track::Video, jpg) { se.fetch_add(1, Ordering::Relaxed); } }
+                }
+                ctx.request_repaint();
+            }
+            crate::platform::cam_stop();
+        }).map_err(|e| e.to_string())?;
+        Ok(Camera { stop, preview, error, sent })
+    }
+}
+#[cfg(not(target_os = "android"))]
 impl Camera {
     /// `node` = None: preview only (camera test in Settings). `device` = a name from `list_cameras` (None = the first).
     pub fn start(node: Option<&Node>, device: Option<&str>, ctx: eframe::egui::Context) -> Result<Camera, String> {
@@ -518,7 +592,17 @@ pub const KNOWN_GAMES: &[(&str, &str)] = &[
     ("factorio", "Factorio"), ("satisfactory", "Satisfactory"), ("subnautica", "Subnautica"), ("hearthstone", "Hearthstone"), ("wow", "World of Warcraft"),
 ];
 
+#[cfg(target_os = "android")]
+pub struct GameDetector;
+#[cfg(target_os = "android")]
+impl GameDetector {
+    pub fn new() -> Self { GameDetector }
+    pub fn detect(&mut self, _custom: &[(String, String)]) -> Option<String> { None }
+    pub fn running(&mut self) -> Vec<String> { vec![] }
+}
+#[cfg(not(target_os = "android"))]
 pub struct GameDetector { sys: Option<sysinfo::System> }
+#[cfg(not(target_os = "android"))]
 impl GameDetector {
     pub fn new() -> Self { GameDetector { sys: sysinfo::System::new().ok() } }
     /// The first running process that matches a known or custom game.

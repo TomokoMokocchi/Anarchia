@@ -19,6 +19,8 @@ use std::collections::HashMap;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 const MAX_SKIP: u64 = 1000;
+/// How far ahead a frame may be (frames in between went to another of my devices): stepped over.
+const MAX_JUMP: u64 = 200_000;
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Hello {
@@ -104,8 +106,9 @@ impl Session {
         let mk = if n < rn {
             skipped.remove(&n).ok_or(Error::Replay)? // already seen, or too old
         } else {
-            if n - rn > MAX_SKIP { return Err(Error::Replay); }
-            while rn < n { let (mk, nx) = step(&ck); skipped.insert(rn, mk); ck = nx; rn += 1; }
+            if n - rn > MAX_JUMP { return Err(Error::Replay); }
+            // Far ahead (another of my devices took the ones in between): step over them, keep only the last MAX_SKIP.
+            while rn < n { let (mk, nx) = step(&ck); if n - rn <= MAX_SKIP { skipped.insert(rn, mk); } ck = nx; rn += 1; }
             let (mk, nx) = step(&ck);
             ck = nx;
             rn += 1;
@@ -156,5 +159,95 @@ fn step(ck: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
 }
 fn nonce(n: u64) -> [u8; 12] { let mut o = [0u8; 12]; o[4..].copy_from_slice(&n.to_le_bytes()); o }
 
-/// Counter at the front of a sealed frame.
-pub fn frame_counter(frame: &[u8]) -> Option<u64> { Some(u64::from_le_bytes(frame.get(..8)?.try_into().ok()?)) }
+/// Counter at the front of a sealed frame (either format).
+pub fn frame_counter(frame: &[u8]) -> Option<u64> {
+    let mut b: [u8; 8] = frame.get(..8)?.try_into().ok()?;
+    if b[7] == DEV_MARK { b[7] = 0; }
+    Some(u64::from_le_bytes(b))
+}
+/// Which of the sender's devices sealed this frame (0 = the original device / legacy format).
+pub fn frame_device(frame: &[u8]) -> u32 {
+    if frame.len() >= 12 && frame[7] == DEV_MARK { u32::from_le_bytes(frame[8..12].try_into().unwrap()) } else { 0 }
+}
+
+// ---------------- multi-device ----------------
+// Device 0 (the account's original device) uses the session's own chains, as always. Any other
+// device d sends on its own chain, derived from the root: `HKDF(root, "reaper/dev/{i|r}" || d)`,
+// so devices never share a counter. Frames from device d: `n (7 bytes LE) || DEV_MARK || d (4 bytes
+// LE) || ciphertext`. Legacy frames' 8th byte is always 0 (counters stay below 2^56).
+const DEV_MARK: u8 = 0xDE;
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+struct RecvChain { ck: [u8; 32], n: u64, skipped: HashMap<u64, [u8; 32]> }
+
+/// The per-device chains of one session: my device's send chain and the receive chains of the
+/// peer's devices. Kept next to the `Session` (stored separately, so old data still loads).
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+pub struct DevChains {
+    /// My send chain (only when my device isn't 0): (device, chain key, next counter).
+    send: Option<(u32, [u8; 32], u64)>,
+    /// The peer's devices (other than 0).
+    recv: HashMap<u32, RecvChain>,
+}
+
+impl Session {
+    fn dev_chain(&self, initiator_side: bool, dev: u32) -> [u8; 32] {
+        let hk = Hkdf::<Sha256>::new(None, &self.root);
+        let mut o = [0u8; 32];
+        hk.expand(&[if initiator_side { &b"reaper/dev/i"[..] } else { &b"reaper/dev/r"[..] }, &dev.to_le_bytes()[..]].concat(), &mut o).unwrap();
+        o
+    }
+    fn dev_aad(&self, writer_initiator: bool, dev: u32) -> Vec<u8> {
+        let ob = if writer_initiator == self.initiator { &self.outbox_id } else { &self.peer_outbox_id };
+        [ob.as_bytes(), &dev.to_le_bytes()[..]].concat()
+    }
+    /// Seal as device `my_dev` (0 = the original device: the classic format and chain).
+    pub fn seal_as(&mut self, chains: &mut DevChains, my_dev: u32, p: &Payload, max_frame: usize) -> Result<Vec<u8>> {
+        if my_dev == 0 { return self.seal_max(p, max_frame); }
+        let plain = postcard::to_allocvec(p)?;
+        let size = 12 + plain.len() + 16;
+        if size > max_frame { return Err(Error::TooLargeForMailbox(size)); }
+        let (ck, n) = match chains.send { Some((d, ck, n)) if d == my_dev => (ck, n), _ => (self.dev_chain(self.initiator, my_dev), 0) };
+        if n >= 1 << 56 { return Err(Error::Crypto); }
+        let (mk, next) = step(&ck);
+        chains.send = Some((my_dev, next, n + 1));
+        let ct = ChaCha20Poly1305::new((&mk).into())
+            .encrypt(Nonce::from_slice(&dev_nonce(my_dev, n)), AeadPayload { msg: &plain, aad: &self.dev_aad(self.initiator, my_dev) })
+            .map_err(|_| Error::Crypto)?;
+        let mut head = n.to_le_bytes();
+        head[7] = DEV_MARK;
+        Ok([&head[..], &my_dev.to_le_bytes()[..], &ct].concat())
+    }
+    /// Open a frame from any of the peer's devices.
+    pub fn open_any(&mut self, chains: &mut DevChains, frame: &[u8]) -> Result<Payload> {
+        let dev = frame_device(frame);
+        if dev == 0 { return self.open(frame); }
+        if frame.len() < 12 + 16 { return Err(Error::Crypto); }
+        let n = frame_counter(frame).ok_or(Error::Crypto)?;
+        let peer_init = !self.initiator;
+        let rc = chains.recv.get(&dev).cloned().unwrap_or_else(|| RecvChain { ck: self.dev_chain(peer_init, dev), n: 0, skipped: HashMap::new() });
+        let (mut ck, mut rn, mut skipped) = (rc.ck, rc.n, rc.skipped);
+        let mk = if n < rn {
+            skipped.remove(&n).ok_or(Error::Replay)?
+        } else {
+            if n - rn > MAX_JUMP { return Err(Error::Replay); }
+            while rn < n { let (mk, nx) = step(&ck); if n - rn <= MAX_SKIP { skipped.insert(rn, mk); } ck = nx; rn += 1; }
+            let (mk, nx) = step(&ck);
+            ck = nx; rn += 1;
+            mk
+        };
+        let plain = ChaCha20Poly1305::new((&mk).into())
+            .decrypt(Nonce::from_slice(&dev_nonce(dev, n)), AeadPayload { msg: &frame[12..], aad: &self.dev_aad(peer_init, dev) })
+            .map_err(|_| Error::Crypto)?;
+        while skipped.len() as u64 > MAX_SKIP { if let Some(k) = skipped.keys().min().copied() { skipped.remove(&k); } }
+        // Commit only after it authenticated (and cap how many peer devices are tracked).
+        if !chains.recv.contains_key(&dev) && chains.recv.len() >= 32 { return Err(Error::Crypto); }
+        chains.recv.insert(dev, RecvChain { ck, n: rn, skipped });
+        Ok(postcard::from_bytes(&plain)?)
+    }
+    /// Next counter expected from the peer's device `dev` (duplicates are below it).
+    pub fn recv_position_of(&self, chains: &DevChains, dev: u32) -> u64 {
+        if dev == 0 { self.recv_n } else { chains.recv.get(&dev).map_or(0, |r| r.n) }
+    }
+}
+fn dev_nonce(dev: u32, n: u64) -> [u8; 12] { let mut o = [0u8; 12]; o[..4].copy_from_slice(&dev.to_le_bytes()); o[4..].copy_from_slice(&n.to_le_bytes()); o }
