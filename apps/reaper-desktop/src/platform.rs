@@ -1,12 +1,12 @@
-//! What differs between desktop and Android. File dialogs: `rfd` on desktop; on Android they
-//! return nothing for now (Android's own file picker comes later).
-#[cfg(not(target_os = "android"))]
+//! What differs between desktop and the phones (Android / iOS). File dialogs: `rfd` on desktop; on
+//! the phones they return nothing for now (each platform's own file picker comes later).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub use rfd::FileDialog;
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 #[derive(Default)]
 pub struct FileDialog;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 impl FileDialog {
     pub fn new() -> Self { FileDialog }
     pub fn set_title(self, _t: impl Into<String>) -> Self { self }
@@ -181,9 +181,12 @@ pub fn open_app_settings() {
     let r = with_bridge(|env, ctx, class| { env.call_static_method(class, "openAppSettings", "(Landroid/content/Context;)V", &[jni::objects::JValue::Object(ctx)])?; Ok(()) });
     if let Err(e) = r { tracing::warn!("app settings: {e}"); }
 }
-/// A system notification (Android; desktop uses the in-app toast and taskbar flash).
-#[cfg(not(target_os = "android"))]
+/// A system notification (phones; desktop uses the in-app toast and taskbar flash).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn system_notify(_title: &str, _body: &str) {}
+/// iOS: a silent local notification via the Objective-C glue (UNUserNotificationCenter).
+#[cfg(target_os = "ios")]
+pub fn system_notify(title: &str, body: &str) { ios::notify(title, body); }
 #[cfg(target_os = "android")]
 pub fn system_notify(title: &str, body: &str) {
     // The application context: this also runs while the screen is closed (no activity then).
@@ -203,11 +206,19 @@ pub enum PickKind { AnyFile, Image, Camera }
 /// cancelled). Android: Android's picker/camera opens and this returns None; the answer comes
 /// later from `poll_pick`.
 pub fn start_pick(kind: PickKind, title: &str) -> Option<Option<std::path::PathBuf>> {
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let d = rfd::FileDialog::new().set_title(title);
         let d = if kind == PickKind::AnyFile { d } else { d.add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif"]) };
         Some(d.pick_file())
+    }
+    // iOS: PHPickerViewController (images), UIDocumentPickerViewController (files) or the camera; the
+    // chosen file is copied into the sandbox and its path returned later by `poll_pick`.
+    #[cfg(target_os = "ios")]
+    {
+        let _ = title;
+        ios::pick(match kind { PickKind::AnyFile => 0, PickKind::Image => 1, PickKind::Camera => 2 });
+        None
     }
     #[cfg(target_os = "android")]
     {
@@ -226,10 +237,12 @@ pub fn start_pick(kind: PickKind, title: &str) -> Option<Option<std::path::PathB
         None
     }
 }
-/// Android: the picker's answer once it's there (`Some(None)` = cancelled). Desktop: always None.
+/// Phones: the picker's answer once it's there (`Some(None)` = cancelled). Desktop: always None.
 pub fn poll_pick() -> Option<Option<std::path::PathBuf>> {
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     { None }
+    #[cfg(target_os = "ios")]
+    { ios::take_picked() }
     #[cfg(target_os = "android")]
     {
         with_activity(|env, activity| {
@@ -244,12 +257,15 @@ pub fn poll_pick() -> Option<Option<std::path::PathBuf>> {
 /// Save `bytes` as a file the user keeps. Desktop: a save dialog. Android: the Downloads folder.
 /// Ok(Some(where)) / Ok(None) = cancelled.
 pub fn save_file_as(name: &str, bytes: &[u8], what: &str, ext: &str) -> Result<Option<String>, String> {
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let Some(p) = rfd::FileDialog::new().set_file_name(name).add_filter(what, &[ext]).save_file() else { return Ok(None) };
         std::fs::write(&p, bytes).map_err(|e| e.to_string())?;
         Ok(Some(p.display().to_string()))
     }
+    // iOS: write into the app's Documents folder (visible in the Files app) and return the path.
+    #[cfg(target_os = "ios")]
+    { let _ = (what, ext); Ok(ios::save(name, bytes)) }
     #[cfg(target_os = "android")]
     {
         let _ = (what, ext);
@@ -295,10 +311,14 @@ pub fn open_sign_in(ctx: &eframe::egui::Context, url: &str) {
         });
         if let Err(e) = r { tracing::warn!("sign-in window: {e}"); }
     }
-    #[cfg(not(target_os = "android"))]
+    // iOS: Anarchia's own WKWebView window (like Android), so the redirect back to 127.0.0.1 reaches
+    // the app's local listener.
+    #[cfg(target_os = "ios")]
+    { let _ = ctx; ios::web_open(url); }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     ctx.open_url(eframe::egui::OpenUrl::new_tab(url));
 }
-/// Close the in-app sign-in window (Android; the sign-in finished).
+/// Close the in-app sign-in / web window (phones; the sign-in or player finished).
 pub fn close_sign_in() {
     #[cfg(target_os = "android")]
     {
@@ -309,9 +329,30 @@ pub fn close_sign_in() {
             Ok(())
         });
     }
+    #[cfg(target_os = "ios")]
+    ios::web_close();
 }
 
-// ---------------- the camera on Android (CamCapture.java) ----------------
+// ---------------- the camera on the phones (Android: CamCapture.java; iOS: AVCaptureSession) ------
+
+// iOS: the camera lives in the Objective-C glue (AVCaptureSession hands over JPEG frames, exactly as
+// Android's CamCapture does). These wrap the FFI into the same shapes Android exposes, so media.rs
+// drives both phones with one code path.
+#[cfg(target_os = "ios")]
+pub fn cam_list() -> Vec<(String, String)> { ios::cam_list() }
+#[cfg(target_os = "ios")]
+pub fn cam_start(id: &str) -> Result<u32, String> {
+    let r = ios::cam_start(id);
+    if r == "permission" { return Err("Allow Anarchia to use the camera (iOS asks now), then turn the camera on again.".into()); }
+    if let Some(e) = r.strip_prefix("error: ") { return Err(e.to_string()); }
+    Ok(r.split('|').next().and_then(|d| d.parse().ok()).unwrap_or(0))
+}
+#[cfg(target_os = "ios")]
+pub fn cam_take() -> Option<Vec<u8>> { ios::cam_take() }
+#[cfg(target_os = "ios")]
+pub fn cam_error() -> Option<String> { ios::cam_error() }
+#[cfg(target_os = "ios")]
+pub fn cam_stop() { ios::cam_stop() }
 
 /// Cameras: (Android's id, "Front camera" / "Back camera").
 #[cfg(target_os = "android")]
@@ -414,7 +455,7 @@ pub fn screen_stop() {
     });
 }
 
-/// Android: open a page in Anarchia's own web window (players, links). Desktop: not used.
+/// Phones: open a page in Anarchia's own web window (players, links). Desktop: not used.
 #[cfg(target_os = "android")]
 pub fn open_web(url: &str) {
     let _ = with_activity(|env, activity| {
@@ -425,7 +466,9 @@ pub fn open_web(url: &str) {
         Ok(())
     });
 }
-/// Android: is Anarchia's web window open?
+#[cfg(target_os = "ios")]
+pub fn open_web(url: &str) { ios::web_open(url); }
+/// Phones: is Anarchia's web window open?
 #[cfg(target_os = "android")]
 pub fn web_open() -> bool {
     with_activity(|env, activity| {
@@ -433,8 +476,10 @@ pub fn web_open() -> bool {
         Ok(env.call_static_method(class, "webOpen", "()Z", &[])?.z()?)
     }).unwrap_or(false)
 }
+#[cfg(target_os = "ios")]
+pub fn web_open() -> bool { ios::web_is_open() }
 
-/// The microphone may be used (Android asks at run time; `ask` shows its prompt). Desktop: always.
+/// The microphone may be used (phones ask at run time; `ask` shows the prompt). Desktop: always.
 pub fn mic_allowed(ask: bool) -> bool {
     #[cfg(target_os = "android")]
     {
@@ -444,13 +489,16 @@ pub fn mic_allowed(ask: bool) -> bool {
             Ok(env.call_static_method(class, "mic", "(Landroid/app/Activity;Z)Z", &[JValue::Object(activity), JValue::Bool(ask as u8)])?.z()?)
         }).unwrap_or(false);
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "ios")]
+    { return ios::mic(ask); }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     { let _ = ask; true }
 }
 /// Shown while waiting for the user to allow the microphone (the app retries when they have).
 pub const MIC_WAIT: &str = "allow Anarchia to use the microphone (your phone asks now)";
 
-/// The app is on screen (Android: between the activity's onResume and onPause). Desktop: always.
+/// The app is on screen (Android: between the activity's onResume and onPause; iOS: between
+/// didBecomeActive and didEnterBackground, tracked by the glue). Desktop: always.
 pub fn app_visible() -> bool {
     #[cfg(target_os = "android")]
     {
@@ -459,6 +507,89 @@ pub fn app_visible() -> bool {
             Ok(env.call_static_method(class, "isVisible", "()Z", &[])?.z()?)
         }).unwrap_or(false);
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "ios")]
+    { return ios::visible(); }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     { true }
+}
+
+/// iOS "on screen" flag, the mirror of Android's isVisible. The Objective-C glue
+/// (tools/ios/AnarchiaGlue.m) watches `UIApplication` and, through the `anarchia-ios` crate's FFI,
+/// calls `crate::ios_set_foreground`, which keeps this in step. `app_visible()` above reads it.
+#[cfg(target_os = "ios")]
+pub mod ios {
+    //! The iOS side of the platform layer: the `extern "C"` bridge to the Objective-C glue
+    //! (`tools/ios/AnarchiaGlue.m`), the structural mirror of Android's JNI calls into Java. The glue
+    //! implements each `anarchia_ios_*` function; strings and byte buffers it returns are malloc'd and
+    //! freed here with `anarchia_ios_free`.
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::ffi::{CStr, CString};
+    use std::path::PathBuf;
+
+    static VISIBLE: AtomicBool = AtomicBool::new(true);
+    pub fn visible() -> bool { VISIBLE.load(Ordering::Relaxed) }
+    pub fn set_visible(on: bool) { VISIBLE.store(on, Ordering::Relaxed); }
+
+    extern "C" {
+        fn anarchia_ios_notify(title: *const libc::c_char, body: *const libc::c_char);
+        fn anarchia_ios_mic(ask: bool) -> bool;
+        fn anarchia_ios_pick(kind: i32);
+        fn anarchia_ios_take_picked() -> *mut libc::c_char;
+        fn anarchia_ios_save(name: *const libc::c_char, bytes: *const u8, len: i32) -> *mut libc::c_char;
+        fn anarchia_ios_web_open(url: *const libc::c_char);
+        fn anarchia_ios_web_close();
+        fn anarchia_ios_web_is_open() -> bool;
+        fn anarchia_ios_cam_list() -> *mut libc::c_char;
+        fn anarchia_ios_cam_start(id: *const libc::c_char) -> *mut libc::c_char;
+        fn anarchia_ios_cam_take(out_len: *mut i32) -> *mut u8;
+        fn anarchia_ios_cam_stop();
+        fn anarchia_ios_cam_error() -> *mut libc::c_char;
+        fn anarchia_ios_free(p: *mut libc::c_void);
+    }
+
+    /// Take ownership of a malloc'd C string from the glue (copy it out, then free it).
+    fn take_string(p: *mut libc::c_char) -> Option<String> {
+        if p.is_null() { return None; }
+        let s = unsafe { CStr::from_ptr(p).to_string_lossy().into_owned() };
+        unsafe { anarchia_ios_free(p as *mut libc::c_void); }
+        Some(s)
+    }
+
+    pub fn notify(title: &str, body: &str) {
+        if let (Ok(t), Ok(b)) = (CString::new(title), CString::new(body)) {
+            unsafe { anarchia_ios_notify(t.as_ptr(), b.as_ptr()); }
+        }
+    }
+    pub fn mic(ask: bool) -> bool { unsafe { anarchia_ios_mic(ask) } }
+    pub fn pick(kind: i32) { unsafe { anarchia_ios_pick(kind); } }
+    /// None = nothing yet; Some(None) = the user cancelled; Some(Some(path)) = a file in the sandbox.
+    pub fn take_picked() -> Option<Option<PathBuf>> {
+        let s = take_string(unsafe { anarchia_ios_take_picked() })?;
+        Some(if s.is_empty() { None } else { Some(PathBuf::from(s)) })
+    }
+    pub fn save(name: &str, bytes: &[u8]) -> Option<String> {
+        let name = CString::new(name).ok()?;
+        take_string(unsafe { anarchia_ios_save(name.as_ptr(), bytes.as_ptr(), bytes.len() as i32) })
+    }
+    pub fn web_open(url: &str) { if let Ok(u) = CString::new(url) { unsafe { anarchia_ios_web_open(u.as_ptr()); } } }
+    pub fn web_close() { unsafe { anarchia_ios_web_close(); } }
+    pub fn web_is_open() -> bool { unsafe { anarchia_ios_web_is_open() } }
+    pub fn cam_list() -> Vec<(String, String)> {
+        let Some(s) = take_string(unsafe { anarchia_ios_cam_list() }) else { return vec![] };
+        s.lines().filter_map(|l| l.split_once('|').map(|(a, b)| (a.to_string(), b.to_string()))).collect()
+    }
+    pub fn cam_start(id: &str) -> String {
+        let id = CString::new(id).unwrap_or_default();
+        take_string(unsafe { anarchia_ios_cam_start(id.as_ptr()) }).unwrap_or_default()
+    }
+    pub fn cam_take() -> Option<Vec<u8>> {
+        let mut len = 0i32;
+        let p = unsafe { anarchia_ios_cam_take(&mut len) };
+        if p.is_null() || len <= 0 { return None; }
+        let v = unsafe { std::slice::from_raw_parts(p, len as usize).to_vec() };
+        unsafe { anarchia_ios_free(p as *mut libc::c_void); }
+        Some(v)
+    }
+    pub fn cam_stop() { unsafe { anarchia_ios_cam_stop(); } }
+    pub fn cam_error() -> Option<String> { take_string(unsafe { anarchia_ios_cam_error() }).filter(|s| !s.is_empty()) }
 }

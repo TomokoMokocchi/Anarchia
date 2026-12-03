@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/reaper-core", "crates/reaper-media", "crates/reaper-node", "crates/reaper-cloud", "crates/reaper-tor", "apps/reaper-desktop", "apps/anarchia-android", "xtask"]
+members = ["crates/reaper-core", "crates/reaper-media", "crates/reaper-node", "crates/reaper-cloud", "crates/reaper-tor", "apps/reaper-desktop", "apps/anarchia-android", "apps/anarchia-ios", "xtask"]
 
 # Argon2 is intentionally slow; unoptimised it makes every test/debug unlock take many seconds.
 [profile.dev.package.argon2]

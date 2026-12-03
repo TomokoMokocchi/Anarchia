@@ -1428,16 +1428,25 @@ impl ServerFile {
 /// A server invite shown as a card in chat (name, icon, member count, Join). `code` is the
 /// `QrInvite` text; the name/icon are just for show: joining checks everything against the host.
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
-pub struct InviteCard { pub name: String, pub icon: Option<Vec<u8>>, pub members: u32, pub code: String }
+/// `code` is a `QrInvite` (servers with a cloud bulletin). `file` is a compact, history-less server
+/// string (`export_string`) for servers without a cloud (anarchy / peer-to-peer), so those get the
+/// same Join card instead of a bare file attachment. Exactly one of the two is set.
+pub struct InviteCard { pub name: String, pub icon: Option<Vec<u8>>, pub members: u32, pub code: String, pub file: Option<String> }
 const CARD_PREFIX: &str = "anarchia-invite1:";
 impl InviteCard {
     pub fn encode(&self) -> String { format!("{CARD_PREFIX}{}", B64.encode(postcard::to_allocvec(self).unwrap())) }
     /// The invite card in a message, if it has one.
     pub fn find(body: &str) -> Option<InviteCard> {
         body.lines().find_map(|l| l.trim().strip_prefix(CARD_PREFIX).and_then(|b| B64.decode(b.trim()).ok()).and_then(|d| postcard::from_bytes::<InviteCard>(&d).ok()))
-            .filter(|c| QrInvite::is(&c.code) && c.name.chars().count() <= 80 && c.icon.as_ref().map_or(true, |i| i.len() <= 64 * 1024))
+            .filter(|c| (QrInvite::is(&c.code) || c.file.is_some())
+                && c.file.as_ref().map_or(true, |f| f.len() <= 256 * 1024)
+                && c.name.chars().count() <= 80 && c.icon.as_ref().map_or(true, |i| i.len() <= 64 * 1024))
     }
-    pub fn server(&self) -> Option<ServerId> { QrInvite::decode(&self.code).ok().map(|q| q.server) }
+    /// The server id, from the QR code or (for a file card) by reading the embedded server string.
+    pub fn server(&self) -> Option<ServerId> {
+        if let Ok(q) = QrInvite::decode(&self.code) { return Some(q.server); }
+        self.file.as_ref().and_then(|s| ServerFile::import_string(s, None).ok()).map(|f| f.id())
+    }
 }
 
 #[cfg(test)]
@@ -1452,11 +1461,15 @@ mod invite_tests {
         f.bulletin = Some((ep.clone(), k, sign_bulletin_link(&owner, &f.id(), &ep, &k)));
         let code = f.qr_invite().unwrap().encode();
         assert_eq!(QrInvite::decode(&code).unwrap().server, f.id());
-        let card = InviteCard { name: "Cards".into(), icon: None, members: 3, code };
+        let card = InviteCard { name: "Cards".into(), icon: None, members: 3, code, file: None };
         let msg = format!("join us!\n{}", card.encode());
         assert_eq!(InviteCard::find(&msg), Some(card.clone()));
         assert_eq!(card.server(), Some(f.id()));
         assert!(InviteCard::find("anarchia-invite1:garbage").is_none());
+        // A file card (no QR code) carries a history-less server string and still resolves its id.
+        let file_card = InviteCard { name: "P2P".into(), icon: None, members: 1, code: String::new(), file: Some(f.export_string(None, false)) };
+        let msg2 = format!("come in\n{}", file_card.encode());
+        assert_eq!(InviteCard::find(&msg2).and_then(|c| c.server()), Some(f.id()));
     }
 }
 

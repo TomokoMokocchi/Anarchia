@@ -1,0 +1,80 @@
+# XcodeGen spec for the Anarchia iOS app. Generate the project with:
+#   xcodegen generate --spec tools/ios/project.yml --project tools/ios
+# The Rust static library (libanarchia_ios.a) is built by cargo first; its folder is passed to
+# xcodebuild as ANARCHIA_LIB_DIR (see codemagic.yaml / docs/ios.md), and OTHER_LDFLAGS links it.
+#
+# NOTE: this is the first-cut wrapper. The exact set of system frameworks eframe/winit/glow/cpal need
+# on iOS is confirmed by the first Codemagic build; adjust OTHER_LDFLAGS from its linker errors.
+name: Anarchia
+options:
+  bundleIdPrefix: org.anarchia
+  deploymentTarget:
+    iOS: "13.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    ENABLE_BITCODE: NO
+    ONLY_ACTIVE_ARCH: NO
+    CLANG_ENABLE_MODULES: YES
+targets:
+  Anarchia:
+    type: application
+    platform: iOS
+    sources:
+      - path: main.m
+      - path: AnarchiaGlue.m
+    info:
+      path: Info.plist
+      properties:
+        CFBundleName: Anarchia
+        CFBundleDisplayName: Anarchia
+        CFBundleIdentifier: org.anarchia.app
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        # Make files Anarchia saves to Documents visible in the Files app.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSCameraUsageDescription: "Anarchia uses the camera for video calls."
+        NSMicrophoneUsageDescription: "Anarchia uses the microphone for voice and video calls."
+        NSPhotoLibraryUsageDescription: "Anarchia attaches photos you choose to share."
+        NSLocalNetworkUsageDescription: "Anarchia connects directly to the people you talk to."
+        UIBackgroundModes:
+          - fetch
+          - processing
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.anarchia.app
+        # ANARCHIA_LIB_DIR is passed on the xcodebuild command line (the cargo output folder for the
+        # chosen target/profile, e.g. target/aarch64-apple-ios-sim/release).
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(ANARCHIA_LIB_DIR)"
+        OTHER_LDFLAGS:
+          - "-lanarchia_ios"
+          - "-lc++"
+          - "-framework"
+          - "UIKit"
+          - "-framework"
+          - "Foundation"
+          - "-framework"
+          - "UserNotifications"
+          - "-framework"
+          - "QuartzCore"
+          - "-framework"
+          - "Metal"
+          - "-framework"
+          - "OpenGLES"
+          - "-framework"
+          - "AudioToolbox"
+          - "-framework"
+          - "AVFoundation"
+          - "-framework"
+          - "Security"
+          - "-framework"
+          - "CoreFoundation"

@@ -978,6 +978,8 @@ impl Inner {
         for m in fresh.iter().rev().take(3) {
             // Only an actual mention of me notifies for a server. Plain messages and thread replies
             // no longer push a notification — they still show as unread and in the thread inbox.
+            // Suppress during the startup grace window so reopening doesn't re-pop old mentions.
+            if self.in_startup_grace() { break; }
             let ping = pings(&m.body) && !blocked.contains(&m.author);
             if ping { self.emit(Event::Notify { title: format!("{} — {}", name, m.author_name), body: { let (t, atts) = server::ServerAtt::split(&m.body); let mut b = t; for x in atts { b.push_str(&format!(" 📎 {}", x.name)); } b.trim().chars().take(140).collect() }, ping }); }
         }

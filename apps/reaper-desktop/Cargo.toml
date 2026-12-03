@@ -36,15 +36,27 @@ sys-locale = "0.3"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 
 # The web view (embeds, in-app sign-in) runs on GTK on Linux: it has to be started and pumped.
-# Desktop only (no Android versions): screen capture, file dialogs, clipboard images, running
-# programs (game activity), the embedded browser, cameras.
-[target.'cfg(not(target_os = "android"))'.dependencies]
+# Desktop only (no Android or iOS versions): screen capture, file dialogs, clipboard images, running
+# programs (game activity), the embedded browser, cameras. iOS, like Android, gets native twins
+# (or stubs for now), so it is excluded from these crates too.
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 xcap = "0.9"
 rfd = "0.18"
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 wry = "0.58"
 nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
+
+# iOS: eframe/winit come from [dependencies] above (winit runs UIApplicationMain on iOS with no extra
+# feature). We add the same single TLS backend as Android, libc for the C strings handed to the
+# Objective-C glue (tools/ios/AnarchiaGlue.m, which mirrors Android's Java bridge: it calls the
+# `anarchia_ios_*` lifecycle hooks and provides `anarchia_ios_notify`), and the Keychain-backed
+# keyring (apple-native covers iOS as well as macOS) so "remember my passphrase" works.
+[target.'cfg(target_os = "ios")'.dependencies]
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+libc = "0.2"
+keyring = { version = "3", features = ["apple-native"] }
+
 [target.'cfg(target_os = "android")'.dependencies]
 eframe = { version = "0.27", default-features = false, features = ["glow", "default_fonts", "android-native-activity"] }
 winit = { version = "0.29", default-features = false, features = ["android-native-activity", "rwh_06"] }

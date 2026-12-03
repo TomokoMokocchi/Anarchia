@@ -40,6 +40,9 @@ pub fn show_in_folder(p: &Path) {
 impl App {
     pub fn start_call(&mut self, node: &Node, id: PublicId) {
         self.open_dm(id);
+        // Ask for the microphone now (phones prompt on this), so the caller isn't silently muted —
+        // previously the prompt only appeared for the person being called.
+        let _ = crate::platform::mic_allowed(true);
         self.set_call_msg(tr("Calling…").into());
         let (n, flash) = (node.clone(), self.flash.clone());
         self.rt.spawn(async move { if let Err(e) = n.start_call(id).await { *flash.lock().unwrap() = e.to_string(); } });
@@ -471,17 +474,47 @@ impl App {
         let ctx = ui.ctx().clone();
         let path = a.path.clone().filter(|_| a.available());
         let max_w = ui.available_width().min(400.0);
-        // A server file: offer to join from it.
+        // A server file (anarchy / peer-to-peer invite): show a proper "join" card with a Join button
+        // right away — the same experience as a community invite — instead of making the person
+        // download the file first. The file is tiny, so fetch it automatically in the background.
         let lower = a.offer.safe_name().to_lowercase();
-        if (lower.ends_with(".anarchiaserver") || lower.ends_with(".reaperserver")) && path.is_some() {
-            let p = path.clone().unwrap();
-            if ui.add(egui::Button::new(egui::RichText::new(format!("🌐 {}", tr("Join this server"))).color(Color32::WHITE)).fill(GREEN)).clicked() {
-                match std::fs::read(&p) {
-                    Ok(data) if reaper_core::server::ServerFile::file_needs_passphrase(&data) => { self.toast(tr("This server file has a passphrase: open it from \"Join a server\" and type the passphrase.").to_string()); }
-                    Ok(data) => match node.import_server_file(&data, None) { Ok(id) => { if !m.outgoing { let n = node.clone(); let f = c.id; let _g = self.rt.enter(); n.hello_friend_in(id, f); } let ch = node.servers().into_iter().find(|s| s.id == id).and_then(|s| s.channels.first().map(|c| c.0.id)).unwrap_or_default(); self.view = View::Server(id, ch); self.dirty = true; self.open_server_profile(node, id); } Err(e) => self.toast(e.to_string()) },
-                    Err(e) => self.toast(e.to_string()),
-                }
+        if lower.ends_with(".anarchiaserver") || lower.ends_with(".reaperserver") {
+            let can_fetch = online && c.request == FriendState::Accepted && !c.blocked;
+            // Auto-download the small server file so Join works without a manual Download step.
+            if path.is_none() && a.offer.size <= 1024 * 1024 && !node.is_downloading(&a.offer.id) && can_fetch && self.auto_fetched.insert(a.offer.id) {
+                node.download(c.id, m.id, a.offer.id);
             }
+            let pretty = a.offer.safe_name();
+            let pretty = pretty.trim_end_matches(".anarchiaserver").trim_end_matches(".reaperserver");
+            egui::Frame::none().fill(SIDEBAR).rounding(8.0).inner_margin(10.0).show(ui, |ui| {
+                ui.set_width(ui.available_width().min(380.0));
+                ui.label(egui::RichText::new(tr("YOU'VE BEEN INVITED TO JOIN A SERVER")).small().strong().color(MUTED));
+                ui.horizontal(|ui| {
+                    widgets::server_icon(ui, None, pretty, 44.0, false);
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(pretty).strong().size(16.0).color(BRIGHT));
+                        ui.label(egui::RichText::new(tr("Peer-to-peer server")).small().color(MUTED));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(p) = path.as_ref() {
+                            if ui.add(egui::Button::new(egui::RichText::new(tr("Join")).color(Color32::WHITE)).fill(GREEN)).clicked() {
+                                match std::fs::read(p) {
+                                    Ok(data) if reaper_core::server::ServerFile::file_needs_passphrase(&data) => { self.toast(tr("This server file has a passphrase: open it from \"Join a server\" and type the passphrase.").to_string()); }
+                                    Ok(data) => match node.import_server_file(&data, None) { Ok(id) => { if !m.outgoing { let n = node.clone(); let f = c.id; let _g = self.rt.enter(); n.hello_friend_in(id, f); } let ch = node.servers().into_iter().find(|s| s.id == id).and_then(|s| s.channels.first().map(|c| c.0.id)).unwrap_or_default(); self.view = View::Server(id, ch); self.dirty = true; self.open_server_profile(node, id); } Err(e) => self.toast(e.to_string()) },
+                                    Err(e) => self.toast(e.to_string()),
+                                }
+                            }
+                        } else if node.is_downloading(&a.offer.id) || self.auto_fetched.contains(&a.offer.id) {
+                            ui.add_enabled(false, egui::Button::new(tr("Join"))); ui.spinner();
+                        } else if can_fetch {
+                            if ui.add(egui::Button::new(egui::RichText::new(tr("Join")).color(Color32::WHITE)).fill(GREEN)).clicked() { node.download(c.id, m.id, a.offer.id); self.auto_fetched.insert(a.offer.id); }
+                        } else {
+                            ui.label(egui::RichText::new(trf("Can join while {name} is online", &[("name", &c.name)])).small().color(MUTED));
+                        }
+                    });
+                });
+            });
+            return;
         }
         // Inline image
         if let (true, Some(p)) = (a.is_image(), path.as_ref()) {
@@ -701,9 +734,9 @@ fn meter(ui: &mut egui::Ui, who: &str, level: f32) {
 }
 
 /// An image on the clipboard, as PNG (desktop only for now).
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 fn clipboard_png() -> Option<Vec<u8>> { None }
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn clipboard_png() -> Option<Vec<u8>> {
     let mut cb = arboard::Clipboard::new().ok()?;
     let img = cb.get_image().ok()?;

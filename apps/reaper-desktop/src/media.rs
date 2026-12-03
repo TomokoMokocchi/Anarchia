@@ -235,7 +235,7 @@ pub enum Source { Monitor(u32), Window(u32) }
 pub struct SourceInfo { pub source: Source, pub label: String, pub app: String }
 
 /// Monitors first, then visible program windows.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn list_sources() -> Vec<SourceInfo> {
     let mut v = vec![];
     if let Ok(ms) = xcap::Monitor::all() {
@@ -258,7 +258,7 @@ pub fn list_sources() -> Vec<SourceInfo> {
     v
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn capture(src: &Source) -> Option<Frame> {
     let img = match src {
         Source::Monitor(id) => xcap::Monitor::all().ok()?.into_iter().find(|m| m.id().ok() == Some(*id))?.capture_image().ok()?,
@@ -266,6 +266,12 @@ fn capture(src: &Source) -> Option<Frame> {
     };
     Some(Frame::from_rgba(img.width(), img.height(), img.as_raw()))
 }
+
+// iOS: screen sharing (ReplayKit, a broadcast extension) comes later; nothing to share for now.
+#[cfg(target_os = "ios")]
+pub fn list_sources() -> Vec<SourceInfo> { vec![] }
+#[cfg(target_os = "ios")]
+fn capture(_src: &Source) -> Option<Frame> { None }
 
 /// Live screenshare settings (changeable while sharing).
 /// Phones: the whole screen (Android asks the user when sharing starts).
@@ -433,9 +439,9 @@ pub fn spawn_voice_receiver(rt: &tokio::runtime::Runtime, mut rx: tokio::sync::m
 // through `nokhwa`: nothing extra to install. Frames come as MJPEG, YUYV or NV12 and are decoded here.
 
 /// Cameras on this computer, by name.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub fn list_cameras() -> Vec<String> { crate::platform::cam_list().into_iter().map(|(_, n)| n).collect() }
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn list_cameras() -> Vec<String> {
     // macOS asks the user once for camera access; cameras can't be listed before that.
     #[cfg(target_os = "macos")]
@@ -451,7 +457,7 @@ const CAM_W: u32 = 640;
 const CAM_H: u32 = 360;
 
 /// One camera frame -> RGBA at its own size.
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn decode_frame(f: &nokhwa::Buffer) -> Option<image::RgbaImage> {
     use nokhwa::utils::FrameFormat;
     let (w, h) = (f.resolution().width(), f.resolution().height());
@@ -502,9 +508,11 @@ fn letterbox(img: &image::RgbaImage) -> image::RgbaImage {
 
 /// My camera, sent as the call's video track (360p, ~15 FPS). Keeps the last frame for the self-view.
 pub struct Camera { stop: Arc<AtomicBool>, pub preview: Arc<Mutex<Option<ColorImage>>>, pub error: Arc<Mutex<Option<String>>>, pub sent: Arc<AtomicU32> }
-#[cfg(target_os = "android")]
+// The phones (Android: CamCapture.java; iOS: AVCaptureSession via AnarchiaGlue.m) hand over JPEG
+// frames through `platform::cam_*`, so one implementation drives both.
+#[cfg(any(target_os = "android", target_os = "ios"))]
 impl Camera {
-    /// Android's camera (CamCapture.java hands over JPEG frames), sent like the desktop camera.
+    /// The phone's camera hands over JPEG frames, sent like the desktop camera.
     pub fn start(node: Option<&Node>, device: Option<&str>, ctx: eframe::egui::Context) -> Result<Camera, String> {
         let id = device.and_then(|d| crate::platform::cam_list().into_iter().find(|(_, n)| n == d).map(|(i, _)| i)).unwrap_or_default();
         let turn = crate::platform::cam_start(&id)?;
@@ -531,7 +539,7 @@ impl Camera {
         Ok(Camera { stop, preview, error, sent })
     }
 }
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl Camera {
     /// `node` = None: preview only (camera test in Settings). `device` = a name from `list_cameras` (None = the first).
     pub fn start(node: Option<&Node>, device: Option<&str>, ctx: eframe::egui::Context) -> Result<Camera, String> {
@@ -592,17 +600,18 @@ pub const KNOWN_GAMES: &[(&str, &str)] = &[
     ("factorio", "Factorio"), ("satisfactory", "Satisfactory"), ("subnautica", "Subnautica"), ("hearthstone", "Hearthstone"), ("wow", "World of Warcraft"),
 ];
 
-#[cfg(target_os = "android")]
+// Phones can't see which program is in the foreground on another device, so no game activity there.
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub struct GameDetector;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 impl GameDetector {
     pub fn new() -> Self { GameDetector }
     pub fn detect(&mut self, _custom: &[(String, String)]) -> Option<String> { None }
     pub fn running(&mut self) -> Vec<String> { vec![] }
 }
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub struct GameDetector { sys: Option<sysinfo::System> }
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl GameDetector {
     pub fn new() -> Self { GameDetector { sys: sysinfo::System::new().ok() } }
     /// The first running process that matches a known or custom game.

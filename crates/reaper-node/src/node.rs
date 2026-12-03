@@ -894,6 +894,10 @@ impl Inner {
     pub(crate) fn conn_for(&self, id: PublicId) -> Option<Arc<Conn>> { self.conns.lock().unwrap().get(&id).cloned() }
     fn lock_for(&self, id: PublicId) -> Arc<AsyncMutex<()>> { self.locks.lock().unwrap().entry(id).or_default().clone() }
     pub(crate) fn stopping(&self) -> bool { *self.shutdown.borrow() }
+    // During the first few seconds after launch the engine replays catch-up (messages that arrived
+    // while we were closed). Those are not "new" — suppress their notifications so reopening the app
+    // doesn't re-pop old pings as if they just came in.
+    pub(crate) fn in_startup_grace(&self) -> bool { now().saturating_sub(self.started_at) < 8 }
     /// Tests run the background loop fast; slow timers follow.
     pub(crate) fn fast(&self) -> bool { self.cfg.tick.map_or(false, |t| t < Duration::from_secs(1)) }
     pub(crate) fn my_name(&self) -> String { self.st().profile.username.clone() }
@@ -1419,6 +1423,7 @@ impl Inner {
     }
 
     fn notify_dm(&self, id: PublicId, body: &str, ping: bool) {
+        if self.in_startup_grace() { return; }
         let (muted, name) = { let st = self.st(); st.contacts.get(&id).map(|c| (c.muted, c.display_name())).unwrap_or((true, String::new())) };
         if !muted || ping { self.emit(Event::Notify { title: name, body: body.chars().take(140).collect(), ping }); }
     }

@@ -170,6 +170,36 @@ impl App {
                     }
                 });
             }
+            // Reorder in the list (host). A channel inside a category moves within it; a loose
+            // channel moves among the loose channels of the same kind (the owner's, or the managers').
+            let in_cat = s.layout.categories.iter().find(|c| c.channels.contains(&cid)).map(|c| c.id);
+            let layout_ids: Vec<ChannelId> = s.layout.channels.iter().map(|c| c.id).collect();
+            let owner = s.owner == node.my_id();
+            let catted: std::collections::HashSet<ChannelId> = s.layout.categories.iter().flat_map(|c| c.channels.iter().copied()).collect();
+            let ord: Vec<ChannelId> = if let Some(kid) = in_cat {
+                s.layout.categories.iter().find(|c| c.id == kid).map(|c| c.channels.clone()).unwrap_or_default()
+            } else if layout_ids.contains(&cid) {
+                layout_ids.clone()
+            } else if owner {
+                s.channels.iter().map(|c| c.0.id).filter(|id| !catted.contains(id) && !layout_ids.contains(id)).collect()
+            } else { Vec::new() };
+            if let Some(pos) = ord.iter().position(|x| *x == cid) {
+                let do_swap = |to: usize, app: &mut Self| {
+                    let other = ord[to];
+                    let r = if let Some(kid) = in_cat {
+                        node.edit_layout(sid, |l| if let Some(c) = l.categories.iter_mut().find(|c| c.id == kid) {
+                            if let (Some(a), Some(b)) = (c.channels.iter().position(|x| *x == cid), c.channels.iter().position(|x| *x == other)) { c.channels.swap(a, b); }
+                        })
+                    } else if layout_ids.contains(&cid) {
+                        node.edit_layout(sid, |l| if let (Some(a), Some(b)) = (l.channels.iter().position(|x| x.id == cid), l.channels.iter().position(|x| x.id == other)) { l.channels.swap(a, b); })
+                    } else {
+                        node.edit_server(sid, |m| if let (Some(a), Some(b)) = (m.channels.iter().position(|x| x.id == cid), m.channels.iter().position(|x| x.id == other)) { m.channels.swap(a, b); })
+                    };
+                    if let Err(e) = r { app.toast(e.to_string()); }
+                };
+                if pos > 0 && ui.button(format!("⬆ {}", tr("Move up"))).clicked() { do_swap(pos - 1, self); ui.close_menu(); }
+                if pos + 1 < ord.len() && ui.button(format!("⬇ {}", tr("Move down"))).clicked() { do_swap(pos + 1, self); ui.close_menu(); }
+            }
             if s.channels.len() > 1 && ui.button(egui::RichText::new(tr("Delete channel (and its messages)")).color(DND)).clicked() {
                 if let Err(e) = node.delete_channel(sid, cid) { self.toast(e.to_string()); }
                 ui.close_menu();
@@ -408,7 +438,8 @@ pub fn more_button(ui: &mut egui::Ui, row: &egui::Response, id: egui::Id, can_re
     if ui.ctx().data_mut(|d| d.remove_temp::<bool>(flag)).unwrap_or(false) && !ui.input(|i| i.pointer.any_click()) { ui.memory_mut(|m| m.open_popup(id)); }
     else if ui.input(|i| i.pointer.secondary_clicked()) && ui.rect_contains_pointer(row.rect) { ui.ctx().data_mut(|d| d.insert_temp(flag, true)); }
     let open = ui.memory(|m| m.is_popup_open(id));
-    if !open && !ui.rect_contains_pointer(row.rect) { return None; }
+    // Phones have no hover: always show the ••• so messages can be acted on by tapping it.
+    if !open && !ui.rect_contains_pointer(row.rect) && !crate::phone(ui.ctx()) { return None; }
     let r = egui::Rect::from_min_size(egui::pos2(row.rect.right() - 40.0, row.rect.top() + 2.0), Vec2::new(34.0, 22.0));
     // A child area on top of the row: it takes no space (`ui.put` would move the layout and pull
     // the next message up over this one).
@@ -483,14 +514,19 @@ impl App {
     /// An invite card message for server `sid` (name, small icon, member count, the QR invite).
     pub fn invite_card_text(&self, node: &Node, sid: ServerId) -> Option<String> {
         let s = self.server(sid)?;
-        let code = node.export_server_qr(sid)?;
         // A small icon so the card fits in a message.
         let icon = s.icon.as_ref().and_then(|b| image::load_from_memory(b).ok()).and_then(|i| {
             let mut out = std::io::Cursor::new(Vec::new());
             i.resize(48, 48, image::imageops::FilterType::Triangle).write_to(&mut out, image::ImageFormat::Png).ok().map(|_| out.into_inner())
         });
         let name = s.name.trim_start_matches(reaper_core::server::COMMUNITY_PREFIX).trim_start_matches(reaper_core::server::GROUP_PREFIX).to_string();
-        Some(reaper_core::server::InviteCard { name, icon, members: s.members.len() as u32, code }.encode())
+        // A cloud server gives a small QR code; a peer-to-peer one (anarchy, no cloud) embeds a
+        // compact history-less server string so it still shows a proper Join card.
+        let (code, file) = match node.export_server_qr(sid) {
+            Some(code) => (code, None),
+            None => (String::new(), Some(node.export_server_string(sid, None, false)?)),
+        };
+        Some(reaper_core::server::InviteCard { name, icon, members: s.members.len() as u32, code, file }.encode())
     }
     /// A Discord-style invite card with a Join button (or Open, if I'm in it already).
     pub fn invite_card_ui(&mut self, ui: &mut egui::Ui, node: &Node, card: &reaper_core::server::InviteCard, from: Option<PublicId>) {
@@ -513,9 +549,23 @@ impl App {
                         Some(id) => { if ui.button(tr("Open")).clicked() { let ch = self.server(id).and_then(|s| s.channels.first().map(|c| c.0.id)).unwrap_or_default(); self.view = View::Server(id, ch); self.dirty = true; } }
                         None => {
                             if ui.add(egui::Button::new(egui::RichText::new(tr("Join")).color(Color32::WHITE)).fill(GREEN)).clicked() {
-                                self.toast(tr("Joining the server… (reading its bulletin over Tor)").to_string());
-                                let (n, code, slot, c) = (node.clone(), card.code.clone(), self.qr_join.clone(), ctx.clone());
-                                self.rt.spawn(async move { let r = n.import_server_qr_from(&code, from).await.map_err(|e| e.to_string()); *slot.lock().unwrap() = Some(r); c.request_repaint(); });
+                                if let Some(file) = card.file.clone() {
+                                    // Peer-to-peer server (anarchy, no cloud): join straight from the
+                                    // server string embedded in the card — no bulletin to read.
+                                    let _g = self.rt.enter();
+                                    match node.import_server_string(&file, None) {
+                                        Ok(id) => {
+                                            if let Some(f) = from { node.hello_friend_in(id, f); }
+                                            let ch = node.servers().into_iter().find(|s| s.id == id).and_then(|s| s.channels.first().map(|c| c.0.id)).unwrap_or_default();
+                                            self.view = View::Server(id, ch); self.dirty = true; self.open_server_profile(node, id);
+                                        }
+                                        Err(e) => self.toast(e.to_string()),
+                                    }
+                                } else {
+                                    self.toast(tr("Joining the server… (reading its bulletin over Tor)").to_string());
+                                    let (n, code, slot, c) = (node.clone(), card.code.clone(), self.qr_join.clone(), ctx.clone());
+                                    self.rt.spawn(async move { let r = n.import_server_qr_from(&code, from).await.map_err(|e| e.to_string()); *slot.lock().unwrap() = Some(r); c.request_repaint(); });
+                                }
                             }
                         }
                     }

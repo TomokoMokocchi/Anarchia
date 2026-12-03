@@ -139,7 +139,7 @@ impl App {
                         }
                         // Reorder the rail (also draggable). Keyboard/menu fallback for the drag.
                         if let Some(p) = ids_now.iter().position(|x| x == &sid) {
-                            if (p > 0 || p + 1 < ids_now.len()) { ui.separator(); }
+                            if p > 0 || p + 1 < ids_now.len() { ui.separator(); }
                             if p > 0 && ui.button(format!("⬆ {}", tr("Move up"))).clicked() { let mut ids = ids_now.clone(); ids.swap(p, p - 1); reorder = Some(ids); ui.close_menu(); }
                             if p + 1 < ids_now.len() && ui.button(format!("⬇ {}", tr("Move down"))).clicked() { let mut ids = ids_now.clone(); ids.swap(p, p + 1); reorder = Some(ids); ui.close_menu(); }
                         }

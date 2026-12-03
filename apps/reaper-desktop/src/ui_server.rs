@@ -962,21 +962,13 @@ impl App {
         if !open { self.modal = Modal::None; self.invite_pick.clear(); }
     }
 
-    /// Invite one friend: an invite card in their DMs (Join button). Without a cloud bulletin
-    /// (no small invite possible), the server file itself, which also shows a Join button.
+    /// Invite one friend: an invite card with a Join button in their DMs. Cloud servers embed a small
+    /// QR code; peer-to-peer ones (anarchy) embed a compact server string, so both show the same card.
     fn send_server_invite(&mut self, node: &Node, id: ServerId, to: reaper_core::identity::PublicId) {
         if let Some(card) = self.invite_card_text(node, id) {
             let (nd, flash) = (node.clone(), self.flash.clone());
             self.rt.spawn(async move { if let Err(e) = nd.send_text(to, &card, None).await { *flash.lock().unwrap() = e.to_string(); } });
-            return;
         }
-        let Some(data) = node.export_server_file(id, None) else { return };
-        let name: String = self.server(id).map(|s| s.name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).collect()).unwrap_or_else(|| "server".into());
-        let dir = node.image_cache_dir().join("invites");
-        let _ = std::fs::create_dir_all(&dir);
-        let p = dir.join(format!("{name}.anarchiaserver"));
-        if let Err(e) = std::fs::write(&p, data) { self.toast(e.to_string()); return; }
-        self.send_file(node, to, p);
     }
 
     fn server_settings_modal(&mut self, ctx: &egui::Context, node: &Node, id: ServerId) {

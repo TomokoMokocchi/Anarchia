@@ -1,0 +1,14 @@
+[package]
+name = "anarchia-ios"
+version = "0.1.0"
+edition = "2021"
+description = "Anarchia for iOS: the app as the static library the Xcode project links and launches."
+
+[lib]
+name = "anarchia_ios"
+# A static library the Xcode project links. The `#[no_mangle] extern "C"` entry points below are
+# defined in THIS crate (not pulled from the reaper-desktop rlib) so the linker always keeps them.
+crate-type = ["staticlib"]
+
+[dependencies]
+reaper-desktop = { path = "../reaper-desktop" }

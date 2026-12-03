@@ -445,7 +445,9 @@ impl App {
         if let Some(link) = node.cloud_link() { install_store(&node, &link, &self.keys, http.clone()); }
         { let (a, p) = node.cloud_limits(); reaper_cloud::meter::set_limits(a, p); }
         // Phones: the background check's list, now and every 15 s (whether or not the screen is drawn).
-        if cfg!(target_os = "android") {
+        // (iOS keeps the node too, for its foreground/background hooks; write_bg_list is a no-op there
+        // until the iOS background refresh task lands.)
+        if cfg!(any(target_os = "android", target_os = "ios")) {
             *BG_NODE.lock().unwrap() = Some(node.clone());
             write_bg_list(&node);
             static LOOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1068,6 +1070,14 @@ impl App {
         // Phone-sized screens: all text wraps (even in rows), so nothing runs off the screen.
         let wrap = if phone(ctx) { Some(true) } else { None };
         if ctx.style().wrap != wrap { ctx.style_mut(|s| s.wrap = wrap); }
+        // Phones have no mouse: egui's tiny window ✖ (default icon_width 14) sits one or two pixels
+        // from the corner and is almost impossible to tap. Enlarge the close button and fatten the
+        // title-bar margin so the ✖ moves inward with a finger-sized hit target. Desktop keeps the
+        // compact default.
+        let (want_icon, want_margin) = if phone(ctx) { (26.0, egui::Margin { left: 8.0, right: 12.0, top: 12.0, bottom: 8.0 }) } else { (14.0, egui::Margin::same(6.0)) };
+        if (ctx.style().spacing.icon_width - want_icon).abs() > 0.5 {
+            ctx.style_mut(|s| { s.spacing.icon_width = want_icon; s.spacing.icon_width_inner = want_icon * 0.6; s.spacing.window_margin = want_margin; });
+        }
         self.safe_area(ctx);
         // Phones: keep the background check's list current (it runs while the app is closed).
         // (Also written every 15 s off the UI thread and when Android pauses the app: the screen
@@ -1716,6 +1726,22 @@ pub fn android_main(app: AndroidApp) {
     APP_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// iOS: the app entry, reached from the Xcode project's `main` (tools/ios/main.m) through the
+/// `anarchia-ios` crate's `anarchia_ios_main`. winit runs UIApplicationMain; the Objective-C glue
+/// (tools/ios/AnarchiaGlue.m) requests notification permission and wires `UIApplication` lifecycle to
+/// `ios_set_foreground`. Never returns (the UIKit run loop takes over).
+#[cfg(target_os = "ios")]
+pub fn ios_main() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = data_dir();
+    install_crash_log(dir.clone());
+    applog::install();
+    let rt = Arc::new(tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build().expect("tokio runtime"));
+    let _rt_guard = rt.enter();
+    let opts = eframe::NativeOptions::default();
+    if let Err(e) = eframe::run_native("Anarchia", opts, Box::new(move |cc| Box::new(App::new(cc, rt)))) { let _ = append_log(&dir, &format!("eframe: {e}\n")); }
+}
+
 /// The app (with its own engine) is running in this process: the background check stays out.
 #[cfg(target_os = "android")]
 static APP_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1792,6 +1818,25 @@ fn write_bg_list(n: &Node) {
 }
 /// Android paused the app (it went to the background): save the background check's list now.
 pub fn android_paused() { let n = BG_NODE.lock().unwrap().clone(); if let Some(n) = n { n.set_foreground(false); write_bg_list(&n); } }
+
+/// iOS foreground/background, the mirror of Android's resume/pause. The Objective-C glue
+/// (tools/ios/AnarchiaGlue.m) watches `UIApplication` and calls this through the `anarchia-ios`
+/// crate's FFI (`anarchia_ios_foreground`/`_background`). Foreground: back to the user's chosen
+/// status. Background: present as offline (exactly like Android) and, since a closed iPhone app
+/// can't run to receive peer-to-peer messages or pings, warn the user — at most once every few
+/// hours so it isn't spammy — that they won't get them on this phone until they reopen Anarchia.
+#[cfg(target_os = "ios")]
+pub fn ios_set_foreground(on: bool) {
+    platform::ios::set_visible(on);
+    if let Some(n) = BG_NODE.lock().unwrap().clone() { n.set_foreground(on); }
+    if on { return; }
+    static LAST_WARN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = now_ms();
+    if now.saturating_sub(LAST_WARN.load(std::sync::atomic::Ordering::Relaxed)) > 6 * 60 * 60 * 1000 {
+        LAST_WARN.store(now, std::sync::atomic::Ordering::Relaxed);
+        platform::system_notify(tr("Anarchia is closed"), tr("You won't get new messages or pings on this iPhone until you open Anarchia again."));
+    }
+}
 
 /// Running without a desktop browser (the VM image sets ANARCHIA_NO_BROWSER).
 pub fn vm_no_browser() -> bool { std::env::var("ANARCHIA_NO_BROWSER").map_or(false, |v| !v.trim().is_empty()) }

@@ -1,7 +1,55 @@
-# iOS (plan)
+# iOS
 
-Status: queued. Nothing here can be built or tested from Windows: iOS builds need Xcode on a Mac
-(Codemagic's Mac machines, see `codemagic.yaml`).
+Status: **in progress.** The platform split, the iOS stubs/glue and the Codemagic scaffolding are in
+the tree; the first real compile happens on a Mac (Codemagic), since nothing here can be built or
+tested from Windows — iOS builds need Xcode on a Mac (Codemagic's Mac machines, see `codemagic.yaml`).
+
+## Done so far
+
+- **Platform split.** The desktop-only crates (`xcap`, `rfd`, `arboard`, `sysinfo`, `wry`, `nokhwa`)
+  are now excluded from iOS as well as Android (`apps/reaper-desktop/Cargo.toml`), and every place
+  that used them (`platform.rs`, `media.rs`, `embed.rs`, `ui_chat.rs`) has an iOS stub. `keyring`
+  (Keychain, `apple-native`) is kept so "remember my passphrase" works.
+- **Lifecycle + presence (matches Android).** `platform::ios` tracks "on screen"; the glue calls
+  `ios_set_foreground(bool)` from `UIApplicationDidBecomeActive`/`DidEnterBackground`, so the user
+  shows offline in the background and returns to their chosen status in the foreground — the mirror
+  of Android's `onPause`/`onResume`.
+- **"Won't receive while closed" notice.** On entering the background, Anarchia posts a silent local
+  notification (throttled) that a closed iPhone app can't receive peer-to-peer messages or pings.
+  Settings also carries a standing note (`ui_settings.rs`).
+- **Entry point + glue.** `reaper_desktop::ios_main()` runs eframe/winit; the `anarchia-ios` crate
+  (`apps/anarchia-ios`, a `staticlib`) exports the `anarchia_ios_*` FFI; the Objective-C glue
+  (`tools/ios/AnarchiaGlue.m`, `main.m`) wires lifecycle and provides `anarchia_ios_notify`
+  (UNUserNotificationCenter, silent) — the structural mirror of Android's Java bridge.
+- **Native features.** `platform.rs` routes each phone feature to the glue, so iOS drives the same
+  code paths as Android:
+  - **Microphone** — `AVAudioSession` permission (`anarchia_ios_mic`).
+  - **File / photo / camera-photo picker** — `UIDocumentPickerViewController`, `PHPickerViewController`,
+    `UIImagePickerController`; the chosen file is copied into the sandbox and polled by `poll_pick`.
+  - **Save** — writes into Documents (visible in the Files app) and returns the path.
+  - **Camera for calls** — `AVCaptureSession` hands JPEG frames to Rust exactly like Android's
+    `CamCapture`, so `media::Camera` works unchanged.
+  - **Web window** — a full-screen `WKWebView` for cloud sign-in and the media player, driven by
+    `open_web`/`web_open`/`close_sign_in`.
+- **Build pipeline.** `tools/ios/project.yml` (XcodeGen) + `tools/ios/build-ios.sh` + the `ios-app`
+  workflow in `codemagic.yaml` do a **simulator** build (unsigned, no Apple account needed).
+
+## Still stubbed
+
+- **Background refresh** (`BGAppRefreshTask`, to run the Rust `bg_check` while closed) — the
+  closed-app warning covers the gap for now.
+- **Screen share** (ReplayKit) — needs a broadcast-extension target; `media::list_sources` returns
+  empty on iOS so it isn't offered.
+
+## Next (on a Mac, via Codemagic)
+
+1. Run the `ios-app` workflow; fix the first round of compile/link errors (the exact system
+   frameworks eframe/winit/glow/cpal need, and any eframe-iOS entry quirks). Adjust
+   `tools/ios/project.yml`'s `OTHER_LDFLAGS` from the linker output. The Objective-C glue is
+   first-cut native code and will need the same shake-out against a real build/device.
+2. Add background refresh, then screen share (ReplayKit).
+3. A signed device `.ipa`: add an Apple Developer account's certificate + provisioning profile to
+   Codemagic and build with `TARGET=aarch64-apple-ios` / `-sdk iphoneos`.
 
 ## What carries over unchanged
 

@@ -230,12 +230,16 @@ fn local_page(html: String) -> Result<String, String> {
 fn file_url(n: u64) -> String { format!("/f/{n}") }
 
 
-#[cfg(target_os = "android")]
-pub use self::android_stub::*;
-#[cfg(target_os = "android")]
-mod android_stub {
+// The phones (Android's WebView, iOS's WKWebView via AnarchiaGlue.m) open the player in Anarchia's
+// own full-screen web window, driven through `platform::open_web`/`web_open`/`close_sign_in`. Cloud
+// sign-in uses that same window via `platform::open_sign_in`, so the embedded `SignInView` (a child
+// web view, desktop only) is never built here.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub use self::phone::*;
+#[cfg(any(target_os = "android", target_os = "ios"))]
+mod phone {
     use eframe::egui;
-    const NOT_YET: &str = "The built-in browser isn't on Android yet.";
+    const NOT_YET: &str = "The embedded sign-in view isn't used on phones (the web window is).";
     pub struct SignInView { pub url: String }
     impl SignInView {
         pub fn new<W>(_w: &W, _url: &str, _data: &std::path::Path) -> Result<SignInView, String> { Err(NOT_YET.into()) }
@@ -257,15 +261,15 @@ mod android_stub {
             Ok(WebPlayer { key, opened: std::time::Instant::now() })
         }
         pub fn place(&mut self, _rect: Option<egui::Rect>, _ppp: f32) {}
-        /// Still on screen (the user hasn't closed the window). The first moments count as open:
-        /// Android shows it a little later.
+        /// Still on screen (the user hasn't closed the window). The first moments count as open: the
+        /// web window shows a little later.
         pub fn is_open(&self) -> bool { self.opened.elapsed() < std::time::Duration::from_secs(3) || crate::platform::web_open() }
     }
     impl Drop for WebPlayer { fn drop(&mut self) { crate::platform::close_sign_in(); } }
 }
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub use self::web::*;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod web {
 use super::*;
 /// A small browser inside Anarchia for cloud sign-in (the VM has no other browser). The provider's
