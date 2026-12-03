@@ -1,1 +1,30 @@
-How you use this app is up to you. No extra rules will be added by us, although we advise you to follow the law.
+Anarchia - Terms of Use
+Last updated: 2026-12-03
+
+Anarchia is free, public-domain software (released under The Unlicense). There is no company, no
+operator, and no service behind it - you run the software yourself. How you use it is up to you; we add
+no rules of our own, but you must follow the laws that apply to you.
+
+1. Public domain. You may use, copy, modify, publish, compile, sell, redistribute and relicense Anarchia
+for any purpose, commercial or non-commercial, with no conditions and no attribution required.
+
+2. No warranty. The software is provided "AS IS", without warranty of any kind, express or implied. The
+cryptography has not been independently audited. It may contain bugs or security flaws.
+
+3. No liability. To the fullest extent permitted by law, the authors and contributors are not liable for
+any claim, damages, loss or other liability arising from the software or its use.
+
+4. No operator, no moderation. Anarchia is decentralized and peer-to-peer. No one - the authors included
+- can monitor, moderate, recover or remove your data or anyone else's. If you lose your passphrase, your
+data cannot be recovered by anyone.
+
+5. Your responsibility. You alone are responsible for how you use Anarchia, for everything you send,
+receive, host and share, for the people and servers you connect with, for securing your device and
+passphrase, and for obeying the laws that apply to you. Do not use Anarchia for anything illegal where
+you are.
+
+6. Third-party services. Optional cloud backup/relay uses YOUR OWN Google Drive or Dropbox account; your
+use of those services is governed by their own terms and privacy policies, not these terms. Anarchia's
+authors receive nothing.
+
+See also the Privacy Policy.

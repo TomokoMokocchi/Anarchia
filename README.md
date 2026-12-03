@@ -111,7 +111,10 @@ copy it, modify it, reupload it, sell it, relicense it — for any purpose, with
 attribution required. Do whatever you want with it.
 
 ## Legal
-- [Privacy](PRIVACY.md) — the authors collect nothing; there is no operator. Data is local, encrypted,
-  and peer-to-peer over Tor. Only the cloud account **you** optionally link can see anything.
-- [Terms of Use](TERMS.md) — as-is, no warranty, no liability, no moderation; you are responsible for
-  your own use and for obeying the laws that apply to you.
+These are the Terms/Privacy documents registered on the Google Drive and Dropbox OAuth consent screens,
+so keep them at these paths (their raw URLs are what the connectors point to).
+- [Privacy Policy](PrivacyPolicy.txt) — the authors collect nothing; there is no operator. Data is
+  local, encrypted, and peer-to-peer over Tor. Only the cloud account **you** optionally link sees
+  anything (and its own policy applies).
+- [Terms of Use](TOS.txt) — as-is, no warranty, no liability, no central moderation; you are responsible
+  for your own use and for obeying the laws that apply to you.

@@ -1,2 +1,45 @@
-Your privacy is in your hands, the hands of users you send data too, and the hands of any cloud storages you link to yourself. We have no servers and do not store your data anywhere that you have not linked yourself.
-You control where your data lands.
+Anarchia - Privacy Policy
+Last updated: 2026-12-03
+
+Your privacy is in your hands. Anarchia has no servers and no operator: the authors run nothing and
+receive nothing. We do not collect, store, transmit, sell or have access to any of your data. There are
+no accounts with us, no telemetry, no analytics, no advertising and no tracking of any kind.
+
+WHAT THE APP STORES
+Your identity keys, contacts, messages, servers, settings and media are kept ON YOUR OWN DEVICE,
+encrypted at rest (Argon2id key derivation + XChaCha20-Poly1305) with your passphrase. Your passphrase
+is never transmitted and is not stored unless you explicitly choose to remember it (and never at all on
+the live-USB build).
+
+HOW MESSAGES TRAVEL
+Communication is peer-to-peer over the Tor network (onion services), so your IP address is hidden from
+the people you talk to and from network observers. Message contents are end-to-end encrypted between
+participants. The authors never see any of it.
+
+OPTIONAL CLOUD BACKUP / RELAY (off by default)
+You may choose to link YOUR OWN Google Drive or Dropbox account so that messages can reach friends who
+are offline, and so you can sign in to your account on another device. This is entirely opt-in. If you
+enable it:
+ - You sign in with your own cloud account through the provider's normal sign-in. Files are created in an
+   "Anarchia" folder in your drive.
+ - Message contents are encrypted before upload, so the provider cannot read them.
+ - The provider can see that you use the account, the encrypted files, and when they are written or read.
+   Whatever the provider can see is governed by the provider's own privacy policy.
+ - Google Drive COMMENTS, if used, display your Google account's NAME to anyone who can open the relevant
+   file. A master setting (Settings > Cloud backups) lets you turn off all comment use, and the app
+   advises using an alternate / anonymous cloud account to protect your identity.
+ - Anarchia requests only the access needed to read and write its own files for these features, and uses
+   it solely for that purpose. The authors still receive nothing.
+
+YOU ARE IN CONTROL
+You control where your data lands: on your device, with the people you send it to, and with any cloud
+account you link yourself. The authors can access none of it, and there is nothing for us to delete
+because we never had it. If you stop using the app, delete the local data folder; if you linked a cloud
+account, remove the "Anarchia" folder from that drive.
+
+CHILDREN
+Anarchia is not directed at children and collects no information from anyone, including children.
+
+CONTACT
+There is no data controller to contact - the authors hold none of your data. Questions about the
+software itself can be raised in its public source repository.
