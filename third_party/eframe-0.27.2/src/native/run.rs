@@ -365,14 +365,14 @@ fn run_and_exit(
 
         if let Some(next_repaint_time) = next_repaint_time {
             // WaitUntil seems to not work on iOS
+            // Anarchia patch: this iOS-only block never compiled upstream (nobody built eframe 0.27
+            // for iOS) and had bitrotted — `get_window_winit_id`/`ViewportId` don't exist here. Use
+            // the real `WinitApp` method and the fully-qualified `egui::ViewportId`.
             #[cfg(target_os = "ios")]
             winit_app
-                .get_window_winit_id(ViewportId::ROOT)
-                .map(|window_id| {
-                    winit_app
-                        .window(window_id)
-                        .map(|window| window.request_redraw())
-                });
+                .window_id_from_viewport_id(egui::ViewportId::ROOT)
+                .and_then(|window_id| winit_app.window(window_id))
+                .map(|window| window.request_redraw());
 
             event_loop_window_target.set_control_flow(ControlFlow::WaitUntil(next_repaint_time));
         };
