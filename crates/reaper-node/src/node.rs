@@ -272,7 +272,14 @@ impl Node {
         transport: Arc<dyn Transport>, incoming: mpsc::Receiver<BoxIo>, cfg: NodeConfig,
     ) -> Result<(Node, mpsc::UnboundedReceiver<Event>), NodeError> {
         let (vault, st) = Vault::open(dir, passphrase)?;
-        let st = match st { Some(s) => s, None => { let s = State::fresh(default_name, dir.to_path_buf()); vault.save(&s)?; s } };
+        let mut st = match st { Some(s) => s, None => { let s = State::fresh(default_name, dir.to_path_buf()); vault.save(&s)?; s } };
+        // One-time: friend/server file uploads default to 1 MB/s (passive limit). Applied once, so a
+        // user who later picks "unlimited" (0) keeps it; downloads stay unlimited.
+        if st.ext7.get::<bool>("up_rate_1mbps_v1") != Some(true) {
+            if st.ext6.up_kbps == 0 { st.ext6.up_kbps = 1024; }
+            st.ext7.set("up_rate_1mbps_v1", &true);
+            vault.save(&st)?;
+        }
         Ok(Self::start(dir, vault, st, transport, incoming, cfg))
     }
 

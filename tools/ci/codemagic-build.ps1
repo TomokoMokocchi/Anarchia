@@ -73,7 +73,10 @@ if (-not $Download) { exit 0 }
 # Pull the build's artifacts into $Download. Codemagic sometimes wraps an artifact in an extra .zip;
 # un-wrap those so the release gets the real Anarchia.dmg / Anarchia.ipa (and the simulator .app.zip).
 New-Item -ItemType Directory -Force -Path $Download | Out-Null
-$arts = $b.build.artifacts
+# The Codemagic API spells the field "artefacts" (British); keep "artifacts" as a fallback in case
+# that ever changes. (Reading the wrong name is what used to make a passing build look artifact-less.)
+$arts = $b.build.artefacts
+if (-not $arts -or $arts.Count -eq 0) { $arts = $b.build.artifacts }
 if (-not $arts -or $arts.Count -eq 0) { Write-Error "Build finished but reported no artifacts."; exit 1 }
 foreach ($a in $arts) {
   $name = $a.name

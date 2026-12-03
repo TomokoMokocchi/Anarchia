@@ -485,9 +485,11 @@ impl Node {
 }
 
 impl Inner {
-    /// Master switch for writing cloud comments (default on). Off = never comment on any file, so the
-    /// cloud account's name is never exposed through a comment. Gates every comment write in the node.
-    pub(crate) fn comments_allowed(&self) -> bool { self.st().ext7.get::<bool>(DRIVE_COMMENTS).unwrap_or(true) }
+    /// Master switch for writing cloud comments (default OFF — opt-in). Off = never comment on any
+    /// file, so the cloud account's name is never exposed through a comment. The user is offered to
+    /// turn it on (with the name-leak warning) after linking a cloud account. Gates every comment
+    /// write in the node.
+    pub(crate) fn comments_allowed(&self) -> bool { self.st().ext7.get::<bool>(DRIVE_COMMENTS).unwrap_or(false) }
     pub(crate) fn community_info_pub(&self, id: ServerId) -> Option<(PublicId, Vec<Member>)> { self.community_info(id) }
     fn community_info(&self, id: ServerId) -> Option<(PublicId, Vec<Member>)> {
         let st = self.st();

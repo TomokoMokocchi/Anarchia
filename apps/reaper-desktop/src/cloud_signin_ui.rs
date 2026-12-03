@@ -29,20 +29,55 @@ pub struct CloudSignIn {
     pub account_pass: String,
     /// Use the account's passphrase on this device too.
     pub same_pass: bool,
+    /// A cloud button was clicked: show the anonymity warning window for this provider BEFORE the
+    /// OAuth sign-in starts. Cleared on Continue (which starts sign-in) or Cancel.
+    pub warn_provider: Option<Provider>,
 }
 
 impl App {
-    /// "Or sign in with your cloud" buttons, under "Create your profile".
+    /// "Or sign in with your cloud" buttons, under "Create your profile". The anonymity warning is a
+    /// full window shown BEFORE the sign-in starts (see `cloud_warn_window`), not fine print here.
     pub(crate) fn cloud_signin_buttons(&mut self, ui: &mut egui::Ui) {
         // Only the clouds this build has app keys for (iCloud can't read files back yet).
         let clouds: Vec<Provider> = self.keys.available().into_iter().filter(|p| *p != Provider::ICloud).collect();
         if clouds.is_empty() { return; }
         ui.add_space(6.0);
         ui.label(egui::RichText::new(tr("Or sign in with your cloud storage")).small().color(MUTED));
-        ui.label(egui::RichText::new(format!("🕶 {}", tr("Use an ALT cloud account (a pseudonym, not your real name/email): the provider knows who you are, and your account name shows on any file comment. Never link your personal cloud if you want to stay anonymous."))).small().color(IDLE));
         for p in clouds {
-            if ui.add_sized([ui.available_width(), 28.0], egui::Button::new(format!("☁ {}", trf("Sign in with {cloud}", &[("cloud", p.label())])))).clicked() { self.start_cloud_signin(p); }
+            if ui.add_sized([ui.available_width(), 28.0], egui::Button::new(format!("☁ {}", trf("Sign in with {cloud}", &[("cloud", p.label())])))).clicked() { self.csi.warn_provider = Some(p); }
         }
+        self.cloud_warn_window(ui.ctx());
+    }
+
+    /// The anonymity warning shown as a window BEFORE the cloud OAuth sign-in. Recommends a throwaway
+    /// cloud account (fake name + email) so the provider — and anyone who can see a file comment —
+    /// never learns the user's real identity. "Continue" starts the real sign-in.
+    fn cloud_warn_window(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.csi.warn_provider else { return };
+        let cloud = p.label();
+        let mut open = true;
+        let mut go = false;
+        let mut cancel = false;
+        egui::Window::new(format!("🕶 {}", tr("Before you sign in: stay anonymous")))
+            .open(&mut open).collapsible(false).resizable(false).default_width(460.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).show(ctx, |ui| {
+            ui.label(egui::RichText::new(trf("You're about to sign in to {cloud}. Do NOT use your personal account.", &[("cloud", cloud)])).strong());
+            ui.add_space(4.0);
+            ui.label(trf("Make a FRESH {cloud} account under a pseudonym — a fake name and an email that isn't yours — and sign in with THAT. Here's why it matters:", &[("cloud", cloud)]));
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(trf("• {cloud} knows who owns the account you sign in with.", &[("cloud", cloud)])).color(IDLE));
+            ui.label(egui::RichText::new(tr("• If you ever turn on cloud comments, your account's NAME is shown on every comment to anyone who can open that file.")).color(IDLE));
+            ui.label(egui::RichText::new(tr("• Linking your real account can tie everything you do in Anarchia back to you.")).color(IDLE));
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(tr("Everything Anarchia stores there is encrypted, and the sign-in itself is the only step not over Tor.")).small().color(MUTED));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(egui::RichText::new(trf("Continue to {cloud} sign-in", &[("cloud", cloud)])).color(Color32::WHITE)).fill(accent())).clicked() { go = true; }
+                if ui.button(tr("Cancel")).clicked() { cancel = true; }
+            });
+        });
+        if go { self.csi.warn_provider = None; self.start_cloud_signin(p); }
+        else if cancel || !open { self.csi.warn_provider = None; }
     }
 
     /// While signing in, and after: replaces the "Create your profile" box.
@@ -160,6 +195,8 @@ impl App {
             if let Some(n) = self.node() {
                 if new_account { let _ = n.set_cloud_signin(true, Some(&pass)); } else { n.keep_cloud_signin(&account_pass); }
             }
+            // They just logged in with cloud storage: offer to turn on cloud comments (off by default).
+            self.offer_comments = true;
             self.csi = Default::default();
         } else {
             // Didn't open (the error is shown): let them try again.

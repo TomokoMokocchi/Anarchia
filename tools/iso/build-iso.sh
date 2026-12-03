@@ -63,7 +63,7 @@ PKGS=(
   xserver-xorg-core xserver-xorg-legacy xserver-xorg-video-all xserver-xorg-input-libinput
   xinit x11-xserver-utils matchbox-window-manager zenity
   libgl1-mesa-dri libegl1 libgles2 libglx-mesa0
-  libgtk-3-0t64 libwebkit2gtk-4.1-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-libav gstreamer1.0-alsa
+  libgtk-3-0t64 libwebkit2gtk-4.1-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-alsa
   libasound2t64 alsa-utils libv4l-0t64 libxdo3 libdbus-1-3 libxkbcommon0 libxkbcommon-x11-0
   # Sound server: without one, WebKit/GStreamer embeds have no audio sink and the app can hog ALSA.
   # PipeWire + WirePlumber route app and embeds through one sink; pactl/wpctl let us pick the output.

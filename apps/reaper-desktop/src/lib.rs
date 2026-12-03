@@ -175,7 +175,7 @@ pub struct App {
     // servers
     pub srv_name: String, pub srv_icon: Option<Vec<u8>>, pub srv_import: String, pub srv_pass: String, pub srv_msg: String, pub srv_history: bool,
     pub srv_export: String, pub new_channel: String, pub new_channel_voice: bool,
-    pub home_icon: Option<egui::TextureHandle>, pub keyboard_shown: bool, pub exp: account_ui::ExportState, pub imp: account_ui::ImportState, pub picking: Option<account_ui::PickFor>, pub bg_saved: Instant, pub settings_page_open: bool, pub insets: platform::Insets, pub insets_at: Instant, pub pane: Pane, pub pane_view: Option<View>, pub keyboard_off_since: Option<Instant>, pub invite_pick: std::collections::HashSet<reaper_core::identity::PublicId>, pub signin_req: Option<String>, pub signin_sticky: bool, pub web_cmd: Arc<Mutex<Option<Option<String>>>>, pub signin_view: Option<embed::SignInView>, pub signin_done_for: String, pub qr_join: Arc<Mutex<Option<Result<ServerId, String>>>>, pub link_info: Arc<Mutex<Option<(String, String, tokio::sync::mpsc::UnboundedSender<String>)>>>, pub link_paste: String, pub inbox_pings_only: bool, pub group_tex: HashMap<(reaper_core::identity::PublicId, u8), (u64, egui::TextureHandle)>, pub att_seen: HashMap<[u8; 16], Instant>, pub notice_skip: std::collections::HashSet<ServerId>, pub notice_busy: Arc<Mutex<Option<String>>>, pub ping_busy: Arc<Mutex<Option<(reaper_node::PingRetry, String, bool)>>>, pub cloud_nag_done: bool, pub cloud_nag_never: bool, pub sp_name: String, pub sp_pic: Option<Vec<u8>>, pub reply_to: Option<([u8; 16], String, String)>, pub editing: Option<[u8; 16]>, pub thread_lock_kind: u8, pub thread_pass: String, pub unlock_pass: String,
+    pub home_icon: Option<egui::TextureHandle>, pub keyboard_shown: bool, pub exp: account_ui::ExportState, pub imp: account_ui::ImportState, pub picking: Option<account_ui::PickFor>, pub bg_saved: Instant, pub settings_page_open: bool, pub insets: platform::Insets, pub insets_at: Instant, pub pane: Pane, pub pane_view: Option<View>, pub keyboard_off_since: Option<Instant>, pub invite_pick: std::collections::HashSet<reaper_core::identity::PublicId>, pub signin_req: Option<String>, pub signin_sticky: bool, pub web_cmd: Arc<Mutex<Option<Option<String>>>>, pub signin_view: Option<embed::SignInView>, pub signin_done_for: String, pub qr_join: Arc<Mutex<Option<Result<ServerId, String>>>>, pub link_info: Arc<Mutex<Option<(String, String, tokio::sync::mpsc::UnboundedSender<String>)>>>, pub link_paste: String, pub inbox_pings_only: bool, pub group_tex: HashMap<(reaper_core::identity::PublicId, u8), (u64, egui::TextureHandle)>, pub att_seen: HashMap<[u8; 16], Instant>, pub notice_skip: std::collections::HashSet<ServerId>, pub notice_busy: Arc<Mutex<Option<String>>>, pub ping_busy: Arc<Mutex<Option<(reaper_node::PingRetry, String, bool)>>>, pub cloud_nag_done: bool, pub cloud_nag_never: bool, pub offer_comments: bool, pub comment_offer_never: bool, pub sp_name: String, pub sp_pic: Option<Vec<u8>>, pub reply_to: Option<([u8; 16], String, String)>, pub editing: Option<[u8; 16]>, pub thread_lock_kind: u8, pub thread_pass: String, pub unlock_pass: String,
     pub srv_tab: u8, pub role_edit: Option<reaper_core::server::Role>, pub cat_name: String, pub collapsed_cats: std::collections::HashSet<[u8; 8]>,
     pub srv_file: Option<(ServerId, reaper_core::server::ChannelId, PathBuf)>, pub srv_file_cloud: bool, pub srv_caption: String, pub auto_fetched: std::collections::HashSet<[u8; 16]>,
     // cloud backup
@@ -525,7 +525,7 @@ impl App {
             invite_pass: String::new(), invite_str: String::new(), invite_err: String::new(), invite_reusable: false, invite_ttl: 15 * 60, invite_label: String::new(), confirm_delete: None,
             paste: String::new(), paste_pass: String::new(), paste_msg: String::new(),
             add_result: Arc::new(Mutex::new(None)), adding: false, safety_for: None, modal: Modal::None, flash: Default::default(),
-            srv_name: String::new(), srv_icon: None, srv_import: String::new(), srv_pass: String::new(), srv_msg: String::new(), srv_history: false, srv_export: String::new(), new_channel: String::new(), new_channel_voice: false, home_icon: None, keyboard_shown: false, exp: Default::default(), imp: Default::default(), picking: None, bg_saved: Instant::now() - Duration::from_secs(55), settings_page_open: false, insets: Default::default(), insets_at: Instant::now() - Duration::from_secs(9), pane: Pane::Nav, pane_view: None, keyboard_off_since: None, invite_pick: Default::default(), signin_req: None, signin_view: None, signin_sticky: false, web_cmd: Default::default(), signin_done_for: String::new(), qr_join: Default::default(), link_info: Default::default(), link_paste: String::new(), inbox_pings_only: false, group_tex: HashMap::new(), att_seen: HashMap::new(), notice_skip: Default::default(), notice_busy: Default::default(), ping_busy: Default::default(), cloud_nag_done: false, cloud_nag_never: false, sp_name: String::new(), sp_pic: None, reply_to: None, editing: None, thread_lock_kind: 0, thread_pass: String::new(), unlock_pass: String::new(), srv_tab: 0, role_edit: None, cat_name: String::new(), collapsed_cats: Default::default(), srv_file: None, srv_file_cloud: true, srv_caption: String::new(), auto_fetched: Default::default(),
+            srv_name: String::new(), srv_icon: None, srv_import: String::new(), srv_pass: String::new(), srv_msg: String::new(), srv_history: false, srv_export: String::new(), new_channel: String::new(), new_channel_voice: false, home_icon: None, keyboard_shown: false, exp: Default::default(), imp: Default::default(), picking: None, bg_saved: Instant::now() - Duration::from_secs(55), settings_page_open: false, insets: Default::default(), insets_at: Instant::now() - Duration::from_secs(9), pane: Pane::Nav, pane_view: None, keyboard_off_since: None, invite_pick: Default::default(), signin_req: None, signin_view: None, signin_sticky: false, web_cmd: Default::default(), signin_done_for: String::new(), qr_join: Default::default(), link_info: Default::default(), link_paste: String::new(), inbox_pings_only: false, group_tex: HashMap::new(), att_seen: HashMap::new(), notice_skip: Default::default(), notice_busy: Default::default(), ping_busy: Default::default(), cloud_nag_done: false, cloud_nag_never: false, offer_comments: false, comment_offer_never: false, sp_name: String::new(), sp_pic: None, reply_to: None, editing: None, thread_lock_kind: 0, thread_pass: String::new(), unlock_pass: String::new(), srv_tab: 0, role_edit: None, cat_name: String::new(), collapsed_cats: Default::default(), srv_file: None, srv_file_cloud: true, srv_caption: String::new(), auto_fetched: Default::default(),
             keys: cloud_keys(), backup_confirm: None, backup_ack: false,
             backup_msg: Default::default(), link_msg: Default::default(), linking: Default::default(),
             pw_old: String::new(), pw_new: String::new(), pw_new2: String::new(), pw_msg: String::new(),
@@ -905,6 +905,34 @@ impl App {
         if !open || close {
             self.cloud_nag_done = true;
             if self.cloud_nag_never { self.prefs.cloud_nag_off = true; self.prefs.save(&self.data_dir); }
+        }
+    }
+
+    /// Shown once right after the user signs in with cloud storage: offer to turn ON cloud comments
+    /// (which are OFF by default), with the account-name-leak warning. "Don't ask again" remembers.
+    fn comment_offer(&mut self, ctx: &egui::Context, node: &Node) {
+        if !self.offer_comments || self.prefs.comment_offer_off || self.modal != Modal::None { return; }
+        // Nothing to offer if there's no cloud account or comments are already on.
+        if node.cloud_link().is_none() || node.drive_comments_enabled() { self.offer_comments = false; return; }
+        let mut open = true;
+        let mut close = false;
+        egui::Window::new(tr("Turn on cloud comments?")).open(&mut open).collapsible(false).resizable(false).default_width(440.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).fit(ctx).show(ctx, |ui| {
+            ui.label(tr("Cloud comments let Anarchia leave pings, \"I joined\" / new-thread notices and friend requests as comments on cloud files, so they reach people who are offline — not only over Tor. They're OFF by default."));
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(tr("⚠ If you turn this on, your cloud account's NAME shows on every comment, to anyone who can open that file. Only turn it on if you signed in with an ALT / pseudonymous account.")).color(DND));
+            ui.add_space(6.0);
+            ui.checkbox(&mut self.comment_offer_never, tr("Don't ask again"));
+            ui.horizontal(|ui| {
+                if ui.add(egui::Button::new(egui::RichText::new(tr("Turn on comments")).color(Color32::WHITE)).fill(accent())).clicked() {
+                    node.set_drive_comments_enabled(true); close = true;
+                }
+                if ui.button(tr("Leave off (recommended)")).clicked() { close = true; }
+            });
+            ui.label(egui::RichText::new(tr("You can change this any time in Settings > Cloud backups.")).small().color(DIM));
+        });
+        if !open || close {
+            self.offer_comments = false;
+            if self.comment_offer_never { self.prefs.comment_offer_off = true; self.prefs.save(&self.data_dir); }
         }
     }
 
@@ -1665,6 +1693,7 @@ impl App {
         let node = node.clone();
         self.drop_files(ctx, &node);
         self.cloud_nag(ctx, &node);
+        self.comment_offer(ctx, &node);
         self.incoming_call_window(ctx, &node);
         self.call_fullscreen(ctx, &node);
         if self.show_settings { self.settings_window(ctx, &node); }
