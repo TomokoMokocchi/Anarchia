@@ -16,9 +16,13 @@ commit it; the default file lives outside the repo.
 param(
   [string]$Workflow = "ios-app",
   [string]$Branch = "main",
-  [switch]$Watch
+  [switch]$Watch,
+  # Download the finished build's artifacts into this folder (implies -Watch). Pulls .dmg/.ipa/.app.zip
+  # straight into our dist/ so a release has every platform's file. Empty = don't download.
+  [string]$Download = ""
 )
 $ErrorActionPreference = "Stop"
+if ($Download) { $Watch = $true }
 
 # App id = the segment of the webhook URL (Codemagic -> app -> Webhooks). Override via env if needed.
 $appId = if ($env:CODEMAGIC_APP_ID) { $env:CODEMAGIC_APP_ID } else { "6b10e5ec99e643e8212b8dd6" }
@@ -62,3 +66,34 @@ while ($true) {
     break
   }
 }
+
+if ($status -ne "finished") { exit 1 }
+if (-not $Download) { exit 0 }
+
+# Pull the build's artifacts into $Download. Codemagic sometimes wraps an artifact in an extra .zip;
+# un-wrap those so the release gets the real Anarchia.dmg / Anarchia.ipa (and the simulator .app.zip).
+New-Item -ItemType Directory -Force -Path $Download | Out-Null
+$arts = $b.build.artifacts
+if (-not $arts -or $arts.Count -eq 0) { Write-Error "Build finished but reported no artifacts."; exit 1 }
+foreach ($a in $arts) {
+  $name = $a.name
+  $dest = Join-Path $Download $name
+  Write-Host "Downloading $name ..."
+  Invoke-WebRequest -Uri $a.url -Headers @{ "x-auth-token" = $token } -OutFile $dest
+  # If this download is a wrapper zip around a single real artifact (.dmg/.ipa/.app.zip), extract it.
+  if ($name -match '\.zip$' -and $name -notmatch '\.app\.zip$') {
+    $tmp = Join-Path $Download ("_unzip_" + [IO.Path]::GetFileNameWithoutExtension($name))
+    if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+    try {
+      Expand-Archive -Path $dest -DestinationPath $tmp -Force
+      Get-ChildItem -Recurse -File $tmp | Where-Object { $_.Name -match '\.(dmg|ipa)$' -or $_.Name -match '\.app\.zip$' } | ForEach-Object {
+        Copy-Item $_.FullName (Join-Path $Download $_.Name) -Force
+        Write-Host "  extracted $($_.Name)"
+      }
+      Remove-Item -Recurse -Force $tmp
+      Remove-Item -Force $dest   # drop the wrapper zip
+    } catch { Write-Host "  (couldn't unzip $name, keeping it as-is): $($_.Exception.Message)" }
+  }
+}
+Write-Host "Artifacts in $Download :"
+Get-ChildItem $Download | Where-Object { $_.Name -match '\.(dmg|ipa)$' -or $_.Name -match '\.app\.zip$' } | ForEach-Object { Write-Host ("  {0}  {1:N0} bytes" -f $_.Name, $_.Length) }
