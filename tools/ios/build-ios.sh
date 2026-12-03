@@ -39,9 +39,12 @@ build_sim() {
   build_lib "$TARGET"
   gen_project
   echo "== xcodebuild (simulator, unsigned)"
+  # The Rust lib is arm64 sim only (aarch64-apple-ios-sim); pin xcodebuild to arm64 so it doesn't
+  # also try to link an x86_64 slice (the CI runner is Apple Silicon, arm64 simulators only).
   xcodebuild \
     -project tools/ios/Anarchia.xcodeproj -scheme Anarchia -configuration Release \
     -sdk iphonesimulator -derivedDataPath "$ROOT/build-sim" \
+    ARCHS=arm64 ONLY_ACTIVE_ARCH=YES \
     ANARCHIA_LIB_DIR="$ROOT/target/$TARGET/$PROFILE" \
     CODE_SIGNING_ALLOWED=NO build
   local APP="$ROOT/build-sim/Build/Products/Release-iphonesimulator/Anarchia.app"
@@ -63,6 +66,7 @@ build_device() {
     -project tools/ios/Anarchia.xcodeproj -scheme Anarchia -configuration Release \
     -sdk iphoneos -derivedDataPath "$ROOT/build-ios" \
     -archivePath "$ARCHIVE" \
+    ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
     ANARCHIA_LIB_DIR="$ROOT/target/$TARGET/$PROFILE" \
     $SIGN_FLAGS archive
   if [ "${SIGN:-0}" = "1" ]; then
