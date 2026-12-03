@@ -53,10 +53,13 @@ fi
 # Everything the live image installs. Kiosk X stack + live-boot + NetworkManager + WiFi/GPU firmware.
 PKGS=(
   linux-image-amd64 live-boot systemd-sysv systemd-resolved dbus libpam-systemd locales ca-certificates zstd
-  network-manager wpasupplicant iw wireless-regdb
-  # WiFi + GPU firmware (non-free-firmware): without GPU firmware, KMS fails and X finds no screen.
+  # Networking: WiFi (NM + wpa), wired (DHCP via NM), mobile broadband / USB dongles, rfkill unblock.
+  network-manager modemmanager wpasupplicant iw wireless-regdb rfkill usb-modeswitch usb-modeswitch-data
+  # WiFi + GPU firmware (non-free-firmware): without GPU firmware, KMS fails and X finds no screen;
+  # the full WiFi set so most adapters come up as a device (so the picker can actually offer them).
   firmware-linux-free firmware-misc-nonfree firmware-linux-nonfree firmware-amd-graphics
   firmware-iwlwifi firmware-realtek firmware-atheros firmware-brcm80211
+  firmware-ti-connectivity firmware-libertas firmware-zd1211 firmware-mediatek
   xserver-xorg-core xserver-xorg-legacy xserver-xorg-video-all xserver-xorg-input-libinput
   xinit x11-xserver-utils matchbox-window-manager zenity
   libgl1-mesa-dri libegl1 libgles2 libglx-mesa0

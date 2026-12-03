@@ -96,7 +96,10 @@ impl App {
         }
         if !self.pw_msg.is_empty() { ui.label(&self.pw_msg); }
         ui.add_space(6.0);
-        if self.pass_saved {
+        // The live USB keeps no saved login, so there is nothing to show/forget here.
+        if crate::is_live() {
+            ui.label(egui::RichText::new(tr("This is the live USB: your passphrase is never saved, so the stick is useless to anyone without it.")).small().color(MUTED));
+        } else if self.pass_saved {
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(tr("Your passphrase is saved on this device: Anarchia opens without asking for it.")).small().color(MUTED));
                 if ui.small_button(tr("Forget it")).clicked() { crate::saved_pass::forget(&self.data_dir); self.pass_saved = false; self.remember_pass = false; }
@@ -443,6 +446,38 @@ impl App {
             let g = &mut self.settings.gif_autoplay;
             ui.selectable_value(g, GifAutoplay::Always, tr("Always")); ui.selectable_value(g, GifAutoplay::OnHover, tr("On hover")); ui.selectable_value(g, GifAutoplay::Never, tr("Never"));
         });
+
+        // Live USB only: a screen-resolution picker (xrandr). The installed desktop app leaves the
+        // resolution to the OS, so this is hidden there.
+        if crate::is_live() {
+            ui.add_space(14.0);
+            h(ui, tr("Display (live USB)"));
+            if !self.disp_loaded {
+                self.disp_modes = crate::display_modes();
+                self.disp_saved = crate::display_saved();
+                self.disp_loaded = true;
+            }
+            if self.disp_modes.is_empty() {
+                ui.label(egui::RichText::new(tr("Couldn't read the screen's resolutions.")).small().color(MUTED));
+            } else {
+                ui.label(egui::RichText::new(tr("Set the screen resolution. \"Native\" uses the monitor's best mode automatically.")).small().color(MUTED));
+                let current = self.disp_saved.clone();
+                let label = current.clone().unwrap_or_else(|| tr("Native (automatic)").to_string());
+                let mut pick: Option<Option<String>> = None;
+                egui::ComboBox::from_id_source("iso-res").selected_text(label).show_ui(ui, |ui| {
+                    if ui.selectable_label(current.is_none(), tr("Native (automatic)")).clicked() { pick = Some(None); }
+                    for (m, cur) in &self.disp_modes {
+                        let txt = if *cur { format!("{m}  ({})", tr("current")) } else { m.clone() };
+                        if ui.selectable_label(current.as_deref() == Some(m.as_str()), txt).clicked() { pick = Some(Some(m.clone())); }
+                    }
+                });
+                if ui.small_button(tr("Rescan")).clicked() { self.disp_loaded = false; }
+                if let Some(sel) = pick {
+                    crate::set_display_mode(sel.as_deref());
+                    self.disp_saved = sel;
+                }
+            }
+        }
     }
 
     fn s_language(&mut self, ui: &mut egui::Ui) {

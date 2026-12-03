@@ -75,19 +75,33 @@ impl AppKeys {
     /// environment variables / build-time values filling the gaps.
     pub fn from_file_or_env(path: &std::path::Path) -> AppKeys {
         let mut k = AppKeys::from_env();
-        let Ok(b) = std::fs::read(path) else { return k };
-        let Ok(j) = serde_json::from_slice::<serde_json::Value>(&b) else { return k };
-        let s = |name: &str| j.get(name).and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty() && !v.starts_with("PASTE")).map(String::from);
-        if let Some(v) = s("google_client_id") { k.google_client_id = Some(v); }
-        if let Some(v) = s("google_client_secret") { k.google_client_secret = Some(v); }
-        if let Some(v) = s("microsoft_client_id") { k.microsoft_client_id = Some(v); }
-        if let Some(v) = s("dropbox_app_key") { k.dropbox_app_key = Some(v); }
-        if let Some(v) = s("icloud_container") { k.icloud_container = Some(v); }
-        if let Some(v) = s("icloud_api_token") { k.icloud_api_token = Some(v); }
-        if let Some(v) = s("icloud_environment") { k.icloud_environment = Some(v); }
-        if let Some(v) = s("google_api_key") { k.google_api_key = Some(v); }
-        if let Some(v) = s("google_project_number") { k.google_project_number = Some(v); }
+        if let Ok(b) = std::fs::read(path) {
+            if let Ok(j) = serde_json::from_slice::<serde_json::Value>(&b) { k.merge_json(&j); }
+        }
         k
+    }
+
+    /// Same as `from_file_or_env` but from a JSON string already in memory (the built-in
+    /// `cloud-keys.json`). No temp file, so it can't fail on a read-only or odd filesystem — which
+    /// is exactly the live-USB case where the keys must still produce the Google/Dropbox buttons.
+    pub fn from_str_or_env(json: &str) -> AppKeys {
+        let mut k = AppKeys::from_env();
+        if let Ok(j) = serde_json::from_str::<serde_json::Value>(json) { k.merge_json(&j); }
+        k
+    }
+
+    /// Overlay any present (non-empty, non-placeholder) fields from a parsed cloud-keys JSON.
+    fn merge_json(&mut self, j: &serde_json::Value) {
+        let s = |name: &str| j.get(name).and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty() && !v.starts_with("PASTE")).map(String::from);
+        if let Some(v) = s("google_client_id") { self.google_client_id = Some(v); }
+        if let Some(v) = s("google_client_secret") { self.google_client_secret = Some(v); }
+        if let Some(v) = s("microsoft_client_id") { self.microsoft_client_id = Some(v); }
+        if let Some(v) = s("dropbox_app_key") { self.dropbox_app_key = Some(v); }
+        if let Some(v) = s("icloud_container") { self.icloud_container = Some(v); }
+        if let Some(v) = s("icloud_api_token") { self.icloud_api_token = Some(v); }
+        if let Some(v) = s("icloud_environment") { self.icloud_environment = Some(v); }
+        if let Some(v) = s("google_api_key") { self.google_api_key = Some(v); }
+        if let Some(v) = s("google_project_number") { self.google_project_number = Some(v); }
     }
 
     pub fn from_env() -> AppKeys {

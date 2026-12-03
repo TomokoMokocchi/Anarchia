@@ -8,7 +8,8 @@ accounts to set up. It's a **live system**: it runs from the USB stick (or from 
 - Auto-logs in as the `anarchia` user and starts X11 with Anarchia as the only app (kiosk).
 - WiFi picker (NetworkManager + zenity) runs first; skipped if you're already online (e.g. wired).
 - Portable: nothing is installed to the computer's disk. With a **persistence** volume it saves your
-  Anarchia data (account, messages, settings) and remembered WiFi back to the stick.
+  Anarchia data (identities, messages, settings) and remembered WiFi back to the stick.
+- **No saved login and multiple identities** — see [Logins and identities](#logins-and-identities).
 
 ## Build it
 
@@ -72,6 +73,28 @@ sudo umount /mnt
 ```
 
 Boot again and your changes now land on `/dev/sdX2` and survive reboots.
+
+## Logins and identities
+
+The live USB behaves differently from the installed app on purpose, because a USB stick is easy to
+lose or lend:
+
+- **No saved login.** The desktop app offers "Remember my passphrase on this device" (kept in the OS
+  secret store). The live USB never does — the option isn't shown, and nothing is ever written to a
+  secret store. Every identity must be unlocked with its passphrase each time, so if someone gets the
+  stick they still can't open an account without knowing the passphrase. The data is encrypted
+  (Argon2id + XChaCha20-Poly1305) regardless.
+- **Multiple identities.** Before unlocking, the live USB shows an **identity picker**. Each identity
+  is a completely separate folder under `~/.local/share/anarchia/identities/<name>/` — its own vault,
+  Tor state, friends, servers and settings. Nothing is shared or synced between them: when you unlock
+  one, you only see that identity's data. Create as many as you like ("work", "personal", …); with a
+  persistence volume they all survive reboots. You can switch with **Use a different identity** on the
+  unlock/create screen, which returns you to the picker (no logout of the other identities — they were
+  never unlocked).
+
+The identity names are stored in plain text (folder names) so the picker can list them; the accounts
+themselves stay encrypted. The app turns this on when it sees the `ANARCHIA_LIVE=1` environment
+variable, which the live session sets.
 
 ## Boot menu
 

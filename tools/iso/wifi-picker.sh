@@ -10,10 +10,14 @@ export DISPLAY="${DISPLAY:-:0}"
 
 online() { nmcli -t -f STATE general 2>/dev/null | grep -q '^connected'; }
 
-# Already connected (wired or remembered WiFi)? Nothing to do.
+# Already connected (wired or remembered WiFi)? Nothing to do — ethernet just works.
 if online; then exit 0; fi
 
+# Some laptops boot with WiFi soft/hard-blocked; clear it so the adapter shows up.
+rfkill unblock all 2>/dev/null || true
 nmcli radio wifi on 2>/dev/null || true
+# Give NetworkManager a moment to enumerate the (now-unblocked) radio.
+sleep 1
 
 # No WiFi radio at all (desktop on ethernet): give wired DHCP a few seconds, then move on.
 if ! nmcli -t -f TYPE device 2>/dev/null | grep -q '^wifi'; then

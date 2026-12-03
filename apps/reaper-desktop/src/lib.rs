@@ -73,9 +73,10 @@ pub enum FsKey { File([u8; 16]), Card(MsgId, usize) }
 #[derive(Clone)]
 pub enum TorStatus { Starting, Ready(String), Failed(String) }
 
-/// What the unlock screen is doing.
+/// What the unlock screen is doing. `Pick` only appears on the live USB, where several separate
+/// identities can live side by side and you choose one before unlocking/creating.
 #[derive(PartialEq, Clone, Copy)]
-pub enum Gate { Unlock, Create, Receive }
+pub enum Gate { Unlock, Create, Receive, Pick }
 
 pub struct Backend {
     pub node: Node,
@@ -119,6 +120,12 @@ pub struct App {
     pub prefs: prefs::Prefs,
     // unlock screen
     pub gate: Gate, pub u_name: String, pub u_pass: String, pub u_pass2: String, pub u_err: String, pub u_sync: String, pub u_auto_backup: bool,
+    /// Live USB only: the base folder that holds the `identities/<name>` folders, and the
+    /// new-identity label being typed on the picker screen.
+    pub live_base: Option<PathBuf>, pub id_name: String,
+    /// Live USB only: cached xrandr modes for the Settings resolution picker, the pinned choice
+    /// (None = native/automatic), and whether the cache has been filled yet.
+    pub disp_modes: Vec<(String, bool)>, pub disp_saved: Option<String>, pub disp_loaded: bool,
     pub show_tor_log: bool, pub log_all: bool,
     pub incoming: Incoming,
     pub be: Option<Backend>,
@@ -218,6 +225,86 @@ fn data_dir() -> PathBuf {
     data_base().join(if cfg!(any(windows, target_os = "macos")) { "Anarchia" } else { "anarchia" })
 }
 
+/// The live USB OS sets `ANARCHIA_LIVE=1`. On it there is no "remember my passphrase" (anyone who
+/// got the stick could otherwise open an account without the passphrase), and several separate
+/// identities can live side by side — each its own folder, so nothing is shared between them.
+pub fn is_live() -> bool { std::env::var_os("ANARCHIA_LIVE").is_some_and(|v| !v.is_empty()) }
+
+/// Live USB display control (via `xrandr`). The live X session (xsession.sh) reads the saved choice
+/// from `~/.anarchia-display` at start and re-applies it; these let the in-app Settings change it
+/// live too. All no-op off Linux / when xrandr isn't there.
+fn display_conf_path() -> Option<PathBuf> { std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".anarchia-display")) }
+fn display_output() -> Option<String> {
+    let out = std::process::Command::new("xrandr").output().ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().find(|l| l.contains(" connected"))
+        .and_then(|l| l.split_whitespace().next()).map(String::from)
+}
+/// Available modes ("WxH", is_current) for the connected output, largest first, de-duplicated.
+pub fn display_modes() -> Vec<(String, bool)> {
+    let Some(out) = std::process::Command::new("xrandr").output().ok() else { return vec![] };
+    let s = String::from_utf8_lossy(&out.stdout);
+    let mut in_out = false;
+    let mut v: Vec<(String, bool)> = vec![];
+    for l in s.lines() {
+        if l.contains(" connected") { in_out = true; continue; }
+        if l.contains("connected") { in_out = false; continue; } // another output / "disconnected"
+        if !in_out { continue; }
+        let t = l.trim();
+        if let Some(mode) = t.split_whitespace().next() {
+            if mode.contains('x') && mode.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                let cur = t.contains('*');
+                if let Some(e) = v.iter_mut().find(|(m, _)| m == mode) { e.1 |= cur; } else { v.push((mode.to_string(), cur)); }
+            }
+        }
+    }
+    let area = |m: &str| { let mut it = m.split('x'); (it.next().unwrap_or("0").parse::<u64>().unwrap_or(0)) * (it.next().unwrap_or("0").parse::<u64>().unwrap_or(0)) };
+    v.sort_by(|a, b| area(&b.0).cmp(&area(&a.0)));
+    v
+}
+/// The resolution the user pinned in Settings, if any (else native/automatic).
+pub fn display_saved() -> Option<String> {
+    display_conf_path().and_then(|p| std::fs::read_to_string(p).ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+/// Apply a mode now and remember it (None = native/automatic, which clears the pin).
+pub fn set_display_mode(mode: Option<&str>) {
+    let Some(o) = display_output() else { return };
+    match mode {
+        Some(m) => {
+            let _ = std::process::Command::new("xrandr").args(["--output", &o, "--mode", m]).status();
+            if let Some(c) = display_conf_path() { let _ = std::fs::write(c, m); }
+        }
+        None => {
+            if let Some(c) = display_conf_path() { let _ = std::fs::remove_file(c); }
+            let _ = std::process::Command::new("xrandr").args(["--output", &o, "--auto"]).status();
+        }
+    }
+}
+
+/// Turn an identity label the user typed into a safe folder name, unique within `base/identities`.
+fn identity_slug(base: &Path, label: &str) -> String {
+    let mut s: String = label.trim().to_lowercase().chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    while s.contains("--") { s = s.replace("--", "-"); }
+    let s = s.trim_matches('-').to_string();
+    let base_slug = if s.is_empty() { "identity".to_string() } else { s };
+    let dir = base.join("identities");
+    let mut name = base_slug.clone();
+    let mut n = 2;
+    while dir.join(&name).exists() { name = format!("{base_slug}-{n}"); n += 1; }
+    name
+}
+
+/// Existing identities on the live USB: folder name + whether it already holds a vault.
+fn list_identities(base: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(base.join("identities")).into_iter().flatten().flatten()
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false)
+            && reaper_node::state::vault_exists(&e.path()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    v.sort();
+    v
+}
+
 /// The app used to be called Reaper. Move the old data folder (vault, Tor state, cache) to the new
 /// name once, the first time Anarchia starts. If both exist, the new one wins and the old one is left alone.
 fn migrate_data_dir(new: &Path) {
@@ -263,8 +350,8 @@ impl App {
             app.cloud_nag_done = true; // (the same session: it was offered when the app was unlocked)
             let Backend { node, events, tor, http } = k.be;
             app.finish_unlock(node, events, tor, http);
-        } else if app.gate == Gate::Unlock {
-            // Passphrase saved on this device: open without asking.
+        } else if app.gate == Gate::Unlock && !is_live() {
+            // Passphrase saved on this device: open without asking. Never on the live USB.
             if let Some(p) = saved_pass::load(&app.data_dir) { app.u_pass = p; app.remember_pass = true; app.pass_saved = true; app.auto_unlock = true; }
         }
         app
@@ -276,11 +363,16 @@ impl App {
         i18n::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, prefs.appearance.accent, prefs.appearance.ui_scale);
         let settings = Settings::defaults(dir.clone());
+        let live = is_live();
+        // Live USB: start on the identity picker; `dir` is the base that holds identities/<name>.
         let first = !reaper_node::state::vault_exists(&dir);
         Self {
-            rt, ctx: cc.egui_ctx.clone(), data_dir: dir, prefs,
-            gate: if first { Gate::Create } else { Gate::Unlock },
-            u_name: String::new(), u_pass: String::new(), u_pass2: String::new(), u_err: String::new(), u_sync: String::new(), u_auto_backup: true, show_tor_log: false, log_all: false, incoming: Incoming::default(), be: None,
+            rt, ctx: cc.egui_ctx.clone(), data_dir: dir.clone(), prefs,
+            gate: if live { Gate::Pick } else if first { Gate::Create } else { Gate::Unlock },
+            u_name: String::new(), u_pass: String::new(), u_pass2: String::new(), u_err: String::new(), u_sync: String::new(), u_auto_backup: true,
+            live_base: if live { Some(dir) } else { None }, id_name: String::new(),
+            disp_modes: vec![], disp_saved: None, disp_loaded: false,
+            show_tor_log: false, log_all: false, incoming: Incoming::default(), be: None,
             view: View::Friends, tab: Tab::Online, search: String::new(), input: String::new(),
             contacts: vec![], servers: vec![], chat: vec![], dirty: true, last_refresh: Instant::now(),
             cards: HashMap::new(), images: Default::default(), videos: HashMap::new(), fullscreen: None, group_pick: Default::default(), group_name: String::new(), open_thread: None, thread_title: String::new(), thread_body: String::new(), new_thread: false, srv_community: false, srv_anarchy: false, srv_limit: String::new(), new_channel_thread: false, new_channel_repo: false, web_player: None, web_rect: None, web_seen: Instant::now(), web_request: None, msg_window: MSG_PAGE, scroll_fix: None, pending_offset: None, jump_to: None, highlight: None,
@@ -340,7 +432,10 @@ impl App {
             }
         };
         // "Remember my passphrase on this device": keep it in the system's secret store (or stop).
-        if self.remember_pass {
+        // Never on the live USB — there is no saved login there, so the stick is useless without the passphrase.
+        if is_live() {
+            self.remember_pass = false;
+        } else if self.remember_pass {
             match saved_pass::save(&self.data_dir, &self.u_pass) { Ok(()) => self.pass_saved = true, Err(e) => self.toast(format!("{}: {e}", tr("Couldn't save the passphrase on this device"))) }
         } else if self.pass_saved { saved_pass::forget(&self.data_dir); self.pass_saved = false; }
         if self.gate == Gate::Create { node.set_auto_backup_new(self.u_auto_backup); }
@@ -821,13 +916,13 @@ impl App {
         }
         // Background tasks (Google's picker) open/close the window through `web_cmd`.
         match self.web_cmd.lock().unwrap().take() {
-            Some(Some(url)) => { self.signin_view = None; self.signin_req = None; match embed::SignInView::new(frame, &url, &data_dir().join("browser")) { Ok(v) => { self.signin_view = Some(v); self.signin_sticky = true; } Err(e) => self.toast(e) } }
+            Some(Some(url)) => { self.signin_view = None; self.signin_req = None; match embed::SignInView::new(frame, &url, &self.data_dir.join("browser")) { Ok(v) => { self.signin_view = Some(v); self.signin_sticky = true; } Err(e) => self.toast(e) } }
             Some(None) => { if self.signin_sticky { self.signin_view = None; } }
             None => {}
         }
         if let Some(url) = self.signin_req.take() {
             self.signin_view = None;
-            match embed::SignInView::new(frame, &url, &data_dir().join("browser")) { Ok(v) => { self.signin_view = Some(v); self.signin_sticky = false; } Err(e) => self.toast(e) }
+            match embed::SignInView::new(frame, &url, &self.data_dir.join("browser")) { Ok(v) => { self.signin_view = Some(v); self.signin_sticky = false; } Err(e) => self.toast(e) }
         }
         let linking = self.link_info.lock().unwrap().is_some();
         if self.signin_view.is_some() && !linking && !self.signin_sticky { self.signin_view = None; }
@@ -1413,23 +1508,31 @@ impl App {
                             let r = ui.add(egui::TextEdit::singleline(&mut self.u_pass2).password(true).hint_text(tr("Repeat passphrase")).desired_width(f32::INFINITY));
                             go |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                             ui.label(egui::RichText::new(tr("There is no password reset. If you forget it, the data can't be recovered.")).small().color(IDLE));
-                            ui.checkbox(&mut self.remember_pass, tr("Remember my passphrase on this device")).on_hover_text(remember_hint);
+                            // No "remember my passphrase" on the live USB: the stick must be useless without it.
+                            if !is_live() { ui.checkbox(&mut self.remember_pass, tr("Remember my passphrase on this device")).on_hover_text(remember_hint); }
                             ui.checkbox(&mut self.u_auto_backup, tr("Back up for all friends automatically"))
                                 .on_hover_text(tr("Once you link a cloud account, text your new friends haven't received yet waits in your own cloud storage (encrypted). You can change this any time in Settings > Cloud backups."));
                             go |= ui.add_sized([ui.available_width(), 32.0], egui::Button::new(egui::RichText::new(tr("Create profile")).color(Color32::WHITE)).fill(accent())).clicked();
                             ui.add_space(8.0);
                             if ui.link(tr("I already have an account on another device")).clicked() { self.gate = Gate::Receive; self.u_err.clear(); }
                             self.cloud_signin_buttons(ui);
-                            if reaper_node::state::vault_exists(&self.data_dir) && ui.link(tr("Back to unlock")).clicked() { self.gate = Gate::Unlock; }
+                            if self.live_base.is_some() { if ui.link(tr("Use a different identity")).clicked() { self.back_to_pick(); } }
+                            else if reaper_node::state::vault_exists(&self.data_dir) && ui.link(tr("Back to unlock")).clicked() { self.gate = Gate::Unlock; }
                         }
+                        Gate::Pick => self.pick_ui(ui),
                         Gate::Unlock => {
                             ui.label(egui::RichText::new(tr("Welcome back")).strong().size(18.0));
+                            if let Some(name) = self.live_base.as_ref().and(self.data_dir.file_name()).and_then(|n| n.to_str()) {
+                                ui.label(egui::RichText::new(format!("{}: {name}", tr("Identity"))).small().color(MUTED));
+                            }
                             let r = ui.add(egui::TextEdit::singleline(&mut self.u_pass).password(true).hint_text(tr("Passphrase")).desired_width(f32::INFINITY));
                             let once = egui::Id::new("unlock-autofocus");
                             if !ui.data(|d| d.get_temp::<bool>(once).unwrap_or(false)) { r.request_focus(); ui.data_mut(|d| d.insert_temp(once, true)); }
                             go |= (r.lost_focus() || r.has_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            ui.checkbox(&mut self.remember_pass, tr("Remember my passphrase on this device")).on_hover_text(remember_hint);
+                            // No "remember my passphrase" on the live USB.
+                            if !is_live() { ui.checkbox(&mut self.remember_pass, tr("Remember my passphrase on this device")).on_hover_text(remember_hint); }
                             go |= ui.add_sized([ui.available_width(), 32.0], egui::Button::new(egui::RichText::new(tr("Unlock")).color(Color32::WHITE)).fill(accent())).clicked();
+                            if self.live_base.is_some() { ui.add_space(6.0); if ui.link(tr("Use a different identity")).clicked() { self.back_to_pick(); } }
                         }
                         Gate::Receive => self.receive_ui(ui),
                     }
@@ -1439,6 +1542,61 @@ impl App {
             });
         });
         if self.incoming.running { ctx.request_repaint_after(Duration::from_millis(300)); } else { ctx.request_repaint_after(Duration::from_secs(1)); }
+    }
+
+    /// Live USB: back to the identity picker (drops the typed passphrase/name).
+    fn back_to_pick(&mut self) {
+        if let Some(base) = self.live_base.clone() {
+            self.data_dir = base;
+            self.u_pass.clear(); self.u_pass2.clear(); self.u_name.clear(); self.u_err.clear();
+            self.remember_pass = false; self.pass_saved = false; self.auto_unlock = false;
+            self.gate = Gate::Pick;
+        }
+    }
+
+    /// Live USB: switch the active data folder to identity `slug` and jump to unlock (if it already
+    /// has a vault) or create. Each identity is its own folder — vault, Tor state, settings and
+    /// preferences — so friends/servers/settings are never shared between identities.
+    fn choose_identity(&mut self, slug: &str) {
+        let Some(base) = self.live_base.clone() else { return };
+        let dir = base.join("identities").join(slug);
+        self.prefs = prefs::Prefs::load(&dir);
+        i18n::set_lang(&self.prefs.language);
+        self.settings = Settings::defaults(dir.clone());
+        self.settings_snapshot = format!("{:?}", self.settings);
+        let exists = reaper_node::state::vault_exists(&dir);
+        self.data_dir = dir;
+        self.u_pass.clear(); self.u_pass2.clear(); self.u_err.clear();
+        self.remember_pass = false; self.pass_saved = false; self.auto_unlock = false;
+        self.gate = if exists { Gate::Unlock } else { Gate::Create };
+    }
+
+    /// Live USB: the identity picker shown before unlock/create.
+    fn pick_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(base) = self.live_base.clone() else { return };
+        ui.label(egui::RichText::new(tr("Choose an identity")).strong().size(18.0));
+        ui.label(egui::RichText::new(tr("Each identity is separate — its own friends, servers and settings. Nothing is shared between them. This USB keeps no saved login, so every identity needs its passphrase each time.")).small().color(MUTED));
+        ui.add_space(8.0);
+        let ids = list_identities(&base);
+        if ids.is_empty() {
+            ui.label(egui::RichText::new(tr("No identities yet — create the first one below.")).small().color(IDLE));
+        } else {
+            for id in &ids {
+                if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(id.clone())).clicked() { self.choose_identity(id); }
+            }
+        }
+        ui.add_space(10.0); ui.separator(); ui.add_space(6.0);
+        ui.label(egui::RichText::new(tr("New identity")).strong());
+        let r = ui.add(egui::TextEdit::singleline(&mut self.id_name).hint_text(tr("Name (e.g. work, personal)")).desired_width(f32::INFINITY));
+        let go = (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+            || ui.add_sized([ui.available_width(), 30.0], egui::Button::new(egui::RichText::new(tr("Create identity")).color(Color32::WHITE)).fill(accent())).clicked();
+        if go && !self.id_name.trim().is_empty() {
+            let label = self.id_name.trim().to_string();
+            let slug = identity_slug(&base, &label);
+            self.choose_identity(&slug); // a fresh folder has no vault, so this lands on Create
+            self.u_name = label;         // prefill the display name
+            self.id_name.clear();
+        }
     }
 
     fn receive_ui(&mut self, ui: &mut egui::Ui) {
@@ -1694,11 +1852,10 @@ unsafe fn attach_console() {
 fn cloud_keys() -> AppKeys {
     let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("cloud-keys.json")));
     if let Some(p) = beside.filter(|p| p.exists()) { return AppKeys::from_file_or_env(&p); }
+    // Built-in copy of the project's cloud-keys.json, parsed straight from memory (no temp file —
+    // that step used to silently fail on the live USB, leaving no Google Drive/Dropbox buttons).
     let built: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../cloud-keys.json"));
-    let tmp = std::env::temp_dir().join(format!("anarchia-keys-{}.json", std::process::id()));
-    let k = if std::fs::write(&tmp, built).is_ok() { AppKeys::from_file_or_env(&tmp) } else { AppKeys::from_env() };
-    let _ = std::fs::remove_file(&tmp);
-    k
+    AppKeys::from_str_or_env(built)
 }
 
 /// Window / taskbar icon (the exe icon is embedded by build.rs from the same file).
