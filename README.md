@@ -104,3 +104,8 @@ Each user then links **their own** account (Settings > Cloud). Sign-in listens o
 - Calls over Tor are TCP-only (expect 0.3-1 s delay).
 - Cloud fallback trades some privacy for reachability: the provider knows your account and when files change or are read.
 - P2P files can't be fetched while their sender is offline.
+
+## License
+Public domain ([The Unlicense](LICENSE)). Anarchia is a passion project and belongs to no one:
+copy it, modify it, reupload it, sell it, relicense it — for any purpose, with no conditions and no
+attribution required. Do whatever you want with it.
