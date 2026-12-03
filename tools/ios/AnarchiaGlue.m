@@ -200,6 +200,9 @@ char *anarchia_ios_save(const char *name, const uint8_t *bytes, int32_t len) {
 // Anarchia's own full-screen web window — cloud sign-in (the redirect to 127.0.0.1 reaches the app's
 // local listener) and the media player. Mirrors Android's showWeb/closeWeb/webOpen.
 
+// Forward declaration: closeTapped (below) calls this before its definition.
+void anarchia_ios_web_close(void);
+
 @interface AnarchiaWebVC : UIViewController
 @property (nonatomic, strong) WKWebView *web;
 @end
@@ -306,7 +309,8 @@ char *anarchia_ios_cam_start(const char *id) {
     cam.session.sessionPreset = AVCaptureSessionPresetMedium;
     if ([cam.session canAddInput:in]) [cam.session addInput:in];
     AVCaptureVideoDataOutput *out = [[AVCaptureVideoDataOutput alloc] init];
-    out.videoSettings = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA) };
+    // ARC requires a __bridge cast from the CoreFoundation CFStringRef key to an ObjC object.
+    out.videoSettings = @{ (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA) };
     out.alwaysDiscardsLateVideoFrames = YES;
     [out setSampleBufferDelegate:cam queue:cam.queue];
     if ([cam.session canAddOutput:out]) [cam.session addOutput:out];
