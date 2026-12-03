@@ -33,7 +33,7 @@ async fn main() {
     let (carol, _e3) = Node::open(&carol_dir, "x-demo-pass", "Carol", tc, rc, NodeConfig::default()).unwrap();
     let inv2 = me.create_invite(None, 300).unwrap();
     carol.add_friend(&inv2, None).await.unwrap();
-    let sid = me.create_server("Night Owls", None).unwrap();
+    let sid = me.create_server("Night Owls", None, None).unwrap();
     let s = me.export_server_string(sid, None, false).unwrap();
     fr.import_server_string(&s, None).unwrap();
     tokio::time::sleep(Duration::from_millis(800)).await;

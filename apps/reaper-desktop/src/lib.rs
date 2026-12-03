@@ -4,6 +4,7 @@ mod platform;
 mod saved_pass;
 mod account_ui;
 mod embed;
+mod browser;
 mod emoji;
 mod cloud_signin_ui;
 mod gif_ui;
@@ -45,7 +46,7 @@ use std::time::{Duration, Instant};
 use theme::*;
 
 #[derive(PartialEq, Clone, Copy, Debug)] pub enum Tab { Online, All, Pending, AddFriend }
-#[derive(PartialEq, Clone, Copy, Debug)] pub enum View { Friends, Blocked, Cloud, Dm(PublicId), Server(ServerId, ChannelId) }
+#[derive(PartialEq, Clone, Copy, Debug)] pub enum View { Friends, Blocked, Cloud, Browser, Dm(PublicId), Server(ServerId, ChannelId) }
 /// Phones (narrow screens): one screen at a time.
 #[derive(PartialEq, Clone, Copy, Debug)] pub enum Pane { Nav, Chat, Members }
 /// Narrower than this (in points) = phone layout.
@@ -130,6 +131,11 @@ pub struct App {
     pub wifi: LiveWifi,
     /// Live USB only: cached system audio sinks for the output picker, and whether it's loaded.
     pub audio_sinks: Vec<(String, String, bool)>, pub audio_loaded: bool,
+    /// Media browser tab: the web view (built on demand), its placement rect, the address-bar text,
+    /// the cookie/JS toggles, and the port of the Tor SOCKS bridge (set once Tor is ready).
+    pub browser: Option<browser::MediaBrowser>, pub browser_rect: Option<egui::Rect>,
+    pub browser_url: String, pub browser_cookies: bool, pub browser_js: bool,
+    pub browser_proxy: Arc<Mutex<Option<u16>>>,
     pub show_tor_log: bool, pub log_all: bool,
     pub incoming: Incoming,
     pub be: Option<Backend>,
@@ -502,6 +508,8 @@ impl App {
             live_base: if live { Some(dir) } else { None }, id_name: String::new(),
             disp_modes: vec![], disp_saved: None, disp_loaded: false, wifi: LiveWifi::default(),
             audio_sinks: vec![], audio_loaded: false,
+            browser: None, browser_rect: None, browser_url: String::new(), browser_cookies: true, browser_js: true,
+            browser_proxy: Arc::new(Mutex::new(None)),
             show_tor_log: false, log_all: false, incoming: Incoming::default(), be: None,
             view: View::Friends, tab: Tab::Online, search: String::new(), input: String::new(),
             contacts: vec![], servers: vec![], chat: vec![], dirty: true, last_refresh: Instant::now(),
@@ -583,12 +591,19 @@ impl App {
         applog::push(applog::Source::Tor, "Starting Tor…");
         let tor = Arc::new(Mutex::new(TorStatus::Starting));
         {
-            let (tor2, node2, dir, ctx, http2) = (tor.clone(), node.clone(), self.data_dir.clone(), self.ctx.clone(), http.clone());
+            let (tor2, node2, dir, ctx, http2, proxy) = (tor.clone(), node.clone(), self.data_dir.clone(), self.ctx.clone(), http.clone(), self.browser_proxy.clone());
             self.rt.spawn(async move {
                 match TorTransport::start(&dir).await {
                     Ok((t, mut rx)) => {
                         fetcher.set(Arc::new(TorHttpFetcher::new(t.client())));
                         http2.set(Arc::new(TorHttp::new(t.client())));
+                        // Start the SOCKS bridge so the in-app media browser can route through Tor.
+                        if proxy.lock().unwrap().is_none() {
+                            match reaper_tor::socks::start(t.client()).await {
+                                Ok(port) => { *proxy.lock().unwrap() = Some(port); applog::push(applog::Source::Tor, format!("Media browser proxy on 127.0.0.1:{port}")); }
+                                Err(e) => applog::push_level(applog::Source::Tor, applog::Level::Error, format!("Media browser proxy failed: {e}")),
+                            }
+                        }
                         let onion = reaper_node::Transport::onion(&*t);
                         late.set(t);
                         applog::push(applog::Source::Tor, format!("Tor is ready. Onion service: {onion}"));
@@ -1111,6 +1126,71 @@ impl App {
         if self.web_player.is_some() { ctx.request_repaint_after(Duration::from_millis(100)); }
     }
 
+    /// The media browser tab's toolbar (address bar, bookmarks, cookie/JS toggles). The web view
+    /// itself is a native child window placed over the area this leaves empty (see `place_browser`).
+    fn browser_view(&mut self, ui: &mut egui::Ui) {
+        let have_proxy = self.browser_proxy.lock().unwrap().is_some();
+        // Address shown = whatever the live view last navigated to (falls back to the typed text).
+        if let Some(b) = &self.browser { if let Some(u) = b.current() { if !ui.memory(|m| m.has_focus(egui::Id::new("browser-addr"))) { self.browser_url = u; } } }
+        ui.horizontal(|ui| {
+            if ui.add(egui::Button::new("⬅").frame(false)).on_hover_text(tr("Back")).clicked() { if let Some(b) = &self.browser { b.back(); } }
+            if ui.add(egui::Button::new("➡").frame(false)).on_hover_text(tr("Forward")).clicked() { if let Some(b) = &self.browser { b.forward(); } }
+            if ui.add(egui::Button::new("⟳").frame(false)).on_hover_text(tr("Reload")).clicked() { if let Some(b) = &self.browser { b.reload(); } }
+            let go = ui.button(tr("Go")).clicked();
+            let r = ui.add(egui::TextEdit::singleline(&mut self.browser_url).id(egui::Id::new("browser-addr")).desired_width(ui.available_width() - 4.0).hint_text(tr("Search DuckDuckGo or type a web / .onion address")));
+            if (go || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))) && !self.browser_url.trim().is_empty() {
+                let q = self.browser_url.trim().to_string();
+                let url = browser::normalize_browser_input(&q);
+                if let Some(b) = &self.browser { b.load(&url); } else { self.browser_url = url; }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(tr("Bookmarks:")).small().color(theme::DIM));
+            if ui.button("🦆 DuckDuckGo").clicked() { if let Some(b) = &self.browser { b.load(browser::DUCKDUCKGO_URL); } }
+            if ui.button("🔦 Torch (onion)").on_hover_text(tr("An onion search engine, reachable only over Tor.")).clicked() { if let Some(b) = &self.browser { b.load(browser::TORCH_URL); } }
+            ui.separator();
+            if ui.checkbox(&mut self.browser_cookies, tr("Cookies")).changed() { if let Some(b) = &self.browser { b.set_cookies(self.browser_cookies); } }
+            if ui.checkbox(&mut self.browser_js, tr("JavaScript")).changed() { if let Some(b) = &self.browser { b.set_js(self.browser_js); } }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(egui::RichText::new(format!("🧅 {}", tr("Everything here goes through Tor"))).small().color(theme::GREEN));
+            });
+        });
+        ui.add_space(4.0);
+        // The rest of the panel is where the native web view sits. Reserve it and remember the rect.
+        let rect = ui.available_rect_before_wrap();
+        ui.allocate_rect(rect, egui::Sense::hover());
+        self.browser_rect = Some(rect);
+        if !have_proxy {
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, tr("Connecting to Tor… the browser opens once Tor is ready."), egui::FontId::proportional(15.0), theme::DIM);
+        } else if self.browser.is_none() {
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, tr("Starting the browser…"), egui::FontId::proportional(15.0), theme::DIM);
+        }
+    }
+
+    /// Build / move / hide the media-browser web view to match its tab. Native window on top, so it
+    /// hides whenever the tab isn't shown or an overlay could be above it.
+    fn place_browser(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let on_tab = self.view == View::Browser && self.be.is_some();
+        let port = *self.browser_proxy.lock().unwrap();
+        // Build it the first time the tab is shown and Tor's proxy is ready.
+        if on_tab && self.browser.is_none() {
+            if let Some(_p) = port {
+                let start = if self.browser_url.trim().is_empty() { browser::HOME_URL.to_string() } else { browser::normalize_browser_input(self.browser_url.trim()) };
+                match browser::MediaBrowser::new(frame, port, &start, &self.data_dir, self.browser_cookies, self.browser_js, ctx.clone()) {
+                    Ok(b) => self.browser = Some(b),
+                    Err(e) => self.toast(e),
+                }
+            }
+        }
+        if let Some(b) = &self.browser { b.pump(); }
+        let overlay = self.modal != Modal::None || self.pop.is_some() || self.show_settings || self.fullscreen.is_some()
+            || self.confirm_delete.is_some() || self.safety_for.is_some() || self.backup_confirm.is_some() || self.show_tor_log
+            || ctx.memory(|m| m.any_popup_open());
+        let rect = self.browser_rect.filter(|_| on_tab && !overlay);
+        if let Some(b) = self.browser.as_mut() { b.place(rect, ctx.pixels_per_point()); }
+        if on_tab { ctx.request_repaint_after(Duration::from_millis(150)); }
+    }
+
     /// Language messages are translated into.
     pub fn translate_target(&self) -> String { self.prefs.translate_to.clone().unwrap_or_else(|| self.settings.language.clone()) }
 
@@ -1383,6 +1463,7 @@ impl App {
                 View::Friends => self.friends_view(ui, &node),
                 View::Blocked => self.blocked_view(ui, &node),
                 View::Cloud => self.cloud_view(ui, &node),
+                View::Browser => self.browser_view(ui),
                 View::Dm(id) => self.dm_view(ui, &node, id),
                 View::Server(s, c) => self.channel_view(ui, &node, s, c),
             }
@@ -1459,6 +1540,7 @@ impl App {
                     View::Friends => tr("Friends").to_string(),
                     View::Blocked => tr("Blocked").to_string(),
                     View::Cloud => tr("Cloud").to_string(),
+                    View::Browser => tr("Browser").to_string(),
                     View::Dm(id) => self.contacts.iter().find(|c| c.id == id).map(|c| c.name.clone()).unwrap_or_default(),
                     View::Server(s, c) => self.server(s).map(|sv| { let ch = sv.channels.iter().find(|x| x.0.id == c).map(|x| x.0.name.clone()).unwrap_or_default(); if ch.is_empty() { sv.name.clone() } else { format!("#{ch}") } }).unwrap_or_default(),
                 };
@@ -1483,6 +1565,7 @@ impl App {
                             View::Friends => self.friends_view(ui, node),
                             View::Blocked => self.blocked_view(ui, node),
                             View::Cloud => self.cloud_view(ui, node),
+                            View::Browser => self.browser_view(ui),
                             View::Dm(id) => self.dm_view(ui, node, id),
                             View::Server(s, c) => self.channel_view(ui, node, s, c),
                         }
@@ -1546,6 +1629,7 @@ impl App {
         self.fullscreen_video(ctx);
         self.toast_ui(ctx);
         self.place_web_player(ctx, frame);
+        self.place_browser(ctx, frame);
         self.place_signin(ctx, frame);
         self.sync_open_thread(&node);
         self.save_settings(&node);

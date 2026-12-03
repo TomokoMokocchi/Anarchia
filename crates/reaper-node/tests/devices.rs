@@ -137,7 +137,7 @@ async fn servers_on_two_devices() {
     friends(&a, &b).await;
     let aid = a.my_id();
     // A server Ann made before linking, which Bob joined.
-    let club = a.create_server("Club", None).unwrap();
+    let club = a.create_server("Club", None, None).unwrap();
     b.import_server_string(&a.export_server_string(club, None, false).unwrap(), None).unwrap();
     wait_until("Bob is in", || a.servers().iter().any(|s| s.id == club && s.members.len() == 2)).await;
     let ch = first_channel(&a, club);
@@ -158,7 +158,7 @@ async fn servers_on_two_devices() {
     wait_until("Bob and Ann's first device have it", || srv_has(&b, club, "from Ann's second device") && srv_has(&a, club, "from Ann's second device")).await;
 
     // A server made on one device shows up on the other, and works from there.
-    let den = a.create_server("Den", None).unwrap();
+    let den = a.create_server("Den", None, None).unwrap();
     wait_until("the second device has the new server", || a2.servers().iter().any(|s| s.id == den)).await;
     b.import_server_string(&a2.export_server_string(den, None, false).unwrap(), None).unwrap();
     wait_until("Bob is in Den", || a.servers().iter().any(|s| s.id == den && s.members.len() == 2) || a2.servers().iter().any(|s| s.id == den && s.members.len() == 2)).await;
@@ -313,7 +313,7 @@ async fn sign_in_with_the_cloud() {
     let mut gif = b"GIF89a".to_vec(); gif.extend([7u8; 4000]);
     let gid = a.import_gif("dance", &gif).unwrap();
     wait_until("the GIF is in the cloud", || a.gifs().iter().all(|g| g.in_cloud)).await;
-    let club = a.create_server("Club", None).unwrap();
+    let club = a.create_server("Club", None, None).unwrap();
     assert!(a.set_cloud_signin(true, Some("wrong one")).is_err(), "needs the account passphrase");
     a.set_cloud_signin(true, Some("passphrase1")).unwrap();
     wait_until("the account is in Ann's cloud", || a.cloud_signin_updated() > 0).await;
@@ -484,7 +484,7 @@ async fn pins_follow_me_to_my_devices_only() {
     a.transport_ready();
     let (b, _eb) = start(&net, db.path(), "Bo", "pinb.onion");
     b.transport_ready();
-    let sid = a.create_server("Mine", None).unwrap();
+    let sid = a.create_server("Mine", None, None).unwrap();
     let ch = a.servers().into_iter().find(|s| s.id == sid).unwrap().channels[0].0.id;
     b.import_server_string(&a.export_server_string(sid, None, false).unwrap(), None).unwrap();
     let (a2, _e2) = link(&net, &a, d2.path(), "pin2.onion").await;

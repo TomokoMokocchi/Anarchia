@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 /// Most members a server (or group DM) can have. Every member needs a version that agrees on this:
 /// an older one (5) would only count the first 5.
 pub const MAX_MEMBERS: usize = 20;
+/// Most people in a group DM (you + 9). Groups are smaller than servers on purpose.
+pub const MAX_GROUP_MEMBERS: usize = 10;
 pub const KEEP_PER_CHANNEL: usize = 100;
 pub const MAX_CHANNELS: usize = 20;
 pub const MAX_ICON: usize = 96 * 1024;
@@ -343,6 +345,28 @@ pub fn new_anarchy_id(limit: u32) -> ServerId {
     id[4..8].copy_from_slice(&limit.to_le_bytes());
     id
 }
+
+// ---- host servers with a chosen member limit ----
+/// A normal ("host") server whose creator chose the member limit (it still has roles/permissions,
+/// unlike anarchy). Like anarchy, the limit lives in the id and can never change. 0 = no limit.
+/// This is the "let the community decide their own size" option: no cloud account is required.
+pub const HOST_MAGIC: [u8; 4] = *b"HST1";
+pub const HOST_MIN: u32 = 2;
+/// A host server's chosen member limit (0 = unlimited), or None if the id carries no host limit.
+pub fn host_limit(id: &ServerId) -> Option<u32> {
+    (id[..4] == HOST_MAGIC).then(|| u32::from_le_bytes(id[4..8].try_into().unwrap()))
+}
+/// A new host-server id carrying member limit `limit` (0 = unlimited; otherwise at least 2).
+pub fn new_host_id(limit: u32) -> ServerId {
+    let mut id = rand16();
+    id[..4].copy_from_slice(&HOST_MAGIC);
+    let limit = if limit == 0 { 0 } else { limit.max(HOST_MIN) };
+    id[4..8].copy_from_slice(&limit.to_le_bytes());
+    id
+}
+/// The member limit carried by a server id, whether anarchy or host (0 = unlimited); None if the id
+/// carries no limit (a plain server, capped at `MAX_MEMBERS` unless it's a community).
+pub fn id_member_limit(id: &ServerId) -> Option<u32> { anarchy_limit(id).or_else(|| host_limit(id)) }
 /// Anarchy: the hidden channel where everyone's "new channel" posts live (signed like any post).
 pub fn anarchy_channels_channel(id: &ServerId) -> ChannelId {
     let h = blake3::hash(&[b"anarchia/anarchy-channels/".as_slice(), id].concat());
@@ -848,6 +872,20 @@ impl ServerFile {
     pub fn is_anarchy(&self) -> bool { anarchy_limit(&self.meta.server).is_some() }
     /// Its member limit (0 = unlimited); None for other servers.
     pub fn anarchy_limit(&self) -> Option<u32> { anarchy_limit(&self.meta.server) }
+    /// The chosen member limit this server carries in its id (anarchy or host); None for a plain
+    /// server (capped at `MAX_MEMBERS`) or a community (unlimited). 0 = unlimited.
+    pub fn member_limit(&self) -> Option<u32> { id_member_limit(&self.meta.server) }
+    /// A new normal ("host") server whose creator picked the member limit (`limit` members at most;
+    /// 0 = unlimited, else at least 2). Unlike anarchy it keeps roles/permissions. No cloud needed.
+    pub fn create_with_limit(me: &Identity, my_name: &str, my_onion: &str, name: &str, icon: Option<Vec<u8>>, limit: u32) -> Result<ServerFile> {
+        let mut f = Self::create(me, my_name, my_onion, name, icon)?;
+        f.meta.server = new_host_id(limit);
+        f.meta.sig = me.sign(&f.meta.signing_bytes());
+        f.tickets.clear();
+        let t = f.ticket(me, my_name, my_onion, 0, false);
+        f.merge_tickets(vec![t]);
+        Ok(f)
+    }
     /// A new anarchy server: `limit` members at most (0 = unlimited, else at least 2), forever.
     pub fn create_anarchy(me: &Identity, my_name: &str, my_onion: &str, name: &str, icon: Option<Vec<u8>>, limit: u32) -> Result<ServerFile> {
         let name = name.trim().trim_start_matches(ANARCHY_PREFIX);
@@ -864,7 +902,7 @@ impl ServerFile {
     pub fn members(&self) -> Vec<Member> {
         let mut v: Vec<&MemberTicket> = self.tickets.iter().filter(|t| !t.left && !self.is_banned(&t.member.id)).collect();
         v.sort_by(|a, b| (a.member.id != self.meta.owner).cmp(&(b.member.id != self.meta.owner)).then(a.joined_at.cmp(&b.joined_at)).then(a.member.id.0.cmp(&b.member.id.0)));
-        let cap = match self.anarchy_limit() { Some(0) => usize::MAX, Some(n) => n as usize, None if self.is_community() => usize::MAX, None => MAX_MEMBERS };
+        let cap = match self.member_limit() { Some(0) => usize::MAX, Some(n) => n as usize, None if self.is_community() => usize::MAX, None if self.is_group() => MAX_GROUP_MEMBERS, None => MAX_MEMBERS };
         v.into_iter().take(cap).map(|t| t.member.clone()).collect()
     }
     pub fn is_community(&self) -> bool { is_community(&self.meta.name) }
@@ -896,11 +934,14 @@ impl ServerFile {
     pub fn ticket_of(&self, id: &PublicId) -> Option<&MemberTicket> { self.tickets.iter().find(|t| &t.member.id == id) }
     /// Would `id` get a seat if they joined now?
     pub fn has_room_for(&self, id: &PublicId) -> bool {
-        match self.anarchy_limit() {
+        match self.member_limit() {
             Some(limit) => limit == 0 || self.is_member(id) || self.members().len() < limit as usize,
-            None => self.is_community() || self.is_member(id) || self.members().len() < MAX_MEMBERS,
+            None if self.is_community() => true,
+            None => self.is_member(id) || self.members().len() < if self.is_group() { MAX_GROUP_MEMBERS } else { MAX_MEMBERS },
         }
     }
+    /// A group DM (listed with your DMs; smaller cap than a server).
+    pub fn is_group(&self) -> bool { is_group(&self.meta.name) }
 
     /// A new ticket for me (join, update, or leave). `now` = join time if this is my first.
     pub fn ticket(&self, me: &Identity, name: &str, onion: &str, now: u64, left: bool) -> MemberTicket {

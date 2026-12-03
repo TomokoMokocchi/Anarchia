@@ -60,12 +60,16 @@ impl Node {
             Some(c) if c.request != FriendState::Removed => return Err(NodeError::AlreadyFriends),
             _ => {}
         }
-        let ep = inv.inbox.clone().ok_or(NodeError::other("this friend string has no cloud inbox: it only works while its owner is online"))?;
-        let store = i.store.read().unwrap().clone().ok_or(NodeError::other("link Google Drive first (Settings > Cloud backups)"))?;
         let username = i.st().profile.username.clone();
         let (hello, session) = Session::initiate(&inv, &i.identity, &my_onion, &username, t)?;
-        store.comment_on(&ep, &seal_cloud_request(&inv, &hello)).await.map_err(|e| NodeError::other(e.to_string()))?;
-        self.remember_pick(&ep.locator);
+        // Cloud friend request = a comment on their inbox file, which would show MY account name there.
+        // Skip it when the master comment switch is off; the hello still goes over Tor (P2P) below.
+        if i.comments_allowed() {
+            let ep = inv.inbox.clone().ok_or(NodeError::other("this friend string has no cloud inbox: it only works while its owner is online"))?;
+            let store = i.store.read().unwrap().clone().ok_or(NodeError::other("link Google Drive first (Settings > Cloud backups)"))?;
+            store.comment_on(&ep, &seal_cloud_request(&inv, &hello)).await.map_err(|e| NodeError::other(e.to_string()))?;
+            self.remember_pick(&ep.locator);
+        }
         let mut c = Contact::new(inv.id, inv.onion.clone(), &inv.username_hint, session, t);
         c.request = FriendState::Outgoing;
         // The hello also goes over P2P (resent until they answer), in case they don't read the comment.
@@ -175,6 +179,8 @@ impl Inner {
         let Some(store) = self.store.read().unwrap().clone() else { return };
         // Cloud backups switched off (master switch): nothing of mine goes to the cloud.
         if !self.st().settings.mailbox_enabled { return; }
+        // Cloud comments switched off: don't share a commentable inbox or run the comment self-check.
+        if !self.comments_allowed() { return; }
         if store.provider() != "gdrive" && store.provider() != "mem" { return; }
         let name = self.inbox_name();
         let have: Option<Endpoint> = self.st().ext7.get::<Endpoint>("inbox_ep");

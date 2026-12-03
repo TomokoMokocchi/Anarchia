@@ -49,8 +49,8 @@ impl Inner {
     }
     /// Host: my boards for server `id`, in order: (file name, link).
     pub(crate) fn host_boards(&self, id: &ServerId) -> Vec<(String, Endpoint)> { self.st().ext7.get(&boards_key(id)).unwrap_or_default() }
-    /// Does my cloud take comments (Google Drive; "mem" in tests)?
-    fn commentable_cloud(&self) -> bool { self.store.read().unwrap().as_ref().map_or(false, |s| s.provider() == "gdrive" || s.provider() == "mem") }
+    /// Does my cloud take comments (Google Drive; "mem" in tests) AND is the master comment switch on?
+    fn commentable_cloud(&self) -> bool { self.comments_allowed() && self.store.read().unwrap().as_ref().map_or(false, |s| s.provider() == "gdrive" || s.provider() == "mem") }
 
     /// Host: make sure server `id` has as many boards as it should (10 at first). New ones are
     /// shared for comments, and the one before each gets its link. True if any were made.

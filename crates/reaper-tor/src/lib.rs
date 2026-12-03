@@ -8,6 +8,7 @@
 //!  * [`TorHttpFetcher`] does HTTP(S) GETs *through Tor* for link previews.
 mod http;
 pub use http::{LateFetcher, TorHttp, TorHttpFetcher};
+pub mod socks;
 
 use arti_client::config::{BoolOrAuto, TorClientConfigBuilder};
 use arti_client::{StreamPrefs, TorClient};

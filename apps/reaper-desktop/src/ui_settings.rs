@@ -600,10 +600,19 @@ impl App {
         let mut changed = ui.checkbox(&mut check, tr("Check the cloud storages of server members")).on_hover_text(tr("Read the ping mailboxes other members keep in their clouds, so you see pings from while you were offline.")).changed();
         changed |= ui.checkbox(&mut share, tr("Share cloud storage to server members")).on_hover_text(tr("When you ping someone in a community who can't be reached, the ping waits in a small mailbox in your cloud, sealed so only they can open it.")).changed();
         if changed { node.set_member_cloud(check, share); }
-        let mut pi = node.ping_inbox_shared();
-        if ui.checkbox(&mut pi, tr("Receive server pings through my cloud")).on_hover_text(tr("Server members get the link to your cloud inbox (a small file in your Google Drive). When they ping you and can't reach you over Tor, they can leave the ping there as a comment, sealed so only you can read it. You get it the next time you open a server, or within a few minutes.")).changed() { node.set_ping_inbox_shared(pi); }
-        let mut pc = node.ping_comments();
-        if ui.checkbox(&mut pc, tr("Offer to leave pings on people's Google Drive when they can't be reached")).on_hover_text(tr("A ping in a thread goes straight to the person over Tor. If that fails (they're offline or not looking at the server), you're asked whether to leave it as a comment on their member file, so they see it when they're back. Google shows your Google account's name on that comment to the file's owner.")).changed() { node.set_ping_comments(pc); }
+        // MASTER cloud-comment switch. Google/Drive put the commenter's ACCOUNT NAME on every comment,
+        // visible to anyone who can open the file. Off = Anarchia never comments anywhere.
+        let mut dc = node.drive_comments_enabled();
+        egui::Frame::none().fill(RAIL).rounding(6.0).inner_margin(8.0).show(ui, |ui| {
+            if ui.checkbox(&mut dc, egui::RichText::new(tr("Allow leaving comments on cloud files (master switch)")).strong()).changed() { node.set_drive_comments_enabled(dc); }
+            ui.label(egui::RichText::new(tr("⚠ Google Drive shows your Google account's NAME on every comment, to anyone who can open that file. Comments are used for pings, \"I joined\" / new-thread notices and cloud friend requests. Turn this OFF to never comment anywhere — those then travel over Tor only. If you leave it ON, use an ALT / anonymous Google account so your real name is never exposed.")).small().color(if dc { DND } else { MUTED }));
+        });
+        if dc {
+            let mut pi = node.ping_inbox_shared();
+            if ui.checkbox(&mut pi, tr("Receive server pings through my cloud")).on_hover_text(tr("Server members get the link to your cloud inbox (a small file in your Google Drive). When they ping you and can't reach you over Tor, they can leave the ping there as a comment, sealed so only you can read it. You get it the next time you open a server, or within a few minutes.")).changed() { node.set_ping_inbox_shared(pi); }
+            let mut pc = node.ping_comments();
+            if ui.checkbox(&mut pc, tr("Offer to leave pings on people's Google Drive when they can't be reached")).on_hover_text(tr("A ping in a thread goes straight to the person over Tor. If that fails (they're offline or not looking at the server), you're asked whether to leave it as a comment on their member file, so they see it when they're back. Google shows your Google account's name on that comment to the file's owner.")).changed() { node.set_ping_comments(pc); }
+        }
         ui.label(egui::RichText::new(tr("When on, all your friends are in your one outbox file (once a cloud account is linked), including new ones. A friend you switch off from their menu stays off.")).small().color(MUTED));
         let mut keep = self.settings.outbox_retention_days.unwrap_or(14);
         if ui.add(egui::Slider::new(&mut keep, 1..=60).text(tr("days to keep undelivered text in the cloud"))).changed() { self.settings.outbox_retention_days = Some(keep); }
@@ -619,7 +628,7 @@ impl App {
             Some(l) => {
                 // Google Drive: do my shared files really take comments? (Checked once per run with a
                 // test comment on my own friend inbox.)
-                if l.provider == "gdrive" {
+                if l.provider == "gdrive" && dc {
                     match node.comment_check() {
                         None => { ui.label(egui::RichText::new(tr("Comments on your shared files: checking…")).small().color(DIM)); }
                         Some(e) if e.is_empty() => { ui.label(egui::RichText::new(format!("✔ {}", tr("Comments on your shared files work (friend requests and server notices can be left there). Drive's website hides the comment button for these files because it can't preview them; that's normal."))).small().color(GREEN)); }
@@ -671,6 +680,11 @@ impl App {
                 let avail = self.keys.available();
                 let busy = *self.linking.lock().unwrap();
                 let tor_ok = matches!(self.tor_status(), TorStatus::Ready(_));
+                // Anonymity warning: a cloud account can tie this to your real identity.
+                egui::Frame::none().fill(RAIL).rounding(6.0).inner_margin(8.0).show(ui, |ui| {
+                    ui.label(egui::RichText::new(format!("🕶 {}", tr("Stay anonymous: use an ALT cloud account"))).strong().color(IDLE));
+                    ui.label(egui::RichText::new(tr("The cloud account you link here can tie Anarchia to your real identity — your name shows on any file comment to anyone who can open it, and the provider knows who you are. Make a fresh Google/Dropbox account under a pseudonym (not your real name or usual email) and link THAT, never your personal one.")).small().color(MUTED));
+                });
                 ui.horizontal_wrapped(|ui| {
                     // Google Drive and Dropbox. (OneDrive isn't offered; iCloud only if a build configures it.)
                     let offered = [Provider::GoogleDrive, Provider::Dropbox].into_iter().chain(avail.iter().copied().filter(|p| *p == Provider::ICloud));

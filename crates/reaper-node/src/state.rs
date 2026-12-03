@@ -484,6 +484,9 @@ pub struct ServerView {
     pub is_community: bool,
     /// Anarchy server: its member limit (0 = none). No roles, moderation or settings there.
     pub anarchy: Option<u32>,
+    /// The member limit this server carries in its id, host or anarchy (0 = none); None for a plain
+    /// server (the default cap) or a community. For display only — `anarchy` still gates behavior.
+    pub member_limit: Option<u32>,
 }
 
 // ---------------- encrypted file ----------------

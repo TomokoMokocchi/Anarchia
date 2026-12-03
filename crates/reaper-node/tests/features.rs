@@ -218,7 +218,7 @@ async fn servers_join_sync_cap_and_ban() {
     let n = |i: usize| &nodes[i].0;
     for (x, _) in &nodes { x.transport_ready(); }
     n(0).set_backup_store(Some(cloud.store("Own")));
-    let sid = n(0).create_server("Club", Some(vec![1, 2, 3])).unwrap();
+    let sid = n(0).create_server("Club", Some(vec![1, 2, 3]), None).unwrap();
     let invite = n(0).export_server_string(sid, Some("srvpass"), true).unwrap();
     assert!(n(1).import_server_string(&invite, Some("bad")).is_err());
     n(1).import_server_string(&invite, Some("srvpass")).unwrap();
@@ -377,7 +377,7 @@ async fn voice_channels_mesh() {
     let n = |i: usize| &nodes[i].0;
     for (x, _) in &nodes { x.transport_ready(); }
     n(0).set_backup_store(Some(cloud.store("Own")));
-    let sid = n(0).create_server("Club", None).unwrap();
+    let sid = n(0).create_server("Club", None, None).unwrap();
     n(0).add_channel(sid, &format!("{}General", reaper_core::server::VOICE_PREFIX)).unwrap();
     let s = n(0).export_server_string(sid, None, false).unwrap();
     for i in 1..3 { n(i).import_server_string(&s, None).unwrap(); }
@@ -649,7 +649,7 @@ async fn server_profiles_edits_and_replies() {
     for (x, _) in &nodes { x.transport_ready(); }
     nodes[0].0.set_backup_store(Some(cloud.store("Host")));
     let (h, b) = (nodes[0].0.clone(), nodes[1].0.clone());
-    let sid = h.create_server("Small", None).unwrap();
+    let sid = h.create_server("Small", None, None).unwrap();
     b.import_server_string(&h.export_server_string(sid, None, false).unwrap(), None).unwrap();
     let ch = h.servers().into_iter().find(|s| s.id == sid).unwrap().channels[0].0.id;
     wait_until("both members", || h.servers().iter().find(|s| s.id == sid).map_or(false, |s| s.members.len() == 2)).await;
@@ -762,7 +762,7 @@ async fn server_files_download_from_the_poster() {
     for (x, _) in &nodes { x.transport_ready(); }
     nodes[0].0.set_backup_store(Some(cloud.store("Host")));
     let (h, b) = (nodes[0].0.clone(), nodes[1].0.clone());
-    let sid = h.create_server("Files", None).unwrap();
+    let sid = h.create_server("Files", None, None).unwrap();
     b.import_server_string(&h.export_server_string(sid, None, false).unwrap(), None).unwrap();
     wait_until("both in", || h.servers().iter().find(|s| s.id == sid).map_or(false, |s| s.members.len() == 2)).await;
     let ch = h.servers().into_iter().find(|s| s.id == sid).unwrap().channels[0].0.id;
@@ -1103,7 +1103,7 @@ async fn friends_discover_and_join_servers() {
     let (a, b) = (nodes[0].0.clone(), nodes[1].0.clone());
     friends(&a, &b).await;
     let big = a.create_community("Big", None).unwrap();
-    let small = a.create_server("Small", None).unwrap();
+    let small = a.create_server("Small", None, None).unwrap();
     wait_until("bulletin", || a.server_has_bulletin(big)).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(b.discover_servers().is_empty(), "off by default");
@@ -1220,7 +1220,7 @@ async fn small_server_without_any_cloud() {
     let (c, _e2) = start(&net, d2.path(), "Cid", "p2pcid.onion");
     for n in [&own, &b, &c] { n.transport_ready(); }
     assert!(!own.can_host_servers(), "no cloud linked");
-    let sid = own.create_server("Garage", None).expect("a small server needs no cloud");
+    let sid = own.create_server("Garage", None, None).expect("a small server needs no cloud");
     let code = own.export_server_string(sid, None, false).unwrap();
     b.import_server_string(&code, None).unwrap();
     c.import_server_string(&code, None).unwrap();
@@ -1251,7 +1251,7 @@ async fn late_viewers_see_the_call() {
     let nodes: Vec<(Node, Events)> = (0..3).map(|i| start(&net, dirs[i].path(), ["Own", "B", "C"][i], &format!("lv{i}.onion"))).collect();
     let n = |i: usize| &nodes[i].0;
     for (x, _) in &nodes { x.transport_ready(); }
-    let sid = n(0).create_server("Club", None).unwrap();
+    let sid = n(0).create_server("Club", None, None).unwrap();
     n(0).add_channel(sid, &format!("{}General", reaper_core::server::VOICE_PREFIX)).unwrap();
     let s = n(0).export_server_string(sid, None, false).unwrap();
     n(1).import_server_string(&s, None).unwrap();
@@ -1281,7 +1281,7 @@ async fn normal_servers_announce_joins_on_the_hosts_file() {
     for (x, _) in &nodes { x.transport_ready(); }
     for (i, n) in ["Host", "Amy", "Neo"].iter().enumerate() { nodes[i].0.set_backup_store(Some(cloud.store(n))); }
     let (h, a, n) = (nodes[0].0.clone(), nodes[1].0.clone(), nodes[2].0.clone());
-    let sid = h.create_server("Club", None).unwrap();
+    let sid = h.create_server("Club", None, None).unwrap();
     wait_until("bulletin", || h.server_has_bulletin(sid)).await;
     let inv = h.export_server_string(sid, None, false).unwrap();
     a.import_server_string(&inv, None).unwrap();
@@ -1407,7 +1407,7 @@ async fn following_a_repository_channel() {
     let d = tempfile::tempdir().unwrap();
     let (a, _e) = start(&net, d.path(), "Rae", "repo1.onion");
     a.transport_ready();
-    let sid = a.create_server("Code", None).unwrap();
+    let sid = a.create_server("Code", None, None).unwrap();
     a.add_channel(sid, &format!("{}engine", reaper_core::server::REPO_PREFIX)).unwrap();
     let ch = a.servers()[0].channels.iter().find(|c| reaper_core::server::is_repo_channel(&c.0.name)).unwrap().0.id;
     let text = a.servers()[0].channels.iter().find(|c| !reaper_core::server::is_repo_channel(&c.0.name)).unwrap().0.id;
@@ -1436,7 +1436,7 @@ async fn pings_wait_on_the_identity_inbox() {
     let n = |i: usize| nodes[i].0.clone();
     wait_until("Bo has an identity inbox", || n(2).friend_inbox().is_some()).await;
     n(2).set_ping_inbox_shared(true);
-    let sid = n(0).create_server("Club", None).unwrap();
+    let sid = n(0).create_server("Club", None, None).unwrap();
     let s = n(0).export_server_string(sid, None, false).unwrap();
     n(1).import_server_string(&s, None).unwrap();
     n(2).import_server_string(&s, None).unwrap();
@@ -1475,7 +1475,7 @@ async fn repository_copies_stay_in_step() {
     let nodes: Vec<(Node, Events)> = (0..2).map(|i| start(&net, dirs[i].path(), ["Amy", "Bo"][i], &format!("rs{i}.onion"))).collect();
     for (x, _) in &nodes { x.transport_ready(); }
     let (a, b) = (nodes[0].0.clone(), nodes[1].0.clone());
-    let sid = a.create_server("Code", None).unwrap();
+    let sid = a.create_server("Code", None, None).unwrap();
     a.add_channel(sid, &format!("{}engine", reaper_core::server::REPO_PREFIX)).unwrap();
     let s = a.export_server_string(sid, None, false).unwrap();
     b.import_server_string(&s, None).unwrap();
@@ -1527,7 +1527,7 @@ async fn repository_branches_in_the_hosts_file() {
     for (x, _) in &nodes { x.transport_ready(); }
     let n = |i: usize| nodes[i].0.clone();
     n(0).set_backup_store(Some(cloud.store("Host")));
-    let sid = n(0).create_server("Code", None).unwrap();
+    let sid = n(0).create_server("Code", None, None).unwrap();
     n(0).add_channel(sid, &format!("{}engine", reaper_core::server::REPO_PREFIX)).unwrap();
     wait_until("bulletin", || n(0).server_has_bulletin(sid)).await;
     let s = n(0).export_server_string(sid, None, false).unwrap();

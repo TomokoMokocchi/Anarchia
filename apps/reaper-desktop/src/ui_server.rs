@@ -277,11 +277,11 @@ impl App {
                     });
                 });
             });
-            // Community, or an anarchy server with no member limit (0): just the count, no "of N".
-            if s.is_community || s.anarchy == Some(0) { ui.label(egui::RichText::new(trf("{n} members", &[("n", &s.members.len().to_string())])).small().color(DIM)); }
+            // Community, or a server with an explicit "no limit" (0): just the count, no "of N".
+            if s.is_community || s.member_limit == Some(0) { ui.label(egui::RichText::new(trf("{n} members", &[("n", &s.members.len().to_string())])).small().color(DIM)); }
             else {
-                // Anarchy servers carry their own limit in the id; everything else uses MAX_MEMBERS.
-                let max = s.anarchy.unwrap_or(MAX_MEMBERS as u32);
+                // Host/anarchy servers carry their own limit in the id; everything else uses MAX_MEMBERS.
+                let max = s.member_limit.unwrap_or(MAX_MEMBERS as u32);
                 ui.label(egui::RichText::new(trf("{n} of {max} members", &[("n", &s.members.len().to_string()), ("max", &max.to_string())])).small().color(DIM));
             }
             ui.separator();
@@ -659,22 +659,38 @@ impl App {
                 }
             }
             ui.label(egui::RichText::new(tr("Google Drive is recommended for hosting: members can leave notices on your server's bulletin, so new threads and members are found without connecting to anyone. Dropbox works too (members then find each other through other members).")).small().color(DIM));
-            if ui.checkbox(&mut self.srv_community, tr("Community (no member limit)"))
+            // Three types. The default (neither box) is a HOST server: you moderate it, it keeps
+            // roles/permissions, needs no cloud account, and you choose the member limit yourself.
+            ui.label(egui::RichText::new(tr("Type: Host (you moderate, peer-to-peer, no cloud needed) · Community (announcement-style, needs a cloud) · Anarchy (no rules at all)")).small().color(DIM));
+            if ui.checkbox(&mut self.srv_community, tr("Community (announcement-style, no member limit)"))
                 .on_hover_text(tr("Only you (and roles you allow) post in its channels; everyone else talks in threads. Each thread connects at most 30 people at a time and everything else goes through cloud storage, so it stays fast however big the community gets.")).changed() && self.srv_community { self.srv_anarchy = false; }
             if ui.checkbox(&mut self.srv_anarchy, tr("Ⓐ Anarchy (no rules, no moderators)"))
                 .on_hover_text(tr("Nobody has any permissions, you included: no roles, bans, kicks or mutes, and anyone can post and make channels. Members pass messages along to each other (each connects to at most 30 others), so it can grow without limit. The only setting is the member limit below, and it can never be changed.")).changed() && self.srv_anarchy { self.srv_community = false; }
-            // The member limit: 2 or more, or none. Fixed forever once the server is made.
-            let limit: Option<u32> = if self.srv_limit.trim().is_empty() { Some(0) } else { self.srv_limit.trim().parse::<u32>().ok().filter(|n| *n >= 2) };
-            if self.srv_anarchy {
+            let is_host = !self.srv_community && !self.srv_anarchy;
+            // Member limit (fixed forever once made). Host: empty = the default of 20, 0 = no limit,
+            // otherwise 2+. Anarchy: empty = no limit, otherwise 2+. Community is always unlimited.
+            let raw = self.srv_limit.trim().to_string();
+            let parsed = raw.parse::<u32>().ok();
+            let limit_bad = !raw.is_empty() && !(parsed == Some(0) || parsed.is_some_and(|n| n >= 2));
+            if !self.srv_community {
                 ui.horizontal(|ui| {
                     ui.label(tr("Member limit"));
-                    ui.add(egui::TextEdit::singleline(&mut self.srv_limit).hint_text(tr("no limit")).desired_width(90.0));
-                    ui.label(egui::RichText::new(match limit { Some(0) => tr("No limit (leave it empty)").to_string(), Some(n) => trf("{n} people, forever", &[("n", &n.to_string())]), None => tr("2 or more, or empty for no limit").to_string() }).small().color(if limit.is_some() { MUTED } else { DND }));
+                    ui.add(egui::TextEdit::singleline(&mut self.srv_limit).hint_text(if is_host { tr("default 20") } else { tr("no limit") }).desired_width(90.0));
+                    let note = if raw.is_empty() {
+                        if is_host { trf("Default: {max} people", &[("max", &MAX_MEMBERS.to_string())]) } else { tr("No limit").to_string() }
+                    } else if parsed == Some(0) { tr("No limit, forever").to_string() }
+                    else if parsed.is_some_and(|n| n >= 2) { trf("{n} people, forever", &[("n", &parsed.unwrap().to_string())]) }
+                    else { tr("Type 0 for no limit, or 2 or more").to_string() };
+                    ui.label(egui::RichText::new(note).small().color(if limit_bad { DND } else { MUTED }));
                 });
+                if is_host { ui.label(egui::RichText::new(tr("A host server runs peer to peer with no cloud account — members keep each other up to date when they're online together. Pick any size you want (even no limit): this is anarchy, run it your way.")).small().color(DIM)); }
             }
-            let ok_limit = !self.srv_anarchy || limit.is_some();
+            // Resolve the chosen limit for each type.
+            let host_limit: Option<u32> = if raw.is_empty() { None } else { parsed }; // None = the default cap
+            let anarchy_limit: u32 = if raw.is_empty() { 0 } else { parsed.unwrap_or(0) };
+            let ok_limit = self.srv_community || !limit_bad;
             if ui.add_enabled((can_host || !self.srv_community) && ok_limit && !self.srv_name.trim().is_empty(), egui::Button::new(egui::RichText::new(tr("Create")).color(Color32::WHITE)).fill(accent())).clicked() {
-                let made = if self.srv_anarchy { node.create_anarchy(&self.srv_name, self.srv_icon.take(), limit.unwrap_or(0)) } else if self.srv_community { node.create_community(&self.srv_name, self.srv_icon.take()) } else { node.create_server(&self.srv_name, self.srv_icon.take()) };
+                let made = if self.srv_anarchy { node.create_anarchy(&self.srv_name, self.srv_icon.take(), anarchy_limit) } else if self.srv_community { node.create_community(&self.srv_name, self.srv_icon.take()) } else { node.create_server(&self.srv_name, self.srv_icon.take(), host_limit) };
                 match made {
                     Ok(id) => { let ch = node.servers().into_iter().find(|s| s.id == id).and_then(|s| s.channels.first().map(|c| c.0.id)).unwrap_or_default(); self.view = View::Server(id, ch); self.modal = Modal::None; self.srv_name.clear(); self.dirty = true; }
                     Err(e) => self.srv_msg = e.to_string(),

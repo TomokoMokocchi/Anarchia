@@ -80,13 +80,13 @@ impl Node {
     /// Does my copy know where the owner's bulletin is?
     pub fn server_has_bulletin(&self, id: ServerId) -> bool { self.inner.st().ext.server_keys.get(&id).map_or(false, |k| k.bulletin.is_some()) }
 
-    /// Start a group DM with these friends (you + up to 19). It's a server underneath (same sync,
+    /// Start a group DM with these friends (you + up to 9). It's a server underneath (same sync,
     /// signatures and key changes), with one text channel and a call channel, listed with your
     /// DMs. Friends get it over your encrypted DM and are in it right away. No cloud account needed.
     pub fn create_group(&self, name: &str, friends: &[PublicId]) -> Result<ServerId, NodeError> {
         let i = &self.inner;
         if friends.is_empty() { return Err(NodeError::other("pick at least one friend")); }
-        if friends.len() + 1 > server::MAX_MEMBERS { return Err(NodeError::other(format!("a group can have {} people at most", server::MAX_MEMBERS))); }
+        if friends.len() + 1 > server::MAX_GROUP_MEMBERS { return Err(NodeError::other(format!("a group can have {} people at most", server::MAX_GROUP_MEMBERS))); }
         for f in friends { i.check_sendable(*f)?; }
         let title = {
             let n = name.trim();
@@ -120,7 +120,7 @@ impl Node {
             let st = i.st();
             let s = st.servers.iter().find(|s| s.file.id() == id && !s.left).ok_or(NodeError::other("no such group"))?;
             if !server::is_group(&s.file.meta.name) { return Err(NodeError::other("that's a server, not a group")); }
-            if s.file.members().len() + friends.iter().filter(|f| !s.file.is_member(f)).count() > server::MAX_MEMBERS { return Err(NodeError::other(format!("a group can have {} people at most", server::MAX_MEMBERS))); }
+            if s.file.members().len() + friends.iter().filter(|f| !s.file.is_member(f)).count() > server::MAX_GROUP_MEMBERS { return Err(NodeError::other(format!("a group can have {} people at most", server::MAX_GROUP_MEMBERS))); }
             s.file.export_string(None, true)
         };
         for f in friends {
@@ -130,12 +130,19 @@ impl Node {
         Ok(())
     }
 
-    pub fn create_server(&self, name: &str, icon: Option<Vec<u8>>) -> Result<ServerId, NodeError> {
+    /// Make a normal ("host") server. `limit` is the member cap the creator chose (`Some(0)` =
+    /// unlimited, `Some(n)` = n members, `None` = the default `MAX_MEMBERS`). It keeps roles and
+    /// permissions (unlike anarchy) and needs no cloud account — members keep each other up to date
+    /// peer to peer. "This is anarchy: let the community pick their own size."
+    pub fn create_server(&self, name: &str, icon: Option<Vec<u8>>, limit: Option<u32>) -> Result<ServerId, NodeError> {
         let i = &self.inner;
-        // Communities (no member limit) live on the host's cloud bulletin. A regular server (up to 20
-        // people) works without one, fully peer to peer: members keep each other up to date.
+        // Communities (no member limit) live on the host's cloud bulletin. A host server (any limit,
+        // including none) works without one, fully peer to peer: members keep each other up to date.
         if server::is_community(name) && !self.can_host_servers() { return Err(NodeError::other("link a cloud account first (Settings > Cloud backups): a community keeps its settings, keys and posts there")); }
-        let f = ServerFile::create(&i.identity, &i.my_name(), &i.my_member_onion(), name, icon)?;
+        let f = match limit {
+            Some(n) => ServerFile::create_with_limit(&i.identity, &i.my_name(), &i.my_member_onion(), name, icon, n)?,
+            None => ServerFile::create(&i.identity, &i.my_name(), &i.my_member_onion(), name, icon)?,
+        };
         let id = f.id();
         let mut ss = ServerState { file: f, muted: false, last_read: HashMap::new(), synced: HashMap::new(), mentions: vec![], left: false };
         ss.last_read.insert(ss.file.meta.channels[0].id, now());
@@ -354,7 +361,7 @@ impl Node {
                 members: s.file.members().into_iter().map(|x| (x.clone(), x.id == me || friends_online.contains(&x.id) || seen.get(&x.id).map_or(false, |l| t.saturating_sub(*l) < CONNECTED_SECS))).collect(),
                 channels: chans.iter().map(|c| (c.clone(), unread_in(&c.id))).collect(),
                 muted: s.muted, unread: chans.iter().map(|c| unread_in(&c.id)).sum(), mentions: s.mentions.len(), banned,
-                layout: s.file.layout(), my_perms: s.file.perms_of(&me), is_community: s.file.is_community(), anarchy: s.file.anarchy_limit(),
+                layout: s.file.layout(), my_perms: s.file.perms_of(&me), is_community: s.file.is_community(), anarchy: s.file.anarchy_limit(), member_limit: s.file.member_limit(),
                 is_group: server::is_group(&m.name),
                 last_activity: s.file.messages.iter().map(|x| x.sent_at).max().unwrap_or(0).max(s.file.tickets.iter().map(|t| t.joined_at).max().unwrap_or(0)),
             }
@@ -717,7 +724,8 @@ impl Inner {
         store.put_text_in(&crate::boards::folder_of(&id), &name, &data).await?;
         if !have_ep {
             // Commentable (Google Drive): community members leave notices on it (see `community`).
-            let ep = store.share_commentable(&name).await?;
+            // If I turned the master comment switch off, share it read-only instead (no notices).
+            let ep = if self.comments_allowed() { store.share_commentable(&name).await? } else { store.share(&name).await? };
             let sig = server::sign_bulletin_link(&self.identity, &id, &ep, &key);
             self.st().ext.server_keys.entry(id).or_default().bulletin = Some((ep, key, sig));
             self.save();

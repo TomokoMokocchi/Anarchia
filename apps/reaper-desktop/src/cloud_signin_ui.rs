@@ -39,6 +39,7 @@ impl App {
         if clouds.is_empty() { return; }
         ui.add_space(6.0);
         ui.label(egui::RichText::new(tr("Or sign in with your cloud storage")).small().color(MUTED));
+        ui.label(egui::RichText::new(format!("🕶 {}", tr("Use an ALT cloud account (a pseudonym, not your real name/email): the provider knows who you are, and your account name shows on any file comment. Never link your personal cloud if you want to stay anonymous."))).small().color(IDLE));
         for p in clouds {
             if ui.add_sized([ui.available_width(), 28.0], egui::Button::new(format!("☁ {}", trf("Sign in with {cloud}", &[("cloud", p.label())])))).clicked() { self.start_cloud_signin(p); }
         }

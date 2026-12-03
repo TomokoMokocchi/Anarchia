@@ -164,6 +164,11 @@ pub(crate) const PING_INBOX_ON: &str = "ping_inbox_on";
 pub(crate) fn ping_check_secs(servers: usize) -> u64 { 300 + 60 * servers as u64 }
 /// ext7: offer to leave a ping as a comment on the member file of someone I couldn't reach.
 const PING_COMMENTS: &str = "ping_comments";
+/// ext7: MASTER switch — may Anarchia ever write a comment on ANY cloud file? Default on (keeps the
+/// feature working). Off = never comment anywhere. Google/Drive show the commenter's ACCOUNT NAME to
+/// everyone who can open the file, so turning this off (or using an alt account) protects your
+/// identity. Gates every comment write: pings, "I joined"/new-thread notices, cloud friend requests.
+const DRIVE_COMMENTS: &str = "drive_comments_master";
 /// ext7: I left my "I joined" comment on this server's host file (1 = without, 2 = with my member file's link).
 fn noted_key(id: &ServerId) -> String { format!("joined_noted:{}", hex16(id)) }
 fn hex16(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
@@ -194,8 +199,17 @@ impl Node {
         for id in ids { self.inner.feed_dirty(id); self.inner.touch_pub(id); }
     }
     /// Settings: when a ping in a thread can't reach someone, offer to leave it on their Google Drive.
-    pub fn ping_comments(&self) -> bool { self.inner.st().ext7.get::<bool>(PING_COMMENTS).unwrap_or(false) }
+    /// Forced off when the master comment switch is off.
+    pub fn ping_comments(&self) -> bool { self.drive_comments_enabled() && self.inner.st().ext7.get::<bool>(PING_COMMENTS).unwrap_or(false) }
     pub fn set_ping_comments(&self, on: bool) { self.inner.st().ext7.set(PING_COMMENTS, &on); self.inner.save(); if !on { self.inner.threads.undelivered.lock().unwrap().clear(); } }
+    /// Settings: the MASTER switch for cloud comments (default on). Off = Anarchia never writes a
+    /// comment on any file, so your cloud account's name is never shown to anyone through a comment.
+    pub fn drive_comments_enabled(&self) -> bool { self.inner.comments_allowed() }
+    pub fn set_drive_comments_enabled(&self, on: bool) {
+        self.inner.st().ext7.set(DRIVE_COMMENTS, &on);
+        self.inner.save();
+        if !on { self.inner.threads.undelivered.lock().unwrap().clear(); }
+    }
     /// Pings that didn't get through (newest last), for the "leave it on their Drive?" question.
     pub fn undelivered_pings(&self) -> Vec<PingRetry> {
         self.inner.threads.undelivered.lock().unwrap().iter().map(|u| PingRetry { server: u.server, to: u.to, name: u.name.clone(), msg: u.msg, file: u.ep.locator.clone() }).collect()
@@ -205,6 +219,7 @@ impl Node {
     /// access to that file first (Google's picker, with `PingRetry::file`).
     pub async fn send_ping_comment(&self, server: ServerId, to: PublicId, msg: [u8; 16]) -> Result<(), NodeError> {
         let i = &self.inner;
+        if !i.comments_allowed() { return Err(NodeError::other("cloud comments are turned off in Settings > Cloud backups")); }
         let u = i.threads.undelivered.lock().unwrap().iter().find(|u| u.server == server && u.to == to && u.msg == msg).cloned().ok_or(NodeError::other("already handled"))?;
         let store = i.store.read().unwrap().clone().ok_or(crate::backup::BackupError::NotLinked)?;
         let key = i.st().servers.iter().find(|s| s.file.id() == server).map(|s| s.file.key).ok_or(NodeError::other("no such server"))?;
@@ -270,7 +285,7 @@ impl Node {
     pub fn create_community(&self, name: &str, icon: Option<Vec<u8>>) -> Result<ServerId, NodeError> {
         let title: String = name.trim().trim_start_matches(server::COMMUNITY_PREFIX).chars().take(60).collect();
         if title.is_empty() { return Err(NodeError::other("give the community a name")); }
-        let id = self.create_server(&format!("{}{title}", server::COMMUNITY_PREFIX), icon)?;
+        let id = self.create_server(&format!("{}{title}", server::COMMUNITY_PREFIX), icon, None)?;
         self.edit_server(id, |m| {
             m.channels[0].name = "announcements".into();
             m.channels.push(reaper_core::server::Channel { id: server::new_channel_id(), name: format!("{}discussion", server::THREAD_PREFIX) });
@@ -470,6 +485,9 @@ impl Node {
 }
 
 impl Inner {
+    /// Master switch for writing cloud comments (default on). Off = never comment on any file, so the
+    /// cloud account's name is never exposed through a comment. Gates every comment write in the node.
+    pub(crate) fn comments_allowed(&self) -> bool { self.st().ext7.get::<bool>(DRIVE_COMMENTS).unwrap_or(true) }
     pub(crate) fn community_info_pub(&self, id: ServerId) -> Option<(PublicId, Vec<Member>)> { self.community_info(id) }
     fn community_info(&self, id: ServerId) -> Option<(PublicId, Vec<Member>)> {
         let st = self.st();
@@ -886,6 +904,8 @@ impl Inner {
         struct Done<'a>(&'a Inner, ServerId);
         impl Drop for Done<'_> { fn drop(&mut self) { self.0.threads.noting.lock().unwrap().remove(&self.1); } }
         let _done = Done(self, id);
+        // Master comment switch off: never write a comment (members learn I'm here over Tor instead).
+        if !self.comments_allowed() { return false; }
         // Already said (with the same member-file link): don't comment again on every start.
         let stamp: u8 = if link.is_some() { 2 } else { 1 };
         if self.st().ext7.get::<u8>(&noted_key(&id)).map_or(false, |s| s >= stamp) { return true; }
@@ -910,6 +930,7 @@ impl Inner {
     /// by me as every message is). False if it's too long for a comment or didn't go through.
     pub(crate) async fn post_thread_notice_pub(self: &Arc<Self>, id: ServerId, m: &ServerMsg) -> bool { self.post_thread_notice(id, m).await }
     async fn post_thread_notice(self: &Arc<Self>, id: ServerId, m: &ServerMsg) -> bool {
+        if !self.comments_allowed() { return false; } // master comment switch off
         let Some(store) = self.store.read().unwrap().clone() else { return false };
         let target = { let st = self.st(); st.ext.server_keys.get(&id).and_then(|k| k.bulletin.as_ref().map(|b| b.0.clone())).zip(st.servers.iter().find(|s| s.file.id() == id).map(|s| s.file.key)) };
         let Some((ep, key)) = target else { return false };
@@ -1199,10 +1220,12 @@ impl Inner {
         store.put(&name, &data).await?;
         // Google Drive: anyone with the link may comment (pings left for me while I was away).
         // Files shared read-only before are upgraded once.
+        // Only make it commentable when the master comment switch is on; otherwise share it read-only
+        // (pings then only reach me over Tor, and no one's account name is exposed via a comment).
         let cmt_key = format!("mbx_cmt:{}", hex16(&id));
-        if have_ep && self.st().ext7.get::<bool>(&cmt_key).is_none() && store.share_commentable(&name).await.is_ok() { self.st().ext7.set(&cmt_key, &true); }
+        if self.comments_allowed() && have_ep && self.st().ext7.get::<bool>(&cmt_key).is_none() && store.share_commentable(&name).await.is_ok() { self.st().ext7.set(&cmt_key, &true); }
         if !have_ep {
-            let ep = store.share_commentable(&name).await?;
+            let ep = if self.comments_allowed() { store.share_commentable(&name).await? } else { store.share(&name).await? };
             self.st().ext7.set(&cmt_key, &true);
             self.st().ext5.my_mailbox.entry(id).or_insert((None, vec![])).0 = Some(ep.clone());
             self.save();

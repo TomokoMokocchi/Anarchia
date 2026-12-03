@@ -244,6 +244,9 @@ impl App {
             if nav_item(ui, "🚫", tr("Blocked"), self.view == View::Blocked && !phone, 0) { self.view = View::Blocked; self.dirty = true; }
             if blocked > 0 { ui.label(egui::RichText::new(trf("{n} blocked", &[("n", &blocked.to_string())])).small().color(DIM)); }
             if nav_item(ui, "☁", tr("Cloud"), self.view == View::Cloud && !phone, 0) { self.view = View::Cloud; self.dirty = true; }
+            // Media browser: a Tor-routed web view for grabbing profile pictures / GIFs and browsing
+            // onion sites. Native child window, desktop/live-USB only (phones use the system browser).
+            if !phone && nav_item(ui, "🌐", tr("Browser"), self.view == View::Browser, 0) { self.view = View::Browser; self.dirty = true; }
             ui.add_space(12.0);
             self.pinned_section(ui, node, phone);
             ui.horizontal(|ui| {
@@ -349,7 +352,7 @@ impl App {
     /// New group / add friends to a group: tick friends.
     pub fn group_modal(&mut self, ctx: &egui::Context, node: &Node, add_to: Option<reaper_core::server::ServerId>) {
         let mut open = true;
-        let max = reaper_core::server::MAX_MEMBERS;
+        let max = reaper_core::server::MAX_GROUP_MEMBERS;
         let existing: Vec<reaper_core::identity::PublicId> = add_to.and_then(|g| self.servers.iter().find(|s| s.id == g)).map(|s| s.members.iter().map(|m| m.0.id).collect()).unwrap_or_default();
         let room = max.saturating_sub(existing.len().max(1));
         let title = if add_to.is_some() { tr("Add friends to the group") } else { tr("New group") };
