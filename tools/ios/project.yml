@@ -8,8 +8,9 @@
 name: Anarchia
 options:
   bundleIdPrefix: org.anarchia
+  # Xcode 27 drops iOS 13/14; 15.0 is the lowest it will build.
   deploymentTarget:
-    iOS: "13.0"
+    iOS: "15.0"
   createIntermediateGroups: true
 settings:
   base:
