@@ -102,13 +102,14 @@ impl reaper_node::backup::Http for TorHttp {
     }
 }
 
-/// TLS over a Tor stream: the system's TLS on desktop, rustls (Mozilla's root list) on Android.
-#[cfg(not(target_os = "android"))]
+/// TLS over a Tor stream: the system's TLS on desktop, rustls (Mozilla's root list) on phones
+/// (Android and iOS — neither links a system OpenSSL, and iOS shares Android's rustls stack).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn tls_connect<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(host: &str, s: S) -> std::result::Result<impl AsyncRead + AsyncWrite + Unpin + Send, String> {
     let cx = native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
     tokio_native_tls::TlsConnector::from(cx).connect(host, s).await.map_err(|e| format!("tls: {e}"))
 }
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 async fn tls_connect<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(host: &str, s: S) -> std::result::Result<impl AsyncRead + AsyncWrite + Unpin + Send, String> {
     use std::sync::{Arc, OnceLock};
     static CFG: OnceLock<Arc<tokio_rustls::rustls::ClientConfig>> = OnceLock::new();

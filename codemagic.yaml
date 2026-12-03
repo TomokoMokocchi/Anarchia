@@ -39,12 +39,15 @@ workflows:
       - dist/Anarchia.dmg
 
   ios-app:
-    name: iOS app (simulator)
+    name: iOS app (.ipa + simulator)
     instance_type: mac_mini_m2
-    max_build_duration: 90
+    max_build_duration: 120
     environment:
       vars:
         CARGO_TERM_COLOR: always
+        # Set SIGN: "1" here (and add an Apple Developer cert + provisioning profile in Codemagic's
+        # code-signing settings) to export a SIGNED device .ipa. Left unset -> an unsigned .ipa you
+        # install with a sideloader (AltStore / Sideloadly).
     cache:
       cache_paths:
         - $HOME/.cargo/registry
@@ -57,10 +60,11 @@ workflows:
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           fi
           source "$HOME/.cargo/env"
-          rustup target add aarch64-apple-ios-sim
-      - name: Anarchia.app (simulator)
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - name: Anarchia.ipa (device) + simulator .app
         script: |
           source "$HOME/.cargo/env"
           bash tools/ios/build-ios.sh
     artifacts:
-      - build/Build/Products/Release-iphonesimulator/Anarchia.app
+      - dist/Anarchia.ipa
+      - dist/Anarchia-simulator.app.zip

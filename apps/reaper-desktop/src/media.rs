@@ -506,8 +506,14 @@ fn letterbox(img: &image::RgbaImage) -> image::RgbaImage {
     out
 }
 
-/// My camera, sent as the call's video track (360p, ~15 FPS). Keeps the last frame for the self-view.
-pub struct Camera { stop: Arc<AtomicBool>, pub preview: Arc<Mutex<Option<ColorImage>>>, pub error: Arc<Mutex<Option<String>>>, pub sent: Arc<AtomicU32> }
+/// Live camera-quality controls (changeable mid-call, like the screenshare knobs). `quality` is the
+/// outgoing JPEG quality (20–90); `fps` is how many frames per second we send (5–30).
+pub struct CamKnobs { pub quality: AtomicU32, pub fps: AtomicU32 }
+impl Default for CamKnobs { fn default() -> Self { CamKnobs { quality: AtomicU32::new(55), fps: AtomicU32::new(15) } } }
+
+/// My camera, sent as the call's video track (360p). Keeps the last frame for the self-view. The
+/// sender controls outgoing quality/FPS live through `knobs`.
+pub struct Camera { stop: Arc<AtomicBool>, pub preview: Arc<Mutex<Option<ColorImage>>>, pub error: Arc<Mutex<Option<String>>>, pub sent: Arc<AtomicU32>, pub knobs: Arc<CamKnobs> }
 // The phones (Android: CamCapture.java; iOS: AVCaptureSession via AnarchiaGlue.m) hand over JPEG
 // frames through `platform::cam_*`, so one implementation drives both.
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -516,11 +522,12 @@ impl Camera {
     pub fn start(node: Option<&Node>, device: Option<&str>, ctx: eframe::egui::Context) -> Result<Camera, String> {
         let id = device.and_then(|d| crate::platform::cam_list().into_iter().find(|(_, n)| n == d).map(|(i, _)| i)).unwrap_or_default();
         let turn = crate::platform::cam_start(&id)?;
-        let (stop, preview, error, sent) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)), Arc::new(AtomicU32::new(0)));
-        let (st, pv, er, se, n) = (stop.clone(), preview.clone(), error.clone(), sent.clone(), node.cloned());
+        let (stop, preview, error, sent, knobs) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)), Arc::new(AtomicU32::new(0)), Arc::new(CamKnobs::default()));
+        let (st, pv, er, se, n, kn) = (stop.clone(), preview.clone(), error.clone(), sent.clone(), node.cloned(), knobs.clone());
         std::thread::Builder::new().name("camera".into()).spawn(move || {
             while !st.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(66)); // ~15 FPS
+                let fps = kn.fps.load(Ordering::Relaxed).clamp(5, 30);
+                std::thread::sleep(Duration::from_millis((1000 / fps) as u64));
                 if let Some(e) = crate::platform::cam_error() { *er.lock().unwrap() = Some(e); ctx.request_repaint(); break; }
                 let Some(jpg) = crate::platform::cam_take() else { continue };
                 let Ok(img) = image::load_from_memory(&jpg) else { continue };
@@ -530,13 +537,14 @@ impl Camera {
                 *pv.lock().unwrap() = Some(ColorImage::from_rgba_unmultiplied([CAM_W as usize, CAM_H as usize], img.as_raw()));
                 if let Some(n) = &n {
                     let fr = Frame::from_rgba(CAM_W, CAM_H, img.as_raw());
-                    if let Ok(jpg) = encode_screen(&fr, CAM_H, 55) { if n.send_media(Track::Video, jpg) { se.fetch_add(1, Ordering::Relaxed); } }
+                    let q = kn.quality.load(Ordering::Relaxed).clamp(20, 90) as u8;
+                    if let Ok(jpg) = encode_screen(&fr, CAM_H, q) { if n.send_media(Track::Video, jpg) { se.fetch_add(1, Ordering::Relaxed); } }
                 }
                 ctx.request_repaint();
             }
             crate::platform::cam_stop();
         }).map_err(|e| e.to_string())?;
-        Ok(Camera { stop, preview, error, sent })
+        Ok(Camera { stop, preview, error, sent, knobs })
     }
 }
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -547,8 +555,8 @@ impl Camera {
         let cams = nokhwa::query(ApiBackend::Auto).map_err(|e| e.to_string())?;
         let info = match device { Some(d) => cams.iter().find(|c| c.human_name() == d).or(cams.first()), None => cams.first() }.ok_or("no camera found")?;
         let index = info.index().clone();
-        let (stop, preview, error, sent) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)), Arc::new(AtomicU32::new(0)));
-        let (st, pv, er, se, n) = (stop.clone(), preview.clone(), error.clone(), sent.clone(), node.cloned());
+        let (stop, preview, error, sent, knobs) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)), Arc::new(AtomicU32::new(0)), Arc::new(CamKnobs::default()));
+        let (st, pv, er, se, n, kn) = (stop.clone(), preview.clone(), error.clone(), sent.clone(), node.cloned(), knobs.clone());
         // The camera object stays on its own thread (it isn't Send on every OS).
         std::thread::Builder::new().name("camera".into()).spawn(move || {
             let want = RequestedFormat::new::<nokhwa::pixel_format::RgbFormat>(RequestedFormatType::Closest(CameraFormat::new(Resolution::new(CAM_W, 480), FrameFormat::MJPEG, 30)));
@@ -556,25 +564,27 @@ impl Camera {
                 Ok(c) => c,
                 Err(e) => { *er.lock().unwrap() = Some(format!("couldn't open the camera: {e}")); ctx.request_repaint(); return; }
             };
-            let every = Duration::from_millis(66);
-            let mut last = Instant::now() - every;
+            let mut last = Instant::now() - Duration::from_millis(500);
             let mut fails = 0;
             while !st.load(Ordering::Relaxed) {
                 let f = match cam.frame() { Ok(f) => { fails = 0; f } Err(e) => { fails += 1; if fails > 30 { *er.lock().unwrap() = Some(e.to_string()); break; } continue; } };
-                if last.elapsed() < every { continue; } // camera may run at 30 FPS; we send 15
+                // The camera may run at 30 FPS; we only send at the chosen rate.
+                let every = Duration::from_millis((1000 / kn.fps.load(Ordering::Relaxed).clamp(5, 30)) as u64);
+                if last.elapsed() < every { continue; }
                 last = Instant::now();
                 let Some(img) = decode_frame(&f) else { continue };
                 let img = letterbox(&img);
                 *pv.lock().unwrap() = Some(ColorImage::from_rgba_unmultiplied([CAM_W as usize, CAM_H as usize], img.as_raw()));
                 if let Some(n) = &n {
                     let fr = Frame::from_rgba(CAM_W, CAM_H, img.as_raw());
-                    if let Ok(jpg) = encode_screen(&fr, CAM_H, 55) { if n.send_media(Track::Video, jpg) { se.fetch_add(1, Ordering::Relaxed); } }
+                    let q = kn.quality.load(Ordering::Relaxed).clamp(20, 90) as u8;
+                    if let Ok(jpg) = encode_screen(&fr, CAM_H, q) { if n.send_media(Track::Video, jpg) { se.fetch_add(1, Ordering::Relaxed); } }
                 }
                 ctx.request_repaint();
             }
             let _ = cam.stop_stream();
         }).map_err(|e| e.to_string())?;
-        Ok(Camera { stop, preview, error, sent })
+        Ok(Camera { stop, preview, error, sent, knobs })
     }
 }
 impl Drop for Camera { fn drop(&mut self) { self.stop.store(true, Ordering::Relaxed); } }

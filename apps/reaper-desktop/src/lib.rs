@@ -976,8 +976,13 @@ impl App {
     pub fn visible_from(&mut self, rows: usize, need: Option<usize>) -> (usize, egui::ScrollArea) {
         if let Some(n) = need { if rows.saturating_sub(n) > self.msg_window { self.msg_window = rows - n + 10; } }
         let start = rows.saturating_sub(self.msg_window);
-        let mut sa = egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]);
-        if let Some(o) = self.pending_offset.take() { sa = sa.vertical_scroll_offset(o); }
+        // Jumping to a replied-to message (`need` found it): turn OFF stick-to-bottom and drop any
+        // pending scroll offset for this frame, otherwise either one overrides the `scroll_to_me`
+        // the target row requests and the jump silently does nothing. Keep repainting until it lands.
+        let jumping = need.is_some();
+        let mut sa = egui::ScrollArea::vertical().stick_to_bottom(!jumping).auto_shrink([false, false]);
+        if jumping { self.pending_offset = None; self.ctx.request_repaint(); }
+        else if let Some(o) = self.pending_offset.take() { sa = sa.vertical_scroll_offset(o); }
         (start, sa)
     }
     /// Near the top with more to show: draw another page, and keep what's on screen in place.
@@ -1238,11 +1243,49 @@ impl App {
     }
 
     /// Windows, popups and everything drawn over the main layout (both layouts).
+    /// Full-screen view of the remote camera or shared screen during a call (tap/click the small
+    /// in-call video to open it; click anywhere or press Esc to close). Live textures, so it tracks
+    /// the call in real time. State lives in egui temp memory (1 = camera, 2 = screen, 0 = closed).
+    fn call_fullscreen(&mut self, ctx: &egui::Context, node: &Node) {
+        let id = egui::Id::new("call-fs");
+        let which: u8 = ctx.memory(|m| m.data.get_temp(id)).unwrap_or(0);
+        if which == 0 { return; }
+        // Close automatically once the call isn't active anymore.
+        if node.call_info().map_or(true, |i| i.stage != reaper_node::CallStage::Active) {
+            ctx.memory_mut(|m| m.data.insert_temp(id, 0u8));
+            return;
+        }
+        let tex = if which == 2 { self.screen_tex.as_ref() } else { self.cam_tex.as_ref() };
+        egui::Area::new(egui::Id::new("call-fs-area")).order(egui::Order::Foreground).fixed_pos(egui::pos2(0.0, 0.0)).show(ctx, |ui| {
+            let screen = ctx.screen_rect();
+            let bg = ui.allocate_rect(screen, egui::Sense::click());
+            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(235));
+            if let Some(t) = tex {
+                let sz = t.size_vec2();
+                let fit = ((screen.width() - 32.0) / sz.x).min((screen.height() - 72.0) / sz.y).max(0.01);
+                let rect = egui::Rect::from_center_size(screen.center(), sz * fit);
+                ui.painter().image(t.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+            } else {
+                ui.painter().text(screen.center(), egui::Align2::CENTER_CENTER, tr("Waiting for the video…"), egui::FontId::proportional(16.0), MUTED);
+            }
+            // A clear close affordance top-right, plus click-anywhere / Esc.
+            let close = egui::Rect::from_min_size(egui::pos2(screen.max.x - 52.0, screen.min.y + 12.0), Vec2::splat(40.0));
+            let cr = ui.interact(close, egui::Id::new("call-fs-x"), egui::Sense::click());
+            ui.painter().rect_filled(close, 20.0, Color32::from_black_alpha(160));
+            ui.painter().text(close.center(), egui::Align2::CENTER_CENTER, "✖", egui::FontId::proportional(20.0), BRIGHT);
+            if cr.clicked() || (bg.clicked() && !close.contains(bg.interact_pointer_pos().unwrap_or(close.center()))) || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                ctx.memory_mut(|m| m.data.insert_temp(id, 0u8));
+            }
+        });
+        ctx.request_repaint();
+    }
+
     fn overlays(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame, node: &Node) {
         let node = node.clone();
         self.drop_files(ctx, &node);
         self.cloud_nag(ctx, &node);
         self.incoming_call_window(ctx, &node);
+        self.call_fullscreen(ctx, &node);
         if self.show_settings { self.settings_window(ctx, &node); }
         self.safety_window(ctx, &node);
         self.tor_log_window(ctx);
@@ -1639,6 +1682,23 @@ fn app_icon() -> egui::IconData {
 pub fn desktop_main() -> eframe::Result<()> {
     // Build helpers (no window): bundle translation models / try a translation.
     let args: Vec<String> = std::env::args().collect();
+    // WebKitGTK (the embedded video/audio player on Linux) paints video as a black rectangle inside
+    // VMs / software-GL setups because its newer DMABUF GL renderer has no real GPU to talk to. Turn
+    // that renderer off (harmless on real GPUs — it just uses the older path), and in an actual VM
+    // also disable GL compositing entirely, which VirtualBox needs to draw video at all. Must run
+    // before gtk::init()/any webview; only set when unset so a user can still override.
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
+        let vm = std::fs::read_to_string("/sys/class/dmi/id/product_name")
+            .map(|s| { let s = s.to_lowercase(); ["virtualbox", "vmware", "qemu", "kvm", "bochs", "virtual machine"].iter().any(|v| s.contains(v)) })
+            .unwrap_or(false);
+        if vm && std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").is_none() {
+            std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
+        }
+    }
     #[cfg(target_os = "linux")]
     let _ = gtk::init();
     if args.get(1).map(|a| a.as_str()) == Some("--bundle-models") {

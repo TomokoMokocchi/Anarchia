@@ -15,3 +15,7 @@ opt-level = 3
 [patch.crates-io]
 winit = { path = "third_party/winit-0.29.15" }
 eframe = { path = "third_party/eframe-0.27.2" }
+# sysinfo 0.38.4 (pulled in by arti's tor-memquota) doesn't compile for iOS: its Apple process code
+# calls macOS-only libc symbols (proc_pidinfo etc.). This vendored copy gates that one method off for
+# iOS (see src/unix/apple/process.rs "Anarchia patch"); identical to upstream on every other target.
+sysinfo = { path = "third_party/sysinfo-0.38.4" }

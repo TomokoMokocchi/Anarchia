@@ -120,13 +120,40 @@ pub fn media_mime(name: &str) -> Option<(&'static str, bool)> {
 
 fn esc(s: &str) -> String { s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;") }
 
+/// Custom audio player markup (play/pause, seek slider, time). `__SRC__` is replaced with the source.
+const AUDIO_PLAYER: &str = r#"<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;height:100%;background:#2b2d31;color:#dbdee1;font-family:sans-serif;overflow:hidden;display:flex;align-items:center;justify-content:center}
+.p{display:flex;align-items:center;gap:10px;width:100%;box-sizing:border-box;padding:0 14px}
+#pp{background:#5865f2;border:none;color:#fff;width:40px;height:40px;border-radius:50%;font-size:15px;cursor:pointer;flex:none}
+#seek{flex:1;height:6px;accent-color:#5865f2;cursor:pointer}
+#t{font-size:12px;color:#949ba4;flex:none;min-width:88px;text-align:right}
+</style></head>
+<body>
+<div class="p"><button id="pp">&#9654;</button><input id="seek" type="range" min="0" max="1000" value="0"><span id="t">0:00 / 0:00</span></div>
+<audio id="a" src="__SRC__" autoplay></audio>
+<script>
+var a=document.getElementById('a'),pp=document.getElementById('pp'),seek=document.getElementById('seek'),t=document.getElementById('t'),drag=false;
+function fmt(s){s=Math.floor(s||0);return Math.floor(s/60)+':'+('0'+(s%60)).slice(-2);}
+pp.onclick=function(){a.paused?a.play():a.pause();};
+a.addEventListener('play',function(){pp.innerHTML='&#10073;&#10073;';});
+a.addEventListener('pause',function(){pp.innerHTML='&#9654;';});
+a.addEventListener('timeupdate',function(){if(!drag&&a.duration){seek.value=1000*a.currentTime/a.duration;}t.textContent=fmt(a.currentTime)+' / '+fmt(a.duration);});
+seek.addEventListener('input',function(){drag=true;});
+seek.addEventListener('change',function(){if(a.duration){a.currentTime=a.duration*seek.value/1000;}drag=false;});
+</script>
+</body></html>"#;
+
 /// The player page for a direct video/audio source.
 fn media_page(src: &str, audio: bool) -> String {
     let src = esc(src);
     if audio {
-        format!(r#"<!doctype html><html><head><meta charset="utf-8"><style>html,body{{margin:0;height:100%;background:#2b2d31;overflow:hidden;display:flex;align-items:center}}audio{{width:100%}}</style></head>
-<body><audio src="{src}" controls autoplay></audio></body></html>"#)
-    } else {
+        // A custom audio player: WebView2 (Windows) and WebKitGTK (the Linux VM) render the native
+        // <audio controls> bar inconsistently — Windows showed no controls at all, the VM only a
+        // play button with no seek bar. This draws our own play/pause, seek slider and time so every
+        // platform gets the same full controls.
+        return AUDIO_PLAYER.replace("__SRC__", &src);
+    }
+    {
         format!(r#"<!doctype html><html><head><meta charset="utf-8"><style>html,body{{margin:0;height:100%;background:#000;overflow:hidden}}video{{width:100%;height:100%;background:#000}}</style></head>
 <body><video src="{src}" controls autoplay playsinline></video></body></html>"#)
     }

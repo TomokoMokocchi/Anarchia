@@ -12,15 +12,33 @@ use reaper_node::{ContactView, FriendState, Node};
 
 /// Display-name fonts (index = `CardInfo::font`). Fonts come from the system; a missing one falls
 /// back to the normal font, so everyone can see every name.
+// Each style lists candidate font files, tried in order: Windows names (resolved under %WINDIR%\Fonts),
+// then Android `/system/fonts/`, then common Linux paths. The first that exists wins; a style with no
+// match falls back to the normal font. Listing all three platforms is what lets a name's chosen font
+// actually show on Android and the Linux VM too, not just Windows.
 pub const NAME_FONTS: &[(&str, &[&str])] = &[
     ("Default", &[]),
-    ("Serif", &["georgia.ttf", "times.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"]),
-    ("Mono", &["consola.ttf", "cour.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"]),
-    ("Script", &["segoesc.ttf", "/usr/share/fonts/truetype/urw-base35/Z003-MediumItalic.otf"]),
-    ("Handwritten", &["Inkfree.ttf", "segoepr.ttf"]),
-    ("Comic", &["comic.ttf"]),
-    ("Bold", &["impact.ttf", "ariblk.ttf"]),
-    ("Elegant", &["pala.ttf", "Gabriola.ttf"]),
+    ("Serif", &["georgia.ttf", "times.ttf",
+        "/system/fonts/NotoSerif-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf", "/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf", "/usr/share/fonts/TTF/DejaVuSerif.ttf"]),
+    ("Mono", &["consola.ttf", "cour.ttf",
+        "/system/fonts/DroidSansMono.ttf", "/system/fonts/RobotoMono-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf", "/usr/share/fonts/TTF/DejaVuSansMono.ttf"]),
+    ("Script", &["segoesc.ttf",
+        "/system/fonts/ComingSoon.ttf", "/system/fonts/DancingScript-Regular.ttf",
+        "/usr/share/fonts/truetype/urw-base35/Z003-MediumItalic.otf", "/usr/share/fonts/opentype/urw-base35/Z003-MediumItalic.otf"]),
+    ("Handwritten", &["Inkfree.ttf", "segoepr.ttf",
+        "/system/fonts/ComingSoon.ttf", "/system/fonts/DancingScript-Regular.ttf",
+        "/usr/share/fonts/truetype/tlwg/Purisa.ttf"]),
+    ("Comic", &["comic.ttf",
+        "/system/fonts/ComingSoon.ttf",
+        "/usr/share/fonts/truetype/tlwg/Purisa.ttf"]),
+    ("Bold", &["impact.ttf", "ariblk.ttf",
+        "/system/fonts/Roboto-Black.ttf", "/system/fonts/Roboto-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"]),
+    ("Elegant", &["pala.ttf", "Gabriola.ttf",
+        "/system/fonts/NotoSerif-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", "/usr/share/fonts/truetype/noto/NotoSerif-Regular.ttf"]),
 ];
 
 pub fn name_family(font: u8) -> FontFamily {

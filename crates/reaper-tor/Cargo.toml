@@ -20,12 +20,15 @@ tracing = "0.1"
 # Tor's directory cache uses SQLite; compile it in so Windows needs no sqlite3.lib.
 libsqlite3-sys = { version = "0.38", features = ["bundled"] }
 
-# TLS: the system's on desktop (native-tls); rustls on Android (no system OpenSSL there).
-[target.'cfg(not(target_os = "android"))'.dependencies]
+# TLS: the system's on desktop (native-tls); rustls on phones (Android/iOS have no system OpenSSL).
+# Phones also use `default-features = false` to drop arti's memory-quota tracking, which pulls in
+# `sysinfo` — sysinfo's Apple backend doesn't compile for iOS (missing libc proc_* bindings), and
+# Android never needed it either.
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 arti-client = { version = "0.48", features = ["tokio", "native-tls", "onion-service-client", "onion-service-service"] }
 tokio-native-tls = "0.3"
 native-tls = "0.2"
-[target.'cfg(target_os = "android")'.dependencies]
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
 arti-client = { version = "0.48", default-features = false, features = ["tokio", "rustls", "compression", "onion-service-client", "onion-service-service"] }
 tokio-rustls = "0.26"
 webpki-roots = "1"

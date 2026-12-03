@@ -32,7 +32,12 @@ tested from Windows — iOS builds need Xcode on a Mac (Codemagic's Mac machines
   - **Web window** — a full-screen `WKWebView` for cloud sign-in and the media player, driven by
     `open_web`/`web_open`/`close_sign_in`.
 - **Build pipeline.** `tools/ios/project.yml` (XcodeGen) + `tools/ios/build-ios.sh` + the `ios-app`
-  workflow in `codemagic.yaml` do a **simulator** build (unsigned, no Apple account needed).
+  workflow in `codemagic.yaml` build **both** a device **`.ipa`** (production; unsigned by default, so
+  install it with a sideloader like AltStore/Sideloadly — or set `SIGN=1` with an Apple Developer
+  cert + provisioning profile in Codemagic for a signed `.ipa`) **and** a simulator `.app.zip` (for
+  `simctl`/Simulator testing). The `sysinfo` crate pulled in by arti didn't compile for iOS; a
+  vendored copy under `third_party/sysinfo-0.38.4` gates the one offending method off (see the root
+  `Cargo.toml` `[patch]`).
 
 ## Still stubbed
 

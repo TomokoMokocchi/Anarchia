@@ -159,7 +159,7 @@ impl App {
                                     match &mut self.cam_tex { Some(t) => t.set(img, egui::TextureOptions::LINEAR), None => self.cam_tex = Some(ui.ctx().load_texture("remote-cam", img, egui::TextureOptions::LINEAR)) }
                                 }
                                 match &self.cam_tex {
-                                    Some(t) => { let w = (ui.available_width() * 0.62).min(480.0); ui.add(egui::Image::new((t.id(), Vec2::new(w, w * 9.0 / 16.0))).rounding(6.0)); }
+                                    Some(t) => { let w = (ui.available_width() * 0.62).min(480.0); if ui.add(egui::Image::new((t.id(), Vec2::new(w, w * 9.0 / 16.0))).rounding(6.0).sense(Sense::click())).on_hover_text(tr("Tap to view full screen")).clicked() { ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::new("call-fs"), 1u8)); } }
                                     None => { ui.spinner(); ui.label(tr("Waiting for their camera…")); }
                                 }
                             }
@@ -174,6 +174,22 @@ impl App {
                             }
                         });
                         if let Some(e) = self.camera.as_ref().and_then(|c| c.error.lock().unwrap().clone()) { ui.label(egui::RichText::new(format!("{}: {e}", tr("Camera"))).small().color(DND)); }
+                        // Your outgoing camera quality (live, like the screenshare controls).
+                        if let Some(cam) = &self.camera {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(egui::RichText::new(format!("📷 {}", tr("Your camera"))).small().color(MUTED));
+                                let mut q = cam.knobs.quality.load(Ordering::Relaxed);
+                                let mut fps = cam.knobs.fps.load(Ordering::Relaxed);
+                                egui::ComboBox::from_id_source("cam-q").selected_text(match q { 0..=39 => tr("Low"), 40..=69 => tr("Medium"), _ => tr("High") }).show_ui(ui, |ui| {
+                                    for (v, name) in [(30u32, tr("Low")), (55, tr("Medium")), (80, tr("High"))] { if ui.selectable_label(q == v, name).clicked() { q = v; } }
+                                });
+                                egui::ComboBox::from_id_source("cam-fps").selected_text(format!("{fps} FPS")).show_ui(ui, |ui| {
+                                    for v in [5u32, 10, 15, 20, 30] { if ui.selectable_label(fps == v, format!("{v} FPS")).clicked() { fps = v; } }
+                                });
+                                cam.knobs.quality.store(q, Ordering::Relaxed);
+                                cam.knobs.fps.store(fps, Ordering::Relaxed);
+                            });
+                        }
                         ui.add_space(6.0);
                     }
                     // Their screen, if they're sharing.
@@ -185,7 +201,7 @@ impl App {
                         if let Some(t) = &self.screen_tex {
                             let sz = t.size_vec2();
                             let k = (ui.available_width() / sz.x).min(420.0 / sz.y);
-                            ui.add(egui::Image::new((t.id(), sz * k)).rounding(4.0));
+                            if ui.add(egui::Image::new((t.id(), sz * k)).rounding(4.0).sense(Sense::click())).on_hover_text(tr("Tap to view full screen")).clicked() { ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::new("call-fs"), 2u8)); }
                             let stale = self.remote_screen.updated.lock().unwrap().map_or(true, |u| u.elapsed() > Duration::from_secs(3));
                             ui.label(egui::RichText::new(if stale { tr("Waiting for their screen…") } else { tr("Their screen") }).small().color(MUTED));
                         } else { ui.horizontal(|ui| { ui.spinner(); ui.label(tr("Waiting for their screen…")); }); }
@@ -486,6 +502,24 @@ impl App {
             }
             let pretty = a.offer.safe_name();
             let pretty = pretty.trim_end_matches(".anarchiaserver").trim_end_matches(".reaperserver");
+            // Peek the downloaded file (tiny, no network) to label it correctly — a community server
+            // or a peer-to-peer one, with its member count — instead of always saying "peer-to-peer".
+            // Cached in egui temp memory per file id so we read the disk only once, not every frame.
+            let peek_key = egui::Id::new(("srv-peek", a.offer.id));
+            let peek: Option<(bool, u32)> = ctx.memory_mut(|mem| {
+                if let Some(v) = mem.data.get_temp::<Option<(bool, u32)>>(peek_key) { return v; }
+                let v = path.as_ref().and_then(|p| std::fs::read(p).ok())
+                    .filter(|d| !reaper_core::server::ServerFile::file_needs_passphrase(d))
+                    .and_then(|d| reaper_core::server::ServerFile::import_file(&d, None).ok())
+                    .map(|f| (f.is_community(), f.members().len() as u32));
+                if path.is_some() { mem.data.insert_temp(peek_key, v); }
+                v
+            });
+            let subtitle = match peek {
+                Some((true, n)) => trf("Community server · {n} members", &[("n", &n.to_string())]),
+                Some((false, n)) => trf("Peer-to-peer server · {n} members", &[("n", &n.to_string())]),
+                None => tr("Server invite").to_string(),
+            };
             egui::Frame::none().fill(SIDEBAR).rounding(8.0).inner_margin(10.0).show(ui, |ui| {
                 ui.set_width(ui.available_width().min(380.0));
                 ui.label(egui::RichText::new(tr("YOU'VE BEEN INVITED TO JOIN A SERVER")).small().strong().color(MUTED));
@@ -493,7 +527,7 @@ impl App {
                     widgets::server_icon(ui, None, pretty, 44.0, false);
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new(pretty).strong().size(16.0).color(BRIGHT));
-                        ui.label(egui::RichText::new(tr("Peer-to-peer server")).small().color(MUTED));
+                        ui.label(egui::RichText::new(&subtitle).small().color(MUTED));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(p) = path.as_ref() {
