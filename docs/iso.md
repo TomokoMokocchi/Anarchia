@@ -21,8 +21,9 @@ cargo xtask iso    # builds dist\Anarchia.iso
 
 `cargo xtask iso` runs [`tools/iso/build-iso.sh`](../tools/iso/build-iso.sh) as root in WSL. It
 bootstraps the rootfs with `mmdebstrap`, installs the Anarchia `.deb` plus the kiosk/WiFi stack,
-packs it into a SquashFS, and wraps it in a hybrid BIOS+UEFI ISO with `grub-mkrescue`. First run
-installs a few host tools (`squashfs-tools xorriso grub-*-bin mtools`) automatically.
+packs it into a SquashFS, and assembles the standard live boot layout — ISOLINUX (BIOS) + GRUB
+(UEFI) — into a hybrid ISO with `xorriso`. First run installs a few host tools (`squashfs-tools
+xorriso isolinux syslinux-common grub-*-bin mtools dosfstools`) automatically.
 
 Output: `dist/Anarchia.iso`.
 
@@ -81,11 +82,14 @@ Boot again and your changes now land on `/dev/sdX2` and survive reboots.
 
 ## Troubleshooting
 
-- **Black screen / Anarchia won't open:** use the *safe graphics* menu entry.
+- **Black screen / Anarchia won't open:** the boot script already retries automatically (auto →
+  software OpenGL → fbdev/vesa) before giving up. If all three fail it drops to a shell and prints
+  the Xorg error; rebooting into the *safe graphics* menu entry is the next thing to try.
 - **No WiFi networks listed:** some adapters need firmware the image may not carry; try wired, or a
   USB WiFi adapter. The picker has a **Rescan** row.
 - **Logs:** switch to a text console with `Ctrl+Alt+F2`, log in as `anarchia` (no password), and read
-  `/tmp/anarchia.log`, `/tmp/startx.log`, `/tmp/wifi.err`.
+  `/tmp/boot.log`, `/tmp/startx.1.log` (…`.2`/`.3` for the fallbacks), `/tmp/session.log`,
+  `/tmp/wifi.err`. Boot messages and those logs are also sent to the first serial port (ttyS0).
 
 ## How it fits together
 
