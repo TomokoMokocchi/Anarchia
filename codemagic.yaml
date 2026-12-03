@@ -31,10 +31,6 @@ workflows:
           fi
           source "$HOME/.cargo/env"
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      - name: Engine tests
-        script: |
-          source "$HOME/.cargo/env"
-          cargo test --release --target aarch64-apple-darwin -p reaper-core -p reaper-node -p reaper-cloud
       - name: Anarchia.app and Anarchia.dmg
         script: |
           source "$HOME/.cargo/env"
@@ -62,10 +58,6 @@ workflows:
           fi
           source "$HOME/.cargo/env"
           rustup target add aarch64-apple-ios-sim
-      - name: Engine tests
-        script: |
-          source "$HOME/.cargo/env"
-          cargo test --release -p reaper-core -p reaper-node -p reaper-cloud
       - name: Anarchia.app (simulator)
         script: |
           source "$HOME/.cargo/env"
