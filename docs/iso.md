@@ -6,7 +6,10 @@ accounts to set up. It's a **live system**: it runs from the USB stick (or from 
 
 - Debian 13 (trixie), minimal, SquashFS live image.
 - Auto-logs in as the `anarchia` user and starts X11 with Anarchia as the only app (kiosk).
-- WiFi picker (NetworkManager + zenity) runs first; skipped if you're already online (e.g. wired).
+- WiFi: a picker runs first (NetworkManager + zenity), skipped if you're already online (e.g. wired).
+  Anarchia's **login screen also has its own WiFi control** (and a resolution picker), so you can get
+  online or fix the screen mode without relying on that pre-boot dialog.
+- The login screen shows a **build stamp** (date + git commit) so you can confirm which ISO is running.
 - Portable: nothing is installed to the computer's disk. With a **persistence** volume it saves your
   Anarchia data (identities, messages, settings) and remembered WiFi back to the stick.
 - **No saved login and multiple identities** — see [Logins and identities](#logins-and-identities).
@@ -109,7 +112,10 @@ variable, which the live session sets.
   software OpenGL → fbdev/vesa) before giving up. If all three fail it drops to a shell and prints
   the Xorg error; rebooting into the *safe graphics* menu entry is the next thing to try.
 - **No WiFi networks listed:** some adapters need firmware the image may not carry; try wired, or a
-  USB WiFi adapter. The picker has a **Rescan** row.
+  USB WiFi adapter. Both the pre-boot picker and the in-app WiFi control have a **Rescan** button.
+- **Wrong/low resolution:** use the **Screen** dropdown on Anarchia's login screen to pick the
+  monitor's native mode (it's remembered). If only one low mode is listed, the GPU fell back to a
+  basic framebuffer (a driver/firmware limitation, not the picker).
 - **Logs:** switch to a text console with `Ctrl+Alt+F2`, log in as `anarchia` (no password), and read
   `/tmp/boot.log`, `/tmp/startx.1.log` (…`.2`/`.3` for the fallbacks), `/tmp/session.log`,
   `/tmp/wifi.err`. Boot messages and those logs are also sent to the first serial port (ttyS0).

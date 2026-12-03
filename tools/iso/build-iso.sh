@@ -85,6 +85,9 @@ mmdebstrap "${SLIM[@]}" --keyring="$KEYRING" --variant=minbase \
 echo "== system setup"
 echo "anarchia" > "$RFS/etc/hostname"
 printf '127.0.0.1 localhost\n127.0.1.1 anarchia\n' > "$RFS/etc/hosts"
+# Build stamp (UTC date + git commit) — the app shows it on the login screen so it's obvious which
+# ISO is actually booted. (.git is here on the host; the deb build root doesn't have it.)
+printf '%s  %s\n' "$(date -u '+%Y-%m-%d %H:%M UTC')" "$(git -C "$ROOT" -c safe.directory='*' rev-parse --short HEAD 2>/dev/null || echo nogit)" > "$RFS/etc/anarchia-build"
 echo "en_US.UTF-8 UTF-8" > "$RFS/etc/locale.gen"
 # Let a non-root user start X on a VT, and run the server with root rights (avoids logind/seat DRM
 # issues in a live session).

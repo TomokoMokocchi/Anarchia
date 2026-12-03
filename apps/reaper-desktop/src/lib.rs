@@ -126,6 +126,8 @@ pub struct App {
     /// Live USB only: cached xrandr modes for the Settings resolution picker, the pinned choice
     /// (None = native/automatic), and whether the cache has been filled yet.
     pub disp_modes: Vec<(String, bool)>, pub disp_saved: Option<String>, pub disp_loaded: bool,
+    /// Live USB only: in-app WiFi (so connecting never depends on the pre-boot zenity dialog).
+    pub wifi: LiveWifi,
     pub show_tor_log: bool, pub log_all: bool,
     pub incoming: Incoming,
     pub be: Option<Backend>,
@@ -280,6 +282,32 @@ pub fn set_display_mode(mode: Option<&str>) {
     }
 }
 
+/// Live USB WiFi, driven straight from the app (via `nmcli`) so it never depends on the pre-boot
+/// zenity dialog. Shown on the login screen in live mode.
+#[derive(Default, Clone)]
+pub struct LiveWifi {
+    pub open: bool, pub scanned: bool,
+    pub nets: Arc<Mutex<Vec<(String, u8, bool)>>>, // ssid, signal %, secured
+    pub online: Arc<Mutex<bool>>, pub busy: Arc<Mutex<bool>>, pub status: Arc<Mutex<String>>,
+    pub sel: String, pub pass: String,
+}
+/// Split one `nmcli -t` line into fields, unescaping `\:` and `\\` (SSIDs can contain colons).
+fn nmcli_fields(line: &str) -> Vec<String> {
+    let (mut out, mut cur, mut esc) = (vec![], String::new(), false);
+    for c in line.chars() {
+        if esc { cur.push(c); esc = false; }
+        else if c == '\\' { esc = true; }
+        else if c == ':' { out.push(std::mem::take(&mut cur)); }
+        else { cur.push(c); }
+    }
+    out.push(cur);
+    out
+}
+fn wifi_online() -> bool {
+    std::process::Command::new("nmcli").args(["-t", "-f", "STATE", "general"]).output().ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("connected")).unwrap_or(false)
+}
+
 /// Turn an identity label the user typed into a safe folder name, unique within `base/identities`.
 fn identity_slug(base: &Path, label: &str) -> String {
     let mut s: String = label.trim().to_lowercase().chars()
@@ -303,6 +331,16 @@ fn list_identities(base: &Path) -> Vec<String> {
         .collect();
     v.sort();
     v
+}
+fn live_has_identities(base: &Path) -> bool { !list_identities(base).is_empty() }
+
+/// Build stamp of the live USB (date + git hash), written into the ISO by build-iso.sh. Shown on the
+/// unlock screen so it's obvious at a glance which build is actually running. None off the ISO.
+pub fn live_build_stamp() -> Option<String> {
+    for p in ["/etc/anarchia-build", "/opt/anarchia/BUILD"] {
+        if let Ok(s) = std::fs::read_to_string(p) { let s = s.trim().to_string(); if !s.is_empty() { return Some(s); } }
+    }
+    None
 }
 
 /// The app used to be called Reaper. Move the old data folder (vault, Tor state, cache) to the new
@@ -364,14 +402,17 @@ impl App {
         theme::apply(&cc.egui_ctx, prefs.appearance.accent, prefs.appearance.ui_scale);
         let settings = Settings::defaults(dir.clone());
         let live = is_live();
-        // Live USB: start on the identity picker; `dir` is the base that holds identities/<name>.
+        // Live USB: `dir` is the base that holds identities/<name>. With no identities yet, go
+        // straight to Create (which offers Drive/Dropbox and a passphrase) instead of an empty
+        // picker; the picker is for when there's already more than one identity to choose from.
         let first = !reaper_node::state::vault_exists(&dir);
+        let live_gate = if live_has_identities(&dir) { Gate::Pick } else { Gate::Create };
         Self {
             rt, ctx: cc.egui_ctx.clone(), data_dir: dir.clone(), prefs,
-            gate: if live { Gate::Pick } else if first { Gate::Create } else { Gate::Unlock },
+            gate: if live { live_gate } else if first { Gate::Create } else { Gate::Unlock },
             u_name: String::new(), u_pass: String::new(), u_pass2: String::new(), u_err: String::new(), u_sync: String::new(), u_auto_backup: true,
             live_base: if live { Some(dir) } else { None }, id_name: String::new(),
-            disp_modes: vec![], disp_saved: None, disp_loaded: false,
+            disp_modes: vec![], disp_saved: None, disp_loaded: false, wifi: LiveWifi::default(),
             show_tor_log: false, log_all: false, incoming: Incoming::default(), be: None,
             view: View::Friends, tab: Tab::Online, search: String::new(), input: String::new(),
             contacts: vec![], servers: vec![], chat: vec![], dirty: true, last_refresh: Instant::now(),
@@ -414,6 +455,9 @@ impl App {
             if self.u_name.trim().is_empty() || self.u_name.chars().count() > 64 { self.u_err = tr("Pick a display name (1-64 characters).").into(); return; }
             if self.u_pass.chars().count() < 8 { self.u_err = tr("Use a passphrase of at least 8 characters. It encrypts your keys and messages on this computer.").into(); return; }
             if self.u_pass != self.u_pass2 { self.u_err = tr("The two passphrases don't match.").into(); return; }
+            // Live USB: a new account goes into its own identity folder (named from the display name).
+            let name = self.u_name.trim().to_string();
+            self.ensure_live_identity_dir(&name);
         }
         let late = LateTransport::new();
         let fetcher = LateFetcher::new();
@@ -473,6 +517,7 @@ impl App {
 
     /// Open an account that came from elsewhere (an import) with `pass`, then start Tor.
     pub fn open_from_bundle(&mut self, bundle: TransferBundle, pass: &str, link: Option<CloudLink>) {
+        self.ensure_live_identity_dir("account"); // live USB: an imported/cloud account gets its own folder
         let late = LateTransport::new();
         let fetcher = LateFetcher::new();
         let http = LateHttp::new();
@@ -495,6 +540,7 @@ impl App {
         self.u_err.clear();
         let s = self.u_sync.trim().to_string();
         if !reaper_core::sync::is_transfer_string(&s) { self.u_err = tr("That isn't an Anarchia account-transfer string.").into(); return; }
+        self.ensure_live_identity_dir("account"); // live USB: the linked account gets its own folder
         self.incoming = Incoming { running: true, ..Default::default() };
         let (code, status, bundle, slot, dir, ctx) = (self.incoming.code.clone(), self.incoming.status.clone(), self.incoming.bundle.clone(), self.incoming.tor.clone(), self.data_dir.clone(), self.ctx.clone());
         *status.lock().unwrap() = tr("Connecting to Tor…").into();
@@ -1479,11 +1525,115 @@ impl App {
 }
 
 impl App {
+    /// Live USB: scan for WiFi networks in the background (via nmcli), filling self.wifi.
+    fn wifi_scan(&self) {
+        if *self.wifi.busy.lock().unwrap() { return; }
+        let (nets, online, busy, status, ctx) = (self.wifi.nets.clone(), self.wifi.online.clone(), self.wifi.busy.clone(), self.wifi.status.clone(), self.ctx.clone());
+        *busy.lock().unwrap() = true;
+        *status.lock().unwrap() = tr("Scanning…").into();
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new("rfkill").args(["unblock", "all"]).status();
+            let _ = std::process::Command::new("nmcli").args(["radio", "wifi", "on"]).status();
+            let _ = std::process::Command::new("nmcli").args(["dev", "wifi", "rescan"]).status();
+            let mut v: Vec<(String, u8, bool)> = vec![];
+            if let Ok(o) = std::process::Command::new("nmcli").args(["-t", "-f", "SSID,SIGNAL,SECURITY", "dev", "wifi", "list"]).output() {
+                for line in String::from_utf8_lossy(&o.stdout).lines() {
+                    let f = nmcli_fields(line);
+                    if f.first().map_or(true, |s| s.is_empty()) { continue; }
+                    let ssid = f[0].clone();
+                    let sig = f.get(1).and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
+                    let sec = f.get(2).map_or(false, |s| !s.is_empty() && s != "--");
+                    if let Some(e) = v.iter_mut().find(|(s, _, _)| *s == ssid) { if sig > e.1 { e.1 = sig; } } else { v.push((ssid, sig, sec)); }
+                }
+            }
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            *nets.lock().unwrap() = v;
+            *online.lock().unwrap() = wifi_online();
+            *busy.lock().unwrap() = false;
+            *status.lock().unwrap() = String::new();
+            ctx.request_repaint();
+        });
+    }
+
+    /// Live USB: connect to `ssid` in the background (via nmcli).
+    fn wifi_connect(&self, ssid: String, pass: String) {
+        if *self.wifi.busy.lock().unwrap() { return; }
+        let (online, busy, status, ctx) = (self.wifi.online.clone(), self.wifi.busy.clone(), self.wifi.status.clone(), self.ctx.clone());
+        *busy.lock().unwrap() = true;
+        *status.lock().unwrap() = trf("Connecting to {ssid}…", &[("ssid", &ssid)]);
+        std::thread::spawn(move || {
+            let mut cmd = std::process::Command::new("nmcli");
+            cmd.args(["dev", "wifi", "connect", &ssid]);
+            if !pass.is_empty() { cmd.args(["password", &pass]); }
+            let out = cmd.output();
+            let ok = wifi_online();
+            *online.lock().unwrap() = ok;
+            *status.lock().unwrap() = if ok { tr("Connected.").into() } else {
+                out.ok().map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| tr("Couldn't connect.").into())
+            };
+            *busy.lock().unwrap() = false;
+            ctx.request_repaint();
+        });
+    }
+
+    /// Live USB: the WiFi status line + expandable picker shown on the login screen.
+    fn live_wifi_bar(&mut self, ui: &mut egui::Ui) {
+        if !self.wifi.scanned { self.wifi.scanned = true; self.wifi_scan(); }
+        let (online, busy) = (*self.wifi.online.lock().unwrap(), *self.wifi.busy.lock().unwrap());
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(if online { "🟢" } else { "🔴" }).small());
+            ui.label(egui::RichText::new(if online { tr("Online") } else { tr("Offline") }).small().color(MUTED));
+            if ui.small_button(tr("WiFi")).clicked() { self.wifi.open = !self.wifi.open; if self.wifi.open { self.wifi_scan(); } }
+            if busy { ui.spinner(); }
+            let st = self.wifi.status.lock().unwrap().clone();
+            if !st.is_empty() { ui.label(egui::RichText::new(st).small().color(MUTED)); }
+        });
+        if !self.wifi.open { return; }
+        egui::Frame::none().fill(SIDEBAR).rounding(6.0).inner_margin(8.0).show(ui, |ui| {
+            ui.set_max_width(360.0);
+            let nets = self.wifi.nets.lock().unwrap().clone();
+            if nets.is_empty() && !busy { ui.label(egui::RichText::new(tr("No networks found. Try Rescan, or use a wired connection.")).small().color(MUTED)); }
+            for (ssid, sig, sec) in &nets {
+                let lbl = format!("{ssid}   {sig}%{}", if *sec { "  🔒" } else { "" });
+                if ui.selectable_label(self.wifi.sel == *ssid, lbl).clicked() { self.wifi.sel = ssid.clone(); self.wifi.pass.clear(); }
+            }
+            if !self.wifi.sel.is_empty() {
+                let secured = nets.iter().find(|(s, _, _)| *s == self.wifi.sel).map_or(true, |(_, _, sec)| *sec);
+                if secured { ui.add(egui::TextEdit::singleline(&mut self.wifi.pass).password(true).hint_text(tr("WiFi password")).desired_width(f32::INFINITY)); }
+            }
+            ui.horizontal(|ui| {
+                if !self.wifi.sel.is_empty() && ui.add(egui::Button::new(egui::RichText::new(tr("Connect")).color(Color32::WHITE)).fill(accent())).clicked() {
+                    let (s, p) = (self.wifi.sel.clone(), self.wifi.pass.clone());
+                    self.wifi_connect(s, p);
+                }
+                if ui.small_button(tr("Rescan")).clicked() { self.wifi_scan(); }
+            });
+        });
+    }
+
     fn unlock_screen(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default().frame(egui::Frame::none().fill(RAIL)).show(ctx, |ui| {
             ui.horizontal(|ui| {
+                // Live USB: a resolution picker right here, so a bad default can be fixed before
+                // even unlocking. "Native" asks xrandr for the monitor's best mode.
+                if is_live() {
+                    if !self.disp_loaded { self.disp_modes = display_modes(); self.disp_saved = display_saved(); self.disp_loaded = true; }
+                    ui.label(egui::RichText::new(format!("🖥 {}", tr("Screen"))).small().color(MUTED));
+                    let cur = self.disp_saved.clone().unwrap_or_else(|| tr("Native").to_string());
+                    let mut pick: Option<Option<String>> = None;
+                    egui::ComboBox::from_id_source("login-res").width(130.0).selected_text(cur).show_ui(ui, |ui| {
+                        if ui.selectable_label(self.disp_saved.is_none(), tr("Native (automatic)")).clicked() { pick = Some(None); }
+                        for (m, c) in &self.disp_modes {
+                            let t = if *c { format!("{m}  *") } else { m.clone() };
+                            if ui.selectable_label(self.disp_saved.as_deref() == Some(m.as_str()), t).clicked() { pick = Some(Some(m.clone())); }
+                        }
+                    });
+                    if ui.small_button("⟳").on_hover_text(tr("Rescan")).clicked() { self.disp_loaded = false; }
+                    if let Some(sel) = pick { set_display_mode(sel.as_deref()); self.disp_saved = sel; self.disp_loaded = false; }
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { widgets::language_picker(ui, &mut self.prefs.language, |code| { i18n::set_lang(code); }); });
             });
+            if is_live() { self.live_wifi_bar(ui); }
             if self.prefs.language != i18n::lang() { i18n::set_lang(&self.prefs.language); }
             ui.vertical_centered(|ui| {
                 ui.add_space(70.0);
@@ -1498,6 +1648,7 @@ impl App {
                     if self.auto_unlock && self.gate == Gate::Unlock { self.auto_unlock = false; self.auto_used = true; self.unlock(); self.auto_used = false; }
                     let remember_hint = tr("Anarchia opens without asking for it on this device. It's kept in the system's secure storage (Windows Credential Manager, macOS Keychain, Android Keystore), but anyone who can use this device can then open Anarchia.");
                     match self.gate {
+                        Gate::Pick if self.cloud_signin_active() => self.cloud_signin_ui(ui),
                         Gate::Create if self.cloud_signin_active() => self.cloud_signin_ui(ui),
                         Gate::Create => {
                             ui.label(egui::RichText::new(tr("Create your profile")).strong().size(18.0));
@@ -1516,8 +1667,8 @@ impl App {
                             ui.add_space(8.0);
                             if ui.link(tr("I already have an account on another device")).clicked() { self.gate = Gate::Receive; self.u_err.clear(); }
                             self.cloud_signin_buttons(ui);
-                            if self.live_base.is_some() { if ui.link(tr("Use a different identity")).clicked() { self.back_to_pick(); } }
-                            else if reaper_node::state::vault_exists(&self.data_dir) && ui.link(tr("Back to unlock")).clicked() { self.gate = Gate::Unlock; }
+                            if self.live_base.as_deref().is_some_and(live_has_identities) { if ui.link(tr("Use a different identity")).clicked() { self.back_to_pick(); } }
+                            else if self.live_base.is_none() && reaper_node::state::vault_exists(&self.data_dir) && ui.link(tr("Back to unlock")).clicked() { self.gate = Gate::Unlock; }
                         }
                         Gate::Pick => self.pick_ui(ui),
                         Gate::Unlock => {
@@ -1539,6 +1690,14 @@ impl App {
                     if !self.u_err.is_empty() { ui.add_space(4.0); ui.colored_label(DND, &self.u_err); }
                     if go { self.unlock(); }
                 });
+                // Live USB build stamp + detected resolution, so it's unmistakable which build is
+                // running and what mode the screen is actually in.
+                if is_live() {
+                    let b = live_build_stamp().unwrap_or_else(|| "?".into());
+                    let res = self.disp_modes.iter().find(|(_, c)| *c).map(|(m, _)| m.clone()).unwrap_or_else(|| "?".into());
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new(format!("live build {b}  ·  {res}")).small().color(IDLE));
+                }
             });
         });
         if self.incoming.running { ctx.request_repaint_after(Duration::from_millis(300)); } else { ctx.request_repaint_after(Duration::from_secs(1)); }
@@ -1571,6 +1730,20 @@ impl App {
         self.gate = if exists { Gate::Unlock } else { Gate::Create };
     }
 
+    /// Live USB: before creating/opening an account, make sure `data_dir` points at an identity
+    /// folder (derived from `label`) rather than the base, so each account lands in its own folder.
+    /// No-op off the live USB or once an identity folder is already selected.
+    fn ensure_live_identity_dir(&mut self, label: &str) {
+        let Some(base) = self.live_base.clone() else { return };
+        if self.data_dir != base { return; }
+        let slug = identity_slug(&base, if label.trim().is_empty() { "account" } else { label });
+        let dir = base.join("identities").join(slug);
+        self.prefs = prefs::Prefs::load(&dir);
+        self.settings = Settings::defaults(dir.clone());
+        self.settings_snapshot = format!("{:?}", self.settings);
+        self.data_dir = dir;
+    }
+
     /// Live USB: the identity picker shown before unlock/create.
     fn pick_ui(&mut self, ui: &mut egui::Ui) {
         let Some(base) = self.live_base.clone() else { return };
@@ -1597,6 +1770,8 @@ impl App {
             self.u_name = label;         // prefill the display name
             self.id_name.clear();
         }
+        // Sign in with Google Drive / Dropbox to add an identity backed by your cloud.
+        self.cloud_signin_buttons(ui);
     }
 
     fn receive_ui(&mut self, ui: &mut egui::Ui) {
