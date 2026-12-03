@@ -1360,7 +1360,16 @@ impl Drop for App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) { self.frame_update(ctx, frame) }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    // eframe's `App::on_exit` signature depends on the renderer: with the glow backend
+    // (desktop + android) it takes `Option<&glow::Context>`; with wgpu (iOS) it takes nothing.
+    #[cfg(not(target_os = "ios"))]
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { self.on_exit_impl(); }
+    #[cfg(target_os = "ios")]
+    fn on_exit(&mut self) { self.on_exit_impl(); }
+}
+
+impl App {
+    fn on_exit_impl(&mut self) {
         *REPAINT.lock().unwrap() = None;
         if self.keep_engine() { return; }
         // Tell server members I'm gone (at most 2 s), so I don't look connected after closing.
