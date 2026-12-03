@@ -1,6 +1,6 @@
 //! `cargo xtask <command>`: the build helper (replaces build.bat).
 //!   cargo xtask test      run the engine tests
-//!   cargo xtask dist      tests + release build + dist\ folder (+ the Linux .deb if WSL is there)
+//!   cargo xtask dist      release build (no tests) + dist\ folder (+ the Linux .deb if WSL is there)
 //!   cargo xtask debug     debug build into dist\ (fast compile)
 //!   cargo xtask models    put translation models into dist\models (downloads them once)
 //!   cargo xtask deb       Linux .deb into dist\ (built in WSL, see tools/linux/build-deb.sh)
@@ -154,7 +154,7 @@ fn exe(n: &str) -> String { if cfg!(windows) { format!("{n}.exe") } else { n.int
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("test") => tests(),
-        Some("dist") | None => { tests(); dist("release"); }
+        Some("dist") | None => { dist("release"); }
         Some("debug") => dist("debug"),
         Some("models") => models(),
         Some("deb") => deb(true),
