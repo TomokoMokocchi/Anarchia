@@ -109,3 +109,9 @@ Each user then links **their own** account (Settings > Cloud). Sign-in listens o
 Public domain ([The Unlicense](LICENSE)). Anarchia is a passion project and belongs to no one:
 copy it, modify it, reupload it, sell it, relicense it — for any purpose, with no conditions and no
 attribution required. Do whatever you want with it.
+
+## Legal
+- [Privacy](PRIVACY.md) — the authors collect nothing; there is no operator. Data is local, encrypted,
+  and peer-to-peer over Tor. Only the cloud account **you** optionally link can see anything.
+- [Terms of Use](TERMS.md) — as-is, no warranty, no liability, no moderation; you are responsible for
+  your own use and for obeying the laws that apply to you.
