@@ -59,6 +59,8 @@ const FANOUT_AWAY: usize = 3;
 
 #[derive(Default)]
 pub(crate) struct Threads {
+    /// When saved pings were last retried over P2P.
+    ping_retry_at: Mutex<u64>,
     /// (server, thread) -> who has it open (and when they last said so).
     live: Mutex<HashMap<(ServerId, [u8; 16]), HashMap<PublicId, u64>>>,
     /// Threads I have open, and whether they turned me away (full).
@@ -77,17 +79,49 @@ pub(crate) struct Threads {
     uploaded: Mutex<HashMap<ServerId, u64>>,
     /// My member file's link was handed to someone this run.
     announced: Mutex<HashSet<ServerId>>,
+    /// "I joined" comments being posted right now.
+    noting: Mutex<HashSet<ServerId>>,
+    /// Threads the host's bulletin listed when I last read it, per server.
+    listed: Mutex<HashMap<ServerId, HashSet<[u8; 16]>>>,
+    /// Members I've told where my pings can wait (identity inbox), this run.
+    pub(crate) inbox_sent: Mutex<HashSet<(ServerId, PublicId)>>,
+    /// Threads I already left on the host's file as a comment (for someone with no cloud).
+    vouched: Mutex<HashSet<[u8; 16]>>,
+    /// "I joined" comments that failed: (try again after, failures so far). Backs off up to 6 hours
+    /// (a 404 = the app can't see the host's file: no point asking Google every few seconds).
+    note_fail: Mutex<HashMap<ServerId, (u64, u32)>>,
+    /// Pings from threads that couldn't reach the person: offered as a comment on their member file.
+    undelivered: Mutex<Vec<Undelivered>>,
+    /// When I last read the comments on my own member file, per server.
+    cmt_read: Mutex<HashMap<ServerId, u64>>,
     /// Owner: when I last read the notices on each bulletin.
     notices_read: Mutex<HashMap<ServerId, u64>>,
     /// Host: P2P syncs running per community (paced).
     host_sync: Mutex<HashMap<ServerId, usize>>,
     /// Paced send-outs: connections open right now, per community.
     fanout_live: Mutex<HashMap<ServerId, usize>>,
+    /// Threads I closed on screen while in a call in them: kept open until the call ends.
+    pub(crate) held: Mutex<HashSet<(ServerId, [u8; 16])>>,
     /// The channel on my screen (paces the P2P fallback).
-    viewing: Mutex<Option<(ServerId, ChannelId)>>,
+    pub(crate) viewing: Mutex<Option<(ServerId, ChannelId)>>,
 }
 #[derive(Clone, Default)]
-struct MyThread { last_presence: u64, admitted: bool, full: bool, peeked: bool }
+struct MyThread { last_presence: u64, admitted: bool, full: bool, peeked: bool, asked: HashSet<PublicId> }
+
+/// A ping that didn't get through over Tor, retried over P2P (saved, so restarts keep it).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct PingP2p { server: ServerId, to: PublicId, msgs: Vec<ServerMsg>, added: u64 }
+const PING_P2P: &str = "ping_p2p";
+const PING_P2P_KEEP: usize = 200;
+const PING_P2P_DAYS: u64 = 7;
+const PING_RETRY_SECS: u64 = 120;
+
+#[derive(Clone)]
+struct Undelivered { server: ServerId, to: PublicId, name: String, msg: [u8; 16], msgs: Vec<ServerMsg>, ep: reaper_core::mailbox::Endpoint, inbox: bool }
+/// A ping that couldn't reach someone over Tor (they're offline, or not looking at the server):
+/// it can go as a comment on their member file instead (Google Drive), if the user wants.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PingRetry { pub server: ServerId, pub to: PublicId, pub name: String, pub msg: [u8; 16], /** their member file's id on Google Drive (for Google's picker if access is needed) */ pub file: String }
 
 /// How to lock a new thread.
 #[derive(Clone, Debug)]
@@ -97,6 +131,41 @@ pub enum ThreadLockChoice { Key(String), Friends }
 #[derive(Clone, Debug, PartialEq)]
 pub enum ThreadLive { Closed, Connecting, Live(usize), Full }
 
+/// An RFC 3339 time (Drive's) 10 minutes earlier (as text; unparseable stays as it is).
+fn back_10_min(t: &str) -> String {
+    // "2026-12-02T08:11:23.456Z": only the minutes/hours/day are touched, carrying as needed.
+    let b = t.as_bytes();
+    if t.len() < 19 || b[4] != b'-' || b[10] != b'T' { return t.to_string(); }
+    let num = |r: std::ops::Range<usize>| t.get(r).and_then(|x| x.parse::<i64>().ok());
+    let (Some(y), Some(mo), Some(d), Some(h), Some(mi)) = (num(0..4), num(5..7), num(8..10), num(11..13), num(14..16)) else { return t.to_string() };
+    // Minutes since 2000-01-01 via days-from-civil, minus 10, and back.
+    let days = |y: i64, m: i64, d: i64| { let y = if m <= 2 { y - 1 } else { y }; let era = y.div_euclid(400); let yoe = y - era * 400; let mp = (m + 9) % 12; let doy = (153 * mp + 2) / 5 + d - 1; let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; era * 146097 + doe - 719468 };
+    let total = (days(y, mo, d) * 24 + h) * 60 + mi - 10;
+    let (dd, rem) = (total.div_euclid(1440), total.rem_euclid(1440));
+    let z = dd + 719468; let era = z.div_euclid(146097); let doe = z - era * 146097; let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let yy = yoe + era * 400; let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1; let mon = if mp < 10 { mp + 3 } else { mp - 9 }; let yy = if mon <= 2 { yy + 1 } else { yy };
+    format!("{yy:04}-{mon:02}-{day:02}T{:02}:{:02}{}", rem / 60, rem % 60, &t[16..])
+}
+#[cfg(test)]
+#[test]
+fn ten_minutes_back() {
+    assert_eq!(back_10_min("2026-12-02T08:11:23.456Z"), "2026-12-02T08:01:23.456Z");
+    assert_eq!(back_10_min("2026-12-02T00:05:00Z"), "2026-12-01T23:55:00Z");
+    assert_eq!(back_10_min("2026-03-01T00:01:00Z"), "2026-02-28T23:51:00Z");
+    assert_eq!(back_10_min("garbage"), "garbage");
+}
+/// ext7: members' identity inboxes for pings (member -> link), from their signed `PingInbox`.
+pub(crate) const PING_INBOXES: &str = "ping_inboxes";
+/// ext7: share my identity inbox with server members, for pings while I can't be reached.
+pub(crate) const PING_INBOX_ON: &str = "ping_inbox_on";
+/// How often to look for pings left in my cloud: every 5 minutes, +1 minute per server I'm in
+/// (and right away whenever I open a server).
+pub(crate) fn ping_check_secs(servers: usize) -> u64 { 300 + 60 * servers as u64 }
+/// ext7: offer to leave a ping as a comment on the member file of someone I couldn't reach.
+const PING_COMMENTS: &str = "ping_comments";
+/// ext7: I left my "I joined" comment on this server's host file (1 = without, 2 = with my member file's link).
+fn noted_key(id: &ServerId) -> String { format!("joined_noted:{}", hex16(id)) }
 fn hex16(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
 
 impl Node {
@@ -106,24 +175,83 @@ impl Node {
     pub fn notice_file(&self, id: ServerId) -> Option<String> {
         let st = self.inner.st();
         if st.ext6.notice_ok.contains(&id) || st.cloud.as_ref().map_or(true, |c| c.provider != "gdrive") { return None; }
-        let s = st.servers.iter().find(|s| s.file.id() == id && !s.left && s.file.is_community())?;
+        let s = st.servers.iter().find(|s| s.file.id() == id && !s.left)?;
         if s.file.meta.owner == self.inner.identity.public() { return None; }
         let (ep, _, _) = st.ext.server_keys.get(&id)?.bulletin.clone()?;
         (ep.provider == "gdrive").then_some(ep.locator)
+    }
+    /// Members whose member file (cloud) I know about.
+    pub fn server_member_files(&self, id: ServerId) -> Vec<PublicId> { self.inner.st().ext5.mailboxes.get(&id).map(|v| v.iter().map(|l| l.member).collect()).unwrap_or_default() }
+    /// Settings: receive pings from servers through my cloud (my identity inbox is shared with server
+    /// members for that; they comment pings there, sealed to me, when they can't reach me).
+    pub fn ping_inbox_shared(&self) -> bool { self.inner.st().ext7.get::<bool>(PING_INBOX_ON).unwrap_or(false) }
+    pub fn set_ping_inbox_shared(&self, on: bool) {
+        self.inner.st().ext7.set(PING_INBOX_ON, &on);
+        self.inner.save();
+        // Tell the servers' members (it travels in my hellos; push it now to the ones I'm connected to).
+        let ids: Vec<ServerId> = self.inner.st().servers.iter().filter(|s| !s.left).map(|s| s.file.id()).collect();
+        self.inner.threads.inbox_sent.lock().unwrap().clear();
+        for id in ids { self.inner.feed_dirty(id); self.inner.touch_pub(id); }
+    }
+    /// Settings: when a ping in a thread can't reach someone, offer to leave it on their Google Drive.
+    pub fn ping_comments(&self) -> bool { self.inner.st().ext7.get::<bool>(PING_COMMENTS).unwrap_or(false) }
+    pub fn set_ping_comments(&self, on: bool) { self.inner.st().ext7.set(PING_COMMENTS, &on); self.inner.save(); if !on { self.inner.threads.undelivered.lock().unwrap().clear(); } }
+    /// Pings that didn't get through (newest last), for the "leave it on their Drive?" question.
+    pub fn undelivered_pings(&self) -> Vec<PingRetry> {
+        self.inner.threads.undelivered.lock().unwrap().iter().map(|u| PingRetry { server: u.server, to: u.to, name: u.name.clone(), msg: u.msg, file: u.ep.locator.clone() }).collect()
+    }
+    pub fn drop_undelivered(&self, server: ServerId, to: PublicId, msg: [u8; 16]) { self.inner.threads.undelivered.lock().unwrap().retain(|u| !(u.server == server && u.to == to && u.msg == msg)); }
+    /// Leave the ping as a comment on their member file. An error usually means the app needs
+    /// access to that file first (Google's picker, with `PingRetry::file`).
+    pub async fn send_ping_comment(&self, server: ServerId, to: PublicId, msg: [u8; 16]) -> Result<(), NodeError> {
+        let i = &self.inner;
+        let u = i.threads.undelivered.lock().unwrap().iter().find(|u| u.server == server && u.to == to && u.msg == msg).cloned().ok_or(NodeError::other("already handled"))?;
+        let store = i.store.read().unwrap().clone().ok_or(crate::backup::BackupError::NotLinked)?;
+        let key = i.st().servers.iter().find(|s| s.file.id() == server).map(|s| s.file.key).ok_or(NodeError::other("no such server"))?;
+        let mut msgs = u.msgs.clone();
+        // Their identity inbox: sealed so only they can read it (others with the link see comments).
+        let make = |m: &[ServerMsg]| if u.inbox { server::MailboxFile::seal_for(&to, &server, m).map(|s| server::ping_text(&server, &s)).unwrap_or_default() } else { server::notice_text(&key, &Packet::Msgs(m.to_vec())) };
+        let mut text = make(&msgs);
+        // Too long for a comment with the thread's starter: just the ping.
+        if text.len() > NOTICE_MAX && msgs.len() > 1 { msgs.drain(..msgs.len() - 1); text = make(&msgs); }
+        if text.is_empty() { return Err(NodeError::other("couldn't seal the ping for them")); }
+        if text.len() > NOTICE_MAX { return Err(NodeError::other("this message is too long to leave as a comment")); }
+        store.comment_on(&u.ep, &text).await.map_err(|e| NodeError::other(e.to_string()))?;
+        self.drop_undelivered(server, to, msg);
+        Ok(())
+    }
+    /// Servers whose host file I could leave notices on but haven't given the app access to yet:
+    /// (server, its name, the file's id). For one picker that grants them all.
+    pub fn servers_needing_access(&self) -> Vec<(ServerId, String, String)> {
+        let ids: Vec<(ServerId, String)> = self.inner.st().servers.iter().filter(|s| !s.left).map(|s| (s.file.id(), s.file.meta.name.clone())).collect();
+        // (One row per file: the bulletin and a few comment boards, all in one Google window.)
+        ids.into_iter().flat_map(|(id, name)| self.notice_files(id).into_iter().map(move |f| (id, name.clone(), f))).collect()
     }
     /// The link (file id) of a server's cloud bulletin, if it has one.
     pub fn server_bulletin_locator(&self, id: ServerId) -> Option<String> { self.inner.st().ext.server_keys.get(&id)?.bulletin.as_ref().map(|b| b.0.locator.clone()) }
     /// The user picked the bulletin in Google's picker: leave my notice on it now.
     pub fn notice_granted(&self, id: ServerId) {
         self.inner.st().ext6.notice_ok.insert(id);
+        self.inner.st().ext7.kv.remove(&noted_key(&id));
         self.inner.threads.announced.lock().unwrap().remove(&id);
         self.inner.save();
         self.inner.feed_dirty(id);
+        // Say "I joined" on it now (any server, not only communities).
+        let i = self.inner.clone();
+        tokio::spawn(async move { i.post_notice(id).await; });
     }
 
     /// The UI says which server channel is on screen (None = something else).
     pub fn set_viewing(&self, v: Option<(ServerId, ChannelId)>) {
         let prev = std::mem::replace(&mut *self.inner.threads.viewing.lock().unwrap(), v);
+        // Opened a server: ask who's in its voice channels (so a call that started before I looked shows),
+        // and look for pings left in my cloud now.
+        if let Some((sid, _)) = v.filter(|x| prev.map(|p| p.0) != Some(x.0)) {
+            self.inner.ask_voice(sid);
+            // (Not more than every 30 seconds, however often servers are switched.)
+            { let mut at = self.inner.inbox_at.lock().unwrap(); if now().saturating_sub(*at) >= 30 { *at = 0; } }
+            self.inner.threads.cmt_read.lock().unwrap().remove(&sid);
+        }
         // The host opened their community: refresh its bulletin (at most every 30 s).
         if let Some((sid, _)) = v.filter(|x| prev.map(|p| p.0) != Some(x.0)) {
             let i = &self.inner;
@@ -242,6 +370,7 @@ impl Node {
         i.emit(Event::Server(id));
         let community = self.is_community(id);
         let me = i.clone();
+        if !community { me.ping_in_normal_server(id, &m); }
         if community { let m2 = m.clone(); tokio::spawn(async move { me.deliver(id, m2).await }); }
         else { tokio::spawn(async move { me.sync_server_pub(id).await }); }
         Ok(m.id)
@@ -255,7 +384,7 @@ impl Node {
             let mut mine = i.threads.mine.lock().unwrap();
             if mine.contains_key(&(id, thread)) { return; }
             // In unless someone in it says it's full (nobody else in it = I'm in alone).
-            mine.insert((id, thread), MyThread { last_presence: 0, admitted: true, full: false, peeked: false });
+            mine.insert((id, thread), MyThread { last_presence: 0, admitted: true, full: false, peeked: false, asked: HashSet::new() });
         }
         let me = i.clone();
         tokio::spawn(async move {
@@ -267,8 +396,11 @@ impl Node {
         });
     }
     /// I closed the thread: tell the people in it, and stop getting its replies.
+    /// (Not while I'm in a call in it: I stay connected to its people until the call ends.)
     pub fn close_thread(&self, id: ServerId, thread: [u8; 16]) {
         let i = &self.inner;
+        if self.voice_channel() == Some((id, server::thread_channel(&thread))) { i.threads.held.lock().unwrap().insert((id, thread)); return; }
+        i.threads.held.lock().unwrap().remove(&(id, thread));
         if i.threads.mine.lock().unwrap().remove(&(id, thread)).is_none() { return; }
         let me = i.clone();
         tokio::spawn(async move { me.announce_thread(id, thread, false).await; me.threads.live.lock().unwrap().remove(&(id, thread)); });
@@ -384,7 +516,9 @@ impl Inner {
         let mut v = vec![];
         if let Some(t) = st.servers.iter().find(|s| s.file.id() == id).and_then(|s| s.file.ticket_of(&me).cloned()) { v.push(Packet::Tickets(vec![t])); }
         if let Some(l) = st.ext5.mailboxes.get(&id).and_then(|v| v.iter().find(|l| l.member == me).cloned()) { v.push(Packet::Mailbox(l)); }
+        let inbox = if st.ext7.get::<bool>(PING_INBOX_ON).unwrap_or(false) { st.ext7.get::<reaper_core::mailbox::Endpoint>("inbox_ep") } else { None };
         drop(st);
+        if let Some(ep) = inbox { v.push(Packet::PingInbox(MailboxLink::new(&self.identity, id, ep))); }
         if let Some(p) = self.pic_for(id, to) { v.push(Packet::Pic(p)); }
         if let Some(c) = self.card_for(id, to) { v.push(Packet::Card(c)); }
         v
@@ -397,16 +531,45 @@ impl Inner {
         let me = self.identity.public();
         if let Some(t) = self.threads.mine.lock().unwrap().get_mut(&(id, thread)) { t.last_presence = now(); }
         let mut who: Vec<PublicId> = self.live_in(id, thread);
+        let mut later: Vec<PublicId> = vec![];
         if open {
-            let mut authors: Vec<(u64, PublicId)> = self.thread_msgs(id, thread).iter().map(|m| (m.sent_at, m.author)).collect();
+            // First: whoever I know is in it, the thread's starter and the last 5 people who wrote
+            // in it (the likeliest to have it open). The other writers, and the host, only if none
+            // of those answers (see below).
+            let msgs = self.thread_msgs(id, thread);
+            if let Some(s) = msgs.iter().find(|m| m.id == thread) { who.push(s.author); }
+            let mut authors: Vec<(u64, PublicId)> = msgs.iter().map(|m| (m.sent_at, m.author)).collect();
             authors.sort_by(|a, b| b.0.cmp(&a.0));
-            who.extend(authors.into_iter().map(|x| x.1));
+            let mut seen = HashSet::new();
+            let authors: Vec<PublicId> = authors.into_iter().map(|x| x.1).filter(|p| *p != me && *p != owner && seen.insert(*p)).collect();
+            who.extend(authors.iter().take(5).copied());
+            later.extend(authors.into_iter().skip(5));
+            later.push(owner);
         }
         let mut seen = HashSet::new();
         who.retain(|p| *p != me && seen.insert(*p));
+        later.retain(|p| *p != me && !who.contains(p));
         // The host is a last resort (thousands may be in the server): everyone else first.
         who.sort_by_key(|p| *p == owner);
         who.truncate(MAX_THREAD_LIVE + 1);
+        if let Some(t) = self.threads.mine.lock().unwrap().get_mut(&(id, thread)) { t.asked.extend(who.iter().copied()); }
+        if open && !later.is_empty() {
+            let i = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(if i.fast() { 400 } else { 6000 })).await;
+                let still = i.threads.mine.lock().unwrap().contains_key(&(id, thread));
+                if !still || !i.live_in(id, thread).is_empty() { return; }
+                let Some((_, members)) = i.community_info(id) else { return };
+                let todo: Vec<PublicId> = { let mut mine = i.threads.mine.lock().unwrap(); let Some(t) = mine.get_mut(&(id, thread)) else { return }; later.into_iter().filter(|p| t.asked.insert(*p)).take(MAX_THREAD_LIVE).collect() };
+                for p in todo {
+                    let Some(m) = members.iter().find(|m| m.id == p).cloned() else { continue };
+                    let mut pkts = i.hello_packets(id, p);
+                    pkts.push(Packet::ThreadPresence { thread, open: true });
+                    let i2 = i.clone();
+                    tokio::spawn(async move { let _ = i2.push_many(id, &m, pkts).await; });
+                }
+            });
+        }
         for p in who {
             let Some(m) = members.iter().find(|m| m.id == p).cloned() else { continue };
             let i = self.clone();
@@ -426,9 +589,24 @@ impl Inner {
             self.emit(Event::Server(id));
             return;
         }
-        // Only people who have the thread open (and were let in) answer.
+        // Only people who have the thread open (and were let in) answer with a roster. Anyone else
+        // remembers who opened it and points them at the others it knows (so people who never
+        // wrote in a thread still find each other).
         let i_have_it = self.threads.mine.lock().unwrap().get(&(id, thread)).map_or(false, |t| t.admitted);
-        if !i_have_it { return; }
+        if !i_have_it {
+            let known: Vec<PublicId> = {
+                let mut live = self.threads.live.lock().unwrap();
+                let m = live.entry((id, thread)).or_default();
+                m.retain(|_, at| t.saturating_sub(*at) < LIVE_SECS);
+                let list: Vec<PublicId> = m.keys().copied().filter(|p| *p != from).take(MAX_THREAD_LIVE).collect();
+                if m.len() < MAX_THREAD_LIVE * 2 { m.insert(from, t); }
+                list
+            };
+            if known.is_empty() { return; }
+            let Some(member) = members.iter().find(|m| m.id == from).cloned() else { return };
+            let _ = self.push_to(id, &member, Packet::ThreadKnown { thread, open: known }).await;
+            return;
+        }
         let (full, list) = {
             let mut live = self.threads.live.lock().unwrap();
             let m = live.entry((id, thread)).or_default();
@@ -488,6 +666,101 @@ impl Inner {
             let i = self.clone();
             let mut pkts = self.hello_packets(id, p);
             pkts.push(Packet::ThreadPresence { thread, open: true });
+            tokio::spawn(async move { let _ = i.push_many(id, &m, pkts).await; });
+        }
+    }
+
+    /// A ping couldn't reach `to` over Tor: if the user allows it (Settings), offer to leave it as a
+    /// comment on their member file (they read it when they're back).
+    fn note_undelivered(&self, id: ServerId, to: &Member, msgs: Vec<ServerMsg>) {
+        if !self.st().ext7.get::<bool>(PING_COMMENTS).unwrap_or(false) { return; }
+        let Some(msg) = msgs.last().map(|m| m.id) else { return };
+        // Their identity inbox if they share it for pings (one file for all servers), else their
+        // member file in this server.
+        let inbox: Option<reaper_core::mailbox::Endpoint> = self.st().ext7.get::<HashMap<PublicId, reaper_core::mailbox::Endpoint>>(PING_INBOXES).unwrap_or_default().get(&to.id).cloned();
+        let (ep, is_inbox) = match inbox {
+            Some(e) => (e, true),
+            None => {
+                let ep = { let st = self.st(); st.ext5.mailboxes.get(&id).and_then(|v| v.iter().find(|l| l.member == to.id).map(|l| l.ep.clone())) };
+                let Some(ep) = ep else { return };
+                (ep, false)
+            }
+        };
+        let mine = self.store.read().unwrap().as_ref().map(|s| s.provider());
+        if mine.as_deref() != Some(ep.provider.as_str()) || (ep.provider != "gdrive" && !self.fast()) { return; }
+        let mut u = self.threads.undelivered.lock().unwrap();
+        if u.iter().any(|x| x.server == id && x.to == to.id && x.msg == msg) { return; }
+        u.push(Undelivered { server: id, to: to.id, name: to.name.clone(), msg, msgs, ep, inbox: is_inbox });
+        if u.len() > 50 { u.remove(0); }
+        drop(u);
+        self.emit(Event::Server(id));
+    }
+    /// Pings left as comments on my member file: take them (the sender's signature is checked when
+    /// they're merged) and remove the comments.
+    async fn read_ping_comments(self: &Arc<Self>, id: ServerId) {
+        let Some(store) = self.store.read().unwrap().clone() else { return };
+        let Some(key) = self.st().servers.iter().find(|s| s.file.id() == id && !s.left).map(|s| s.file.key) else { return };
+        let name = self.mailbox_name(&id);
+        let Ok(list) = store.comments(&name).await else { return };
+        let mut msgs = vec![];
+        for (cid, text) in list {
+            if let Some(Packet::Msgs(m)) = server::notice_packet(&key, &text) { msgs.extend(m.into_iter().take(10)); }
+            let _ = store.delete_comment(&name, &cid).await;
+        }
+        if !msgs.is_empty() { self.on_remote_msgs_pub(id, msgs); }
+    }
+
+    /// Google answered 404 for the host's file: the app has no access to it (any more). Stop using
+    /// it until the user picks the file again (the server's "Connect" button comes back).
+    fn lost_file_access(&self, id: ServerId, locator: &str) {
+        {
+            let mut st = self.st();
+            st.ext6.notice_ok.remove(&id);
+            let mut v: Vec<String> = st.ext7.get("picked_files").unwrap_or_default();
+            v.retain(|x| x != locator);
+            st.ext7.set("picked_files", &v);
+        }
+        self.save();
+        self.emit(Event::Server(id));
+    }
+
+    /// A member's identity inbox for pings (signed by them).
+    pub(crate) fn on_ping_inbox(&self, id: ServerId, from: PublicId, l: MailboxLink) {
+        if l.member != from || l.server != id || !l.verify() { return; }
+        let mut st = self.st();
+        let mut m: HashMap<PublicId, reaper_core::mailbox::Endpoint> = st.ext7.get(PING_INBOXES).unwrap_or_default();
+        if m.get(&from) == Some(&l.ep) { return; }
+        m.insert(from, l.ep);
+        if m.len() > 5000 { let k = *m.keys().next().unwrap(); m.remove(&k); }
+        st.ext7.set(PING_INBOXES, &m);
+        drop(st);
+        self.save();
+    }
+    /// A ping someone left as a comment on my identity inbox: open it (only I can) and take it in.
+    pub(crate) fn take_ping_comment(self: &Arc<Self>, text: &str) -> bool {
+        let Some((sid, sealed)) = server::ping_parse(text) else { return false };
+        let known = self.st().servers.iter().any(|s| s.file.id() == sid && !s.left);
+        if known {
+            let msgs = server::MailboxFile::open_sealed(&self.identity, &sid, &sealed);
+            if !msgs.is_empty() { self.on_remote_msgs_pub(sid, msgs.into_iter().take(10).collect()); }
+        }
+        true
+    }
+    /// Someone who doesn't have the thread open told me who does: say hello to the ones I haven't yet.
+    pub(crate) async fn on_thread_known(self: &Arc<Self>, id: ServerId, _from: PublicId, thread: [u8; 16], open: Vec<PublicId>) {
+        let me = self.identity.public();
+        let todo: Vec<PublicId> = {
+            let mut mine = self.threads.mine.lock().unwrap();
+            let Some(t) = mine.get_mut(&(id, thread)) else { return };
+            let live: HashSet<PublicId> = self.live_in(id, thread).into_iter().collect();
+            open.into_iter().take(MAX_THREAD_LIVE).filter(|p| *p != me && !live.contains(p) && t.asked.insert(*p)).collect()
+        };
+        let Some((_, members)) = self.community_info(id) else { return };
+        for p in todo {
+            let Some(m) = members.iter().find(|m| m.id == p).cloned() else { continue };
+            let mut pkts = self.hello_packets(id, p);
+            pkts.push(Packet::ThreadPresence { thread, open: true });
+            let i = self.clone();
             tokio::spawn(async move { let _ = i.push_many(id, &m, pkts).await; });
         }
     }
@@ -565,7 +838,21 @@ impl Inner {
         };
         if !ok { return; }
         let tid = m.id;
-        self.on_remote_msgs_pub(id, vec![m]);
+        self.on_remote_msgs_pub(id, vec![m.clone()]);
+        // Someone with no cloud started it. If I may comment on the host's file and the host's file
+        // doesn't list it (yet), leave it there as a comment so the host takes it in. A short random
+        // wait first: other members may be doing the same, and the host may already have it.
+        let can_note = { let st = self.st(); st.ext6.notice_ok.contains(&id) || st.ext6.drive_notices.unwrap_or(false) };
+        let owner = self.owner_of(&id);
+        if can_note && self.store.read().unwrap().is_some() && owner != Some(self.identity.public()) && self.threads.vouched.lock().unwrap().insert(tid) {
+            let i = self.clone();
+            tokio::spawn(async move {
+                let wait = if i.fast() { 1 } else { 20 + rand::random::<u64>() % 40 };
+                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+                if i.threads.listed.lock().unwrap().get(&id).map_or(false, |l| l.contains(&tid)) { return; }
+                if i.post_thread_notice(id, &m).await { tracing::info!("left a thread from someone with no cloud on the host's file"); }
+            });
+        }
         // Only members who keep a cloud file list it there.
         if self.store.read().unwrap().is_none() || !self.st().ext5.share() { return; }
         {
@@ -592,28 +879,54 @@ impl Inner {
             ticket.zip(ep).zip(key).map(|((t, e), k)| (t, link, e, k))
         };
         let Some((ticket, link, ep, key)) = target else { return false };
+        // The emptiest of the host's comment boards I can use (else the bulletin itself).
+        let ep = self.pick_board(id).await.unwrap_or(ep);
+        // One at a time per server (the grant and the tick can both get here).
+        if !self.threads.noting.lock().unwrap().insert(id) { return false; }
+        struct Done<'a>(&'a Inner, ServerId);
+        impl Drop for Done<'_> { fn drop(&mut self) { self.0.threads.noting.lock().unwrap().remove(&self.1); } }
+        let _done = Done(self, id);
+        // Already said (with the same member-file link): don't comment again on every start.
+        let stamp: u8 = if link.is_some() { 2 } else { 1 };
+        if self.st().ext7.get::<u8>(&noted_key(&id)).map_or(false, |s| s >= stamp) { return true; }
         // How to reach me over Tor (my signed member entry) + my member file, for everyone who reads it.
         match store.comment_on(&ep, &server::notice_text(&key, &Packet::Joined { ticket, link })).await {
-            Ok(()) => true,
-            Err(e) => { tracing::info!("bulletin notice: {e} (handing it to members instead)"); false }
+            Ok(()) => { self.st().ext7.set(&noted_key(&id), &stamp); self.save(); self.threads.note_fail.lock().unwrap().remove(&id); true }
+            Err(e) => {
+                {
+                    let mut f = self.threads.note_fail.lock().unwrap();
+                    let n = f.get(&id).map_or(0, |x| x.1) + 1;
+                    let wait = (300u64 << (n - 1).min(6)).min(6 * 3600);
+                    f.insert(id, (now() + if self.fast() { 1 } else { wait }, n));
+                }
+                tracing::warn!("\"I joined\" comment on the host's file: {e} (handing it to members instead)");
+                // 404: Google says this app can't see the host's file (the pick didn't grant access,
+                // or it was taken back): forget it, so the server shows the "Connect" button again.
+                if e.to_string().contains("HTTP 404") { self.lost_file_access(id, &ep.locator); }
+                false }
         }
     }
     /// A new thread itself as a comment on the host's bulletin (sealed with the server key, signed
     /// by me as every message is). False if it's too long for a comment or didn't go through.
+    pub(crate) async fn post_thread_notice_pub(self: &Arc<Self>, id: ServerId, m: &ServerMsg) -> bool { self.post_thread_notice(id, m).await }
     async fn post_thread_notice(self: &Arc<Self>, id: ServerId, m: &ServerMsg) -> bool {
         let Some(store) = self.store.read().unwrap().clone() else { return false };
         let target = { let st = self.st(); st.ext.server_keys.get(&id).and_then(|k| k.bulletin.as_ref().map(|b| b.0.clone())).zip(st.servers.iter().find(|s| s.file.id() == id).map(|s| s.file.key)) };
         let Some((ep, key)) = target else { return false };
+        let ep = self.pick_board(id).await.unwrap_or(ep);
         let text = server::notice_text(&key, &Packet::RelayThread(m.clone()));
-        if text.len() > NOTICE_MAX { return false; }
-        match store.comment_on(&ep, &text).await { Ok(()) => true, Err(e) => { tracing::info!("thread notice: {e}"); false } }
+        if text.len() > NOTICE_MAX { tracing::warn!("new thread too long for a comment on the host's file ({} characters): it goes in my member file instead", text.len()); return false; }
+        match store.comment_on(&ep, &text).await { Ok(()) => true, Err(e) => { tracing::warn!("new thread as a comment on the host's file: {e}"); false } }
     }
     /// Server connections (all servers together) are at the overall maximum (30). Only then do
     /// friend connections give way.
+    /// Server connections at once while I'm looking at a channel: 30, plus room for the people in
+    /// my call (up to 5) while I'm in one, so looking at another thread doesn't cut the call short.
+    pub(crate) fn fanout_limit(&self) -> usize { FANOUT_VIEWING + if self.voice_in_channel() { server::MAX_VOICE } else { 0 } }
     pub(crate) fn servers_busy(&self) -> bool {
         let hs: usize = self.threads.host_sync.lock().unwrap().values().sum();
         let fo: usize = self.threads.fanout_live.lock().unwrap().values().sum();
-        hs + fo >= FANOUT_VIEWING
+        hs + fo >= self.fanout_limit()
     }
     /// A friend I'm already connected to (as a friend): server traffic to them doesn't count
     /// against the server connection limit.
@@ -688,16 +1001,80 @@ impl Inner {
             let (i, m2) = (self.clone(), m.clone());
             tokio::spawn(async move { let _ = i.push_to(id, &mm, Packet::Msgs(vec![m2])).await; });
         }
-        // Pinged people get the thread starter too, so they can open it.
+        self.ping_people(id, &m, pinged, thread, private);
+    }
+    /// Pings: straight to each pinged person over Tor first (with the thread's starter, so they can
+    /// open it). If that fails: my member file (if I keep one), and the offer to leave it as a
+    /// comment on their identity inbox (or member file). Any server, any channel.
+    pub(crate) fn ping_people(self: &Arc<Self>, id: ServerId, m: &ServerMsg, pinged: Vec<Member>, thread: Option<[u8; 16]>, private: bool) {
         let mut with_ctx = vec![m.clone()];
         if let Some(t) = thread { if t != m.id { if let Some(s) = self.thread_msgs(id, t).into_iter().find(|x| x.id == t) { with_ctx.insert(0, s); } } }
         for p in pinged {
             let (i, msgs) = (self.clone(), with_ctx.clone());
             tokio::spawn(async move {
-                // (A ping in a locked thread never goes to a cloud mailbox.)
-                if !i.push_to(id, &p, Packet::Msgs(msgs.clone())).await && !private { i.leave_in_mailbox(id, p.id, &msgs).await; }
+                // (A ping in a locked thread never goes to the cloud.)
+                if !i.push_to(id, &p, Packet::Msgs(msgs.clone())).await {
+                    // Kept and sent again over P2P until they're reachable: the cloud ways below
+                    // need a member file / comments, which not every cloud (or nobody) has.
+                    i.keep_ping_for_retry(id, p.id, &msgs);
+                    if !private { i.leave_in_mailbox(id, p.id, &msgs).await; i.note_undelivered(id, &p, msgs); }
+                }
             });
         }
+    }
+    /// A ping that didn't get through over Tor: saved, retried over P2P (see `retry_pings`).
+    fn keep_ping_for_retry(&self, id: ServerId, to: PublicId, msgs: &[ServerMsg]) {
+        let Some(last) = msgs.last().map(|m| m.id) else { return };
+        {
+            let mut st = self.st();
+            let mut q: Vec<PingP2p> = st.ext7.get(PING_P2P).unwrap_or_default();
+            if q.iter().any(|x| x.server == id && x.to == to && x.msgs.last().map(|m| m.id) == Some(last)) { return; }
+            q.push(PingP2p { server: id, to, msgs: msgs.to_vec(), added: now() });
+            if q.len() > PING_P2P_KEEP { let n = q.len() - PING_P2P_KEEP; q.drain(..n); }
+            st.ext7.set(PING_P2P, &q);
+        }
+        self.save();
+    }
+    /// Pings still waiting: try each again over P2P (a couple of minutes apart), for up to a week.
+    /// Delivered ones are dropped (and the "leave it as a comment" offer with them).
+    async fn retry_pings(self: &Arc<Self>, t: u64) {
+        {
+            let mut at = self.threads.ping_retry_at.lock().unwrap();
+            if t.saturating_sub(*at) < if self.fast() { 1 } else { PING_RETRY_SECS } { return; }
+            *at = t;
+        }
+        let q: Vec<PingP2p> = self.st().ext7.get(PING_P2P).unwrap_or_default();
+        if q.is_empty() { return; }
+        let mut done: Vec<(ServerId, PublicId, [u8; 16])> = vec![];
+        for p in &q {
+            let last = p.msgs.last().map(|m| m.id).unwrap_or_default();
+            let member = { let st = self.st(); st.servers.iter().find(|s| s.file.id() == p.server && !s.left).and_then(|s| s.file.members().into_iter().find(|m| m.id == p.to)) };
+            let Some(member) = member else { done.push((p.server, p.to, last)); continue }; // left the server
+            if t.saturating_sub(p.added) > PING_P2P_DAYS * 86_400 { done.push((p.server, p.to, last)); continue; }
+            if self.push_to(p.server, &member, Packet::Msgs(p.msgs.clone())).await {
+                done.push((p.server, p.to, last));
+                self.threads.undelivered.lock().unwrap().retain(|u| !(u.server == p.server && u.to == p.to && u.msg == last));
+            }
+        }
+        if done.is_empty() { return; }
+        {
+            let mut st = self.st();
+            let mut q: Vec<PingP2p> = st.ext7.get(PING_P2P).unwrap_or_default();
+            q.retain(|x| !done.iter().any(|(s, to, m)| x.server == *s && x.to == *to && x.msgs.last().map(|m| m.id) == Some(*m)));
+            st.ext7.set(PING_P2P, &q);
+        }
+        self.save();
+    }
+    /// A post in a normal (not community) server: anyone it pings is reached right away.
+    pub(crate) fn ping_in_normal_server(self: &Arc<Self>, id: ServerId, m: &ServerMsg) {
+        let me = self.identity.public();
+        let (members, private, thread) = {
+            let st = self.st();
+            let Some(s) = st.servers.iter().find(|s| s.file.id() == id) else { return };
+            (s.file.members(), s.file.p2p_only(m), s.file.thread_of(&m.channel).map(|t| t.id))
+        };
+        let pinged: Vec<Member> = members.into_iter().filter(|x| x.id != me && !x.onion.is_empty() && crate::node::mentions_name_only(&m.body, &x.name)).take(20).collect();
+        if !pinged.is_empty() { self.ping_people(id, m, pinged, thread, private); }
     }
 
     /// Last resort for an announcement the cloud couldn't take: push it to every member over P2P,
@@ -725,7 +1102,7 @@ impl Inner {
         while !queue.is_empty() || !running.is_empty() {
             if self.stopping() { return; }
             let viewing = match (*self.threads.viewing.lock().unwrap(), ch) { (Some((s, c)), Some(want)) => s == id && c == want, (Some((s, _)), None) => s == id, _ => false };
-            let limit = if viewing { FANOUT_VIEWING } else { FANOUT_AWAY };
+            let limit = if viewing { self.fanout_limit() } else { FANOUT_AWAY };
             self.threads.fanout_live.lock().unwrap().insert(id, running.len());
             // Friends I'm already connected to don't take a slot.
             if let Some(pos) = queue.iter().position(|m| !self.counts_against_limit(&m.id)) {
@@ -820,8 +1197,13 @@ impl Inner {
         };
         let name = self.mailbox_name(&id);
         store.put(&name, &data).await?;
+        // Google Drive: anyone with the link may comment (pings left for me while I was away).
+        // Files shared read-only before are upgraded once.
+        let cmt_key = format!("mbx_cmt:{}", hex16(&id));
+        if have_ep && self.st().ext7.get::<bool>(&cmt_key).is_none() && store.share_commentable(&name).await.is_ok() { self.st().ext7.set(&cmt_key, &true); }
         if !have_ep {
-            let ep = store.share(&name).await?;
+            let ep = store.share_commentable(&name).await?;
+            self.st().ext7.set(&cmt_key, &true);
             self.st().ext5.my_mailbox.entry(id).or_insert((None, vec![])).0 = Some(ep.clone());
             self.save();
             // Known to me (so it's passed on in my hellos and my member file). Moderators also give
@@ -899,11 +1281,14 @@ impl Inner {
         let tickets: Vec<server::MemberTicket> = ranked.into_iter().cloned().collect();
         let mut mailboxes = st.ext5.mailboxes.get(&id).cloned().unwrap_or_default();
         mailboxes.retain(|l| listed.contains(&l.member));
-        BulletinExtra { tickets, msgs, mailboxes, layout: s.file.layout.clone(), images: vec![], pics: vec![], deletes: vec![], cards: vec![] }
+        let boards = st.ext7.get::<Vec<(String, reaper_core::mailbox::Endpoint)>>(&format!("boards:{}", hex16(&id))).unwrap_or_default().into_iter().map(|b| b.1).collect();
+        BulletinExtra { tickets, msgs, mailboxes, layout: s.file.layout.clone(), images: vec![], pics: vec![], deletes: vec![], cards: vec![], repos: vec![], boards }
     }
 
     /// Member: apply a community bulletin's extras, and read the members' mailboxes (when it changed).
     pub(crate) async fn apply_bulletin_extra(self: &Arc<Self>, id: ServerId, at: u64, extra: BulletinExtra) {
+        // Where to leave notices (Google Drive): the host's comment boards.
+        self.set_known_boards(id, extra.boards.clone());
         if !extra.tickets.is_empty() {
             let changed = { let mut st = self.st(); st.servers.iter_mut().find(|s| s.file.id() == id).map_or(false, |s| s.file.merge_tickets(extra.tickets)) };
             if changed { self.save(); self.emit(Event::Server(id)); }
@@ -916,6 +1301,7 @@ impl Inner {
         // The bulletin is the host's own copy of the announcement channels: host messages there that
         // it no longer has were deleted (before deletions were recorded). Only ones older than the
         // bulletin, so a post that just came over P2P isn't dropped by an older bulletin.
+        self.threads.listed.lock().unwrap().insert(id, extra.msgs.iter().map(|m| m.id).collect());
         {
             let listed: HashSet<[u8; 16]> = extra.msgs.iter().map(|m| m.id).collect();
             let removed = {
@@ -933,54 +1319,98 @@ impl Inner {
         if !extra.msgs.is_empty() { self.on_host_msgs(id, extra.msgs); }
         if !extra.images.is_empty() { self.take_bulletin_images(id, extra.images); }
         for l in extra.mailboxes { self.add_mailbox_link(id, l); }
+        for (ch, refs) in extra.repos { self.repo_refs_from_bulletin(id, ch, refs); }
         let first = { let mut a = self.threads.applied.lock().unwrap(); let prev = a.insert(id, at); prev != Some(at) };
         if first { self.read_mailboxes(id).await; }
     }
-    /// Owner: take the notices members left on my bulletin (their member-file links), then delete
-    /// them (that also stops showing their Google names on it).
+    /// Owner: each member's kept "I joined" comment: member -> (file name, comment id). (Older
+    /// versions kept only the comment id, always on the bulletin.)
+    fn kept_joins(&self, id: &ServerId) -> HashMap<PublicId, (String, String)> {
+        let k: Option<HashMap<PublicId, (String, String)>> = self.st().ext7.get(&format!("notice_kept:{}", hex16(id)));
+        k.unwrap_or_else(|| {
+            let old: HashMap<PublicId, String> = self.st().ext7.get(&format!("notice_ids:{}", hex16(id))).unwrap_or_default();
+            let b = self.bulletin_name(id);
+            old.into_iter().map(|(m, c)| (m, (b.clone(), c))).collect()
+        })
+    }
+    fn set_kept_joins(&self, id: &ServerId, kept: &HashMap<PublicId, (String, String)>) {
+        let mut st = self.st();
+        st.ext7.set(&format!("notice_kept:{}", hex16(id)), kept);
+        st.ext7.kv.remove(&format!("notice_ids:{}", hex16(id)));
+    }
+    /// Owner: take the notices members left on my bulletin and my comment boards (their member-file
+    /// links, new threads), then delete them, except each member's newest "I joined" (kept: members
+    /// read it too). A board crowded with kept notices: more boards.
     async fn read_notices(self: &Arc<Self>, id: ServerId) {
         let Some(store) = self.store.read().unwrap().clone() else { return };
         let Some(key) = self.st().servers.iter().find(|s| s.file.id() == id).map(|s| s.file.key) else { return };
         let Some(ep) = self.st().ext.server_keys.get(&id).and_then(|k| k.bulletin.as_ref().map(|b| b.0.clone())) else { return };
-        let name = self.bulletin_name(&id);
-        let since_key = format!("notice_since:{}", hex16(&id));
-        let since: Option<String> = self.st().ext7.get(&since_key);
-        let Ok(list) = store.comments_on(&ep, since.as_deref()).await else { return };
-        let ids_key = format!("notice_ids:{}", hex16(&id));
-        let mut kept: HashMap<PublicId, String> = self.st().ext7.get(&ids_key).unwrap_or_default();
+        let bulletin = self.bulletin_name(&id);
+        let mut sources = vec![(bulletin.clone(), ep)];
+        sources.extend(self.host_boards(&id));
+        let mut kept = self.kept_joins(&id);
         let mut who = vec![];
         let mut threads = vec![];
-        let mut newest = since.clone();
-        for (cid, text, modified) in list {
-            if newest.as_deref().map_or(true, |n| modified.as_str() > n) { newest = Some(modified.clone()); }
-            let banned = |m: &PublicId| self.st().servers.iter().any(|s| s.file.id() == id && s.file.is_banned(m));
-            match server::notice_packet(&key, &text) {
-                // "I joined": kept on the file (members read it too), one per member.
-                Some(Packet::Joined { ticket, link }) if ticket.server == id && ticket.verify().is_ok() => {
-                    let m = ticket.member.id;
-                    if banned(&m) || ticket.left { let _ = store.delete_comment(&name, &cid).await; kept.remove(&m); continue; }
-                    { let mut st = self.st(); if let Some(s) = st.servers.iter_mut().find(|s| s.file.id() == id) { s.file.merge_tickets(vec![ticket]); } }
-                    if let Some(l) = link.filter(|l| l.member == m && l.server == id && l.verify()) { self.add_mailbox_link(id, l); }
-                    who.push(m);
-                    if let Some(old) = kept.insert(m, cid.clone()) { if old != cid { let _ = store.delete_comment(&name, &old).await; } }
+        for (name, ep) in &sources {
+            // (The bulletin keeps its old keys; each board has its own.)
+            let tag = if *name == bulletin { hex16(&id) } else { format!("{}:{name}", hex16(&id)) };
+            let since_key = format!("notice_since:{tag}");
+            let since: Option<String> = self.st().ext7.get(&since_key);
+            // Ask from 10 minutes before the newest one seen (Drive's times and ours can disagree a
+            // little; a comment must never be skipped), and skip the ones already handled.
+            let ask = since.as_deref().map(back_10_min);
+            let list = match store.comments_on(ep, ask.as_deref()).await {
+                Ok(l) => l,
+                Err(e) => { tracing::warn!("reading comments on my server file: {e}"); continue; }
+            };
+            let done_key = format!("notice_done:{tag}");
+            let mut done: Vec<String> = self.st().ext7.get(&done_key).unwrap_or_default();
+            let mut newest = since.clone();
+            for (cid, text, modified) in list {
+                if newest.as_deref().map_or(true, |n| modified.as_str() > n) { newest = Some(modified.clone()); }
+                if done.contains(&cid) || kept.values().any(|k| k.1 == cid) { continue; }
+                done.push(cid.clone());
+                let banned = |m: &PublicId| self.st().servers.iter().any(|s| s.file.id() == id && s.file.is_banned(m));
+                match server::notice_packet(&key, &text) {
+                    // "I joined": kept on the file (members read it too), one per member.
+                    Some(Packet::Joined { ticket, link }) if ticket.server == id && ticket.verify().is_ok() => {
+                        let m = ticket.member.id;
+                        if banned(&m) || ticket.left { let _ = store.delete_comment(name, &cid).await; kept.remove(&m); continue; }
+                        { let mut st = self.st(); if let Some(s) = st.servers.iter_mut().find(|s| s.file.id() == id) { s.file.merge_tickets(vec![ticket]); } }
+                        if let Some(l) = link.filter(|l| l.member == m && l.server == id && l.verify()) { self.add_mailbox_link(id, l); }
+                        who.push(m);
+                        if let Some((oname, old)) = kept.insert(m, (name.clone(), cid.clone())) { if old != cid { let _ = store.delete_comment(&oname, &old).await; } }
+                    }
+                    // Older apps' "here's my member file".
+                    _ if MailboxLink::from_notice(&key, &id, &text).is_some() => {
+                        let l = MailboxLink::from_notice(&key, &id, &text).unwrap();
+                        if !banned(&l.member) { who.push(l.member); self.add_mailbox_link(id, l); }
+                        let _ = store.delete_comment(name, &cid).await;
+                    }
+                    // A new thread itself (its author's signature is checked when it's merged).
+                    Some(Packet::RelayThread(m)) => {
+                        // (A thread, or an anarchy server's "new channel" post.)
+                        let ok = self.st().servers.iter().find(|s| s.file.id() == id).map_or(false, |s| (s.file.is_anarchy() && m.channel == server::anarchy_channels_channel(&id)) || (s.file.channels().iter().any(|c| c.id == m.channel && server::is_thread_channel(&c.name)) && server::thread_lock(&m.body) != server::ThreadLock::Friends));
+                        if ok { tracing::warn!("server file comment: new thread from {} — adding it", m.author_name); threads.push(m); }
+                        else { tracing::warn!("server file comment: a thread from {} for a channel that isn't a thread channel (skipped)", m.author_name); }
+                        let _ = store.delete_comment(name, &cid).await;
+                    }
+                    _ => { tracing::warn!("server file comment that isn't for this server's key (removed)"); let _ = store.delete_comment(name, &cid).await; }
                 }
-                // Older apps' "here's my member file".
-                _ if MailboxLink::from_notice(&key, &id, &text).is_some() => {
-                    let l = MailboxLink::from_notice(&key, &id, &text).unwrap();
-                    if !banned(&l.member) { who.push(l.member); self.add_mailbox_link(id, l); }
-                    let _ = store.delete_comment(&name, &cid).await;
-                }
-                // A new thread itself (its author's signature is checked when it's merged).
-                Some(Packet::RelayThread(m)) => {
-                    let ok = self.st().servers.iter().find(|s| s.file.id() == id).map_or(false, |s| s.file.channels().iter().any(|c| c.id == m.channel && server::is_thread_channel(&c.name)) && server::thread_lock(&m.body) != server::ThreadLock::Friends);
-                    if ok { threads.push(m); }
-                    let _ = store.delete_comment(&name, &cid).await;
-                }
-                _ => { let _ = store.delete_comment(&name, &cid).await; }
             }
+            if done.len() > 500 { let n = done.len() - 500; done.drain(..n); }
+            { let mut st = self.st(); st.ext7.set(&done_key, &done); if let Some(n) = &newest { st.ext7.set(&since_key, n); } }
         }
-        { let mut st = self.st(); st.ext7.set(&ids_key, &kept); if let Some(n) = &newest { st.ext7.set(&since_key, n); } }
+        self.set_kept_joins(&id, &kept);
         self.save();
+        // A board crowded with kept notices: more boards (members spread over them).
+        let crowded = {
+            let mut per: HashMap<&str, usize> = HashMap::new();
+            for (f, _) in kept.values() { if *f != bulletin { *per.entry(f.as_str()).or_default() += 1; } }
+            let at = if self.fast() { 2 } else { crate::boards::GROW_AT }; // (tests: crowded sooner)
+            per.values().any(|n| *n >= at)
+        };
+        if crowded { let i = self.clone(); tokio::spawn(async move { i.grow_boards(id).await; }); }
         if !who.is_empty() { self.emit(Event::Server(id)); }
         if !threads.is_empty() { self.on_remote_msgs_pub(id, threads); }
         // Read exactly the files I was pointed at (new members), then the bulletin carries it all.
@@ -991,9 +1421,8 @@ impl Inner {
     /// Host: remove a member's "I joined" comment (banned).
     pub(crate) async fn drop_join_comment(self: &Arc<Self>, id: ServerId, who: PublicId) {
         let Some(store) = self.store.read().unwrap().clone() else { return };
-        let ids_key = format!("notice_ids:{}", hex16(&id));
-        let cid = { let mut st = self.st(); let mut kept: HashMap<PublicId, String> = st.ext7.get(&ids_key).unwrap_or_default(); let c = kept.remove(&who); st.ext7.set(&ids_key, &kept); c };
-        if let Some(cid) = cid { let _ = store.delete_comment(&self.bulletin_name(&id), &cid).await; self.save(); }
+        let gone = { let mut kept = self.kept_joins(&id); let c = kept.remove(&who); self.set_kept_joins(&id, &kept); c };
+        if let Some((name, cid)) = gone { let _ = store.delete_comment(&name, &cid).await; self.save(); }
     }
     /// Members who gave the app access to the host's file: read its comments too (only new ones),
     /// so newcomers (and their Tor address) and new threads are found even while the host is away.
@@ -1002,30 +1431,41 @@ impl Inner {
         let me = self.identity.public();
         let target = {
             let st = self.st();
-            let Some(s) = st.servers.iter().find(|s| s.file.id() == id && !s.left && s.file.is_community() && s.file.meta.owner != me) else { return };
+            let Some(s) = st.servers.iter().find(|s| s.file.id() == id && !s.left && s.file.meta.owner != me) else { return };
             let ep = st.ext.server_keys.get(&id).and_then(|k| k.bulletin.as_ref().map(|b| b.0.clone()));
             ep.map(|e| (e, s.file.key))
         };
         let Some((ep, key)) = target else { return };
-        let since_key = format!("notice_since:{}", hex16(&id));
-        let since: Option<String> = self.st().ext7.get(&since_key);
-        let Ok(list) = store.comments_on(&ep, since.as_deref()).await else { return };
-        let mut newest = since.clone();
+        // The bulletin (its old key), and the host's comment boards I can use.
+        let mut sources = vec![(format!("notice_since:{}", hex16(&id)), ep)];
+        sources.extend(self.usable_boards(&id).into_iter().map(|b| (format!("notice_since:{}:{}", hex16(&id), hex16(blake3::hash(b.locator.as_bytes()).as_bytes())), b)));
         let (mut tickets, mut links, mut threads) = (vec![], vec![], vec![]);
-        for (_, text, modified) in list {
-            if newest.as_deref().map_or(true, |n| modified.as_str() > n) { newest = Some(modified); }
-            match server::notice_packet(&key, &text) {
-                Some(Packet::Joined { ticket, link }) if ticket.server == id && ticket.verify().is_ok() && !ticket.left => {
-                    if let Some(l) = link.filter(|l| l.member == ticket.member.id && l.server == id && l.verify()) { links.push(l); }
-                    tickets.push(ticket);
+        let mut seen: Vec<(String, String)> = vec![];
+        for (since_key, ep) in sources {
+            let since: Option<String> = self.st().ext7.get(&since_key);
+            // (From 10 minutes before the newest seen: merging the same thing twice is harmless.)
+            let ask = since.as_deref().map(back_10_min);
+            let list = match store.comments_on(&ep, ask.as_deref()).await {
+                Ok(l) => l,
+                Err(e) => { if e.to_string().contains("HTTP 404") { self.lost_file_access(id, &ep.locator); } continue; }
+            };
+            let mut newest = since.clone();
+            for (_, text, modified) in list {
+                if newest.as_deref().map_or(true, |n| modified.as_str() > n) { newest = Some(modified); }
+                match server::notice_packet(&key, &text) {
+                    Some(Packet::Joined { ticket, link }) if ticket.server == id && ticket.verify().is_ok() && !ticket.left => {
+                        if let Some(l) = link.filter(|l| l.member == ticket.member.id && l.server == id && l.verify()) { links.push(l); }
+                        tickets.push(ticket);
+                    }
+                    Some(Packet::RelayThread(m)) => threads.push(m),
+                    _ => {}
                 }
-                Some(Packet::RelayThread(m)) => threads.push(m),
-                _ => {}
             }
+            if let Some(n) = newest { seen.push((since_key, n)); }
         }
         let changed = {
             let mut st = self.st();
-            if let Some(n) = &newest { st.ext7.set(&since_key, n); }
+            for (k, n) in &seen { st.ext7.set(k, n); }
             let Some(s) = st.servers.iter_mut().find(|s| s.file.id() == id) else { return };
             tickets.retain(|t| !s.file.is_banned(&t.member.id));
             !tickets.is_empty() && s.file.merge_tickets(tickets)
@@ -1034,7 +1474,7 @@ impl Inner {
         self.save();
         if changed { self.emit(Event::Server(id)); }
         if !threads.is_empty() {
-            let ok: Vec<ServerMsg> = { let st = self.st(); let Some(s) = st.servers.iter().find(|s| s.file.id() == id) else { return }; threads.into_iter().filter(|m| s.file.channels().iter().any(|c| c.id == m.channel && server::is_thread_channel(&c.name)) && server::thread_lock(&m.body) != server::ThreadLock::Friends).collect() };
+            let ok: Vec<ServerMsg> = { let st = self.st(); let Some(s) = st.servers.iter().find(|s| s.file.id() == id) else { return }; threads.into_iter().filter(|m| (s.file.is_anarchy() && m.channel == server::anarchy_channels_channel(&id)) || (s.file.channels().iter().any(|c| c.id == m.channel && server::is_thread_channel(&c.name)) && server::thread_lock(&m.body) != server::ThreadLock::Friends)).collect() };
             if !ok.is_empty() { self.on_remote_msgs_pub(id, ok); }
         }
     }
@@ -1073,6 +1513,7 @@ impl Inner {
     /// (owner) refresh the bulletin when the community changed.
     pub(crate) async fn community_tick(self: &Arc<Self>) {
         let t = now();
+        { let i = self.clone(); tokio::spawn(async move { i.retry_pings(t).await; }); }
         let due: Vec<(ServerId, [u8; 16])> = self.threads.mine.lock().unwrap().iter().filter(|(_, v)| t.saturating_sub(v.last_presence) >= PRESENCE_SECS).map(|(k, _)| *k).collect();
         for (id, th) in due { self.announce_thread(id, th, true).await; }
         for m in self.threads.live.lock().unwrap().values_mut() { m.retain(|_, at| t.saturating_sub(*at) < LIVE_SECS); }
@@ -1101,7 +1542,7 @@ impl Inner {
         // members who aren't up to date.
         for id in &owned {
             let viewing = self.threads.viewing.lock().unwrap().map_or(false, |v| v.0 == *id);
-            let limit = if viewing { FANOUT_VIEWING } else { FANOUT_AWAY };
+            let limit = if viewing { self.fanout_limit() } else { FANOUT_AWAY };
             let running = self.threads.host_sync.lock().unwrap().get(id).copied().unwrap_or(0);
             let (free, counted): (Vec<PublicId>, Vec<PublicId>) = self.members_needing_sync(*id).into_iter().partition(|w| !self.counts_against_limit(w));
             // Friends I'm already connected to: synced without taking a slot.
@@ -1168,14 +1609,29 @@ impl Inner {
         }
         // Owner: notices left on my bulletins (read with the member files).
         let every_note = if self.fast() { 1 } else { NOTICES_EVERY_SECS };
-        let notices_due: Vec<ServerId> = { let fr = self.threads.notices_read.lock().unwrap(); owned.iter().copied().filter(|id| fr.get(id).map_or(true, |at| t.saturating_sub(*at) >= every_note)).collect() };
+        // (Every server I own with a bulletin, not only communities: members of normal servers comment too.)
+        let owned_all: Vec<ServerId> = { let st = self.st(); st.servers.iter().filter(|s| !s.left && s.file.meta.owner == me && st.ext.server_keys.get(&s.file.id()).map_or(false, |k| k.bulletin.is_some())).map(|s| s.file.id()).collect() };
+        let notices_due: Vec<ServerId> = { let fr = self.threads.notices_read.lock().unwrap(); owned_all.iter().copied().filter(|id| fr.get(id).map_or(true, |at| t.saturating_sub(*at) >= every_note)).collect() };
         for id in notices_due { self.threads.notices_read.lock().unwrap().insert(id, t); let i = self.clone(); tokio::spawn(async move { i.read_notices(id).await; }); }
+        // Pings people left as comments on my member files.
+        let every_cmt = if self.fast() { 1 } else { ping_check_secs(self.st().servers.iter().filter(|s| !s.left).count()) };
+        let mine_files: Vec<ServerId> = { let st = self.st(); st.ext5.my_mailbox.iter().filter(|(_, v)| v.0.as_ref().map_or(false, |e| e.provider == "gdrive" || self.fast())).map(|(k, _)| *k).collect() };
+        let due_cmt: Vec<ServerId> = { let mut r = self.threads.cmt_read.lock().unwrap(); mine_files.into_iter().filter(|id| { let ok = r.get(id).map_or(true, |at| t.saturating_sub(*at) >= every_cmt); if ok { r.insert(*id, t); } ok }).collect() };
+        for id in due_cmt { let i = self.clone(); tokio::spawn(async move { i.read_ping_comments(id).await; }); }
         // Members with access to the host's file: newcomers and threads from its comments.
         let granted: Vec<ServerId> = {
             let st = self.st();
             let all = st.ext6.drive_notices.unwrap_or(false);
-            st.servers.iter().filter(|s| !s.left && s.file.is_community() && s.file.meta.owner != me && (all || st.ext6.notice_ok.contains(&s.file.id()))).map(|s| s.file.id()).collect()
+            st.servers.iter().filter(|s| !s.left && s.file.meta.owner != me && (all || st.ext6.notice_ok.contains(&s.file.id()))).map(|s| s.file.id()).collect()
         };
+        // Any server whose host's file I may comment on: say "I joined" once (communities also do it
+        // when their member file goes up; this covers normal servers and members who never post).
+        for id in granted.iter().copied() {
+            if self.st().ext7.get::<u8>(&noted_key(&id)).is_some() || self.threads.noting.lock().unwrap().contains(&id) { continue; }
+            if self.threads.note_fail.lock().unwrap().get(&id).map_or(false, |(after, _)| t < *after) { continue; }
+            let i = self.clone();
+            tokio::spawn(async move { i.post_notice(id).await; });
+        }
         let due: Vec<ServerId> = { let mut fr = self.threads.notices_read.lock().unwrap(); granted.into_iter().filter(|id| { let ok = fr.get(id).map_or(true, |at| t.saturating_sub(*at) >= every_note); if ok { fr.insert(*id, t); } ok }).collect() };
         for id in due { let i = self.clone(); tokio::spawn(async move { i.read_host_comments(id).await; }); }
         for id in owned {

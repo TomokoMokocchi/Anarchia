@@ -57,7 +57,7 @@ impl TorTransport {
     pub async fn start(data_dir: &Path) -> Result<(Arc<Self>, mpsc::Receiver<BoxIo>), TorError> {
         let state = data_dir.join("tor").join("state");
         let cache = data_dir.join("tor").join("cache");
-        for d in [data_dir.join("tor"), state.clone(), cache.clone()] { private_dir(&d)?; }
+        for d in [data_dir.join("tor"), state.clone(), cache.clone()] { private_dir(&d, true)?; }
         let cfg = TorClientConfigBuilder::from_directories(state, cache).build().map_err(|e| TorError::Service(e.to_string()))?;
         let client = TorClient::create_bootstrapped(cfg).await?; // already an Arc
 
@@ -78,7 +78,8 @@ impl TorTransport {
     pub async fn client_only(data_dir: &Path) -> Result<Arc<Client>, TorError> {
         let state = data_dir.join("state");
         let cache = data_dir.join("cache");
-        for d in [data_dir.to_path_buf(), state.clone(), cache.clone()] { private_dir(&d)?; }
+        private_dir(data_dir, false)?;
+        for d in [state.clone(), cache.clone()] { private_dir(&d, true)?; }
         let cfg = TorClientConfigBuilder::from_directories(state, cache).build().map_err(|e| TorError::Service(e.to_string()))?;
         Ok(TorClient::create_bootstrapped(cfg).await?)
     }
@@ -115,12 +116,25 @@ impl Transport for TorTransport {
 }
 
 /// arti refuses to use key/state folders that other users can read (fs-mistrust), so make them 0700.
-fn private_dir(d: &Path) -> Result<(), TorError> {
+fn private_dir(d: &Path, deep: bool) -> Result<(), TorError> {
+    let _ = deep;
     std::fs::create_dir_all(d).map_err(|e| TorError::Service(format!("{}: {e}", d.display())))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).map_err(|e| TorError::Service(format!("{}: {e}", d.display())))?;
+        // Everything below too: key files copied in from another device (linking, cloud sign-in)
+        // were written with the default umask, and arti then refuses the whole key store.
+        fn fix(d: &Path) {
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                let p = e.path();
+                let Ok(ft) = e.file_type() else { continue };
+                if ft.is_symlink() { continue; }
+                if ft.is_dir() { let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)); fix(&p); }
+                else { let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)); }
+            }
+        }
+        if deep { fix(d); }
     }
     Ok(())
 }

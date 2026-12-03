@@ -57,6 +57,11 @@ impl Session {
         h.sig = me.sign(&hello_bytes(&h, &invite.invite_x25519));
         Ok((h, Session::derive(&shared, true, &invite.invite_x25519, &my_pub)))
     }
+    /// Inviter side: is this `Hello` signed by its sender for the invite with public key `invite_pub`?
+    /// (A retry of a hello I already accepted: the invite itself may be burnt by now.)
+    pub fn hello_signed(hello: &Hello, invite_pub: &[u8; 32]) -> bool {
+        hello.id.verify(&hello_bytes(hello, invite_pub), &hello.sig).is_ok()
+    }
     /// Inviter side: complete the handshake. Burn `invite_secret` afterwards.
     pub fn accept(invite_secret: &[u8; 32], invite_pub: &[u8; 32], hello: &Hello) -> Result<Session> {
         hello.id.verify(&hello_bytes(hello, invite_pub), &hello.sig)?;

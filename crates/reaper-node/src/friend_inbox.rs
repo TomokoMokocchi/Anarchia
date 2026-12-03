@@ -68,9 +68,14 @@ impl Node {
         self.remember_pick(&ep.locator);
         let mut c = Contact::new(inv.id, inv.onion.clone(), &inv.username_hint, session, t);
         c.request = FriendState::Outgoing;
-        i.st().contacts.insert(inv.id, c);
+        // The hello also goes over P2P (resent until they answer), in case they don't read the comment.
+        { let mut st = i.st(); st.contacts.insert(inv.id, c); st.ext7.set(&crate::node::hello_out_key_pub(&inv.id), &hello); }
         i.save();
         i.emit(crate::node::Event::FriendAdded(inv.id));
+        // My name, then (I have a cloud) my picture, banner and pronouns: they arrive over Tor once
+        // they're online, so they see who's asking before they accept.
+        let _ = i.send_profile(inv.id);
+        i.clone().show_profile_via_cloud(inv.id);
         Ok(inv.id)
     }
     /// A request that couldn't get through (they're offline): keep it. It's retried over Tor every
@@ -160,10 +165,13 @@ impl Inner {
     pub(crate) async fn friend_inbox_tick(self: &Arc<Self>, t: u64) {
         {
             let mut at = self.inbox_at.lock().unwrap();
-            if t.saturating_sub(*at) < if self.fast() { 1 } else { INBOX_EVERY_SECS } { return; }
+            // Every 5 minutes, +1 per server I'm in (right away when I open a server: see set_viewing).
+            let every = if self.fast() { 1 } else { INBOX_EVERY_SECS.max(crate::community::ping_check_secs(self.st().servers.iter().filter(|s| !s.left).count())) };
+            if t.saturating_sub(*at) < every { return; }
             *at = t;
         }
         self.retry_queued_requests().await;
+        self.retry_unanswered_requests().await;
         let Some(store) = self.store.read().unwrap().clone() else { return };
         // Cloud backups switched off (master switch): nothing of mine goes to the cloud.
         if !self.st().settings.mailbox_enabled { return; }
@@ -196,6 +204,8 @@ impl Inner {
         }
         let Ok(list) = store.comments(&name).await else { return };
         for (cid, text) in list {
+            // A server ping left here for me (sealed to me).
+            if self.take_ping_comment(&text) { let _ = store.delete_comment(&name, &cid).await; continue; }
             let opened = {
                 let st = self.st();
                 open_cloud_request(&text, |k| st.pending_invites.iter().find(|p| &p.invite.invite_x25519 == k && p.invite.expires_at >= t).map(|p| p.secret))

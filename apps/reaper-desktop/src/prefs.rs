@@ -20,10 +20,17 @@ pub struct Prefs {
     /// "Don't ask again" on the link-Google-Drive suggestion.
     #[serde(default)]
     pub cloud_nag_off: bool,
+    /// Phones: keep the engine connected after the app is closed (a foreground service with a
+    /// permanent notification), so messages and pings arrive at once. On by default.
+    #[serde(default = "yes")]
+    pub keep_running: bool,
+    /// Phones: Android's "no battery limits" question was shown once (asked again only from Settings).
+    #[serde(default)]
+    pub battery_asked: bool,
 }
 fn yes() -> bool { true }
 
-impl Default for Prefs { fn default() -> Self { Prefs { language: guess_language(), appearance: Appearance::default(), camera: None, translate: true, translate_to: None, cloud_nag_off: false } } }
+impl Default for Prefs { fn default() -> Self { Prefs { language: guess_language(), appearance: Appearance::default(), camera: None, translate: true, translate_to: None, cloud_nag_off: false, keep_running: true, battery_asked: false } } }
 
 impl Prefs {
     pub fn load(dir: &Path) -> Prefs { std::fs::read(dir.join("ui.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() }

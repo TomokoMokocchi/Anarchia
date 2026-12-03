@@ -14,6 +14,8 @@ pub enum Error {
     Image(&'static str),
     #[error("serialization: {0}")]
     Serde(String),
+    #[error("{0}")]
+    NotAllowed(&'static str),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 }

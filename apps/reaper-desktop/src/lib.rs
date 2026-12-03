@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "android", allow(dead_code, unused_imports))]
 mod anim;
 mod platform;
+mod saved_pass;
 mod account_ui;
 mod embed;
 mod emoji;
@@ -15,6 +16,8 @@ mod prefs;
 mod theme;
 mod translate;
 mod ui_chat;
+mod ui_cloud;
+mod ui_repo;
 mod ui_home;
 mod ui_profile;
 mod ui_roles;
@@ -42,7 +45,7 @@ use std::time::{Duration, Instant};
 use theme::*;
 
 #[derive(PartialEq, Clone, Copy, Debug)] pub enum Tab { Online, All, Pending, AddFriend }
-#[derive(PartialEq, Clone, Copy, Debug)] pub enum View { Friends, Blocked, Dm(PublicId), Server(ServerId, ChannelId) }
+#[derive(PartialEq, Clone, Copy, Debug)] pub enum View { Friends, Blocked, Cloud, Dm(PublicId), Server(ServerId, ChannelId) }
 /// Phones (narrow screens): one screen at a time.
 #[derive(PartialEq, Clone, Copy, Debug)] pub enum Pane { Nav, Chat, Members }
 /// Narrower than this (in points) = phone layout.
@@ -128,7 +131,7 @@ pub struct App {
     pub fullscreen: Option<FsKey>,
     pub group_pick: std::collections::HashSet<PublicId>, pub group_name: String,
     /// Community: the thread I have open (connected), the new-thread form, create-as-community.
-    pub open_thread: Option<(ServerId, [u8; 16])>, pub thread_title: String, pub thread_body: String, pub new_thread: bool, pub srv_community: bool, pub new_channel_thread: bool,
+    pub open_thread: Option<(ServerId, [u8; 16])>, pub thread_title: String, pub thread_body: String, pub new_thread: bool, pub srv_community: bool, pub srv_anarchy: bool, pub srv_limit: String, pub new_channel_thread: bool, pub new_channel_repo: bool,
     /// Embedded player for a trusted video site (one at a time), where its card is this frame, and a pending start.
     pub web_player: Option<embed::WebPlayer>, pub web_rect: Option<egui::Rect>, pub web_seen: Instant, pub web_request: Option<(FsKey, embed::Content)>,
     /// How many message rows of the open chat are drawn (older ones load as you scroll up).
@@ -152,7 +155,7 @@ pub struct App {
     // servers
     pub srv_name: String, pub srv_icon: Option<Vec<u8>>, pub srv_import: String, pub srv_pass: String, pub srv_msg: String, pub srv_history: bool,
     pub srv_export: String, pub new_channel: String, pub new_channel_voice: bool,
-    pub home_icon: Option<egui::TextureHandle>, pub keyboard_shown: bool, pub exp: account_ui::ExportState, pub imp: account_ui::ImportState, pub picking: Option<account_ui::PickFor>, pub bg_saved: Instant, pub settings_page_open: bool, pub insets: platform::Insets, pub insets_at: Instant, pub pane: Pane, pub pane_view: Option<View>, pub keyboard_off_since: Option<Instant>, pub invite_pick: std::collections::HashSet<reaper_core::identity::PublicId>, pub signin_req: Option<String>, pub signin_sticky: bool, pub web_cmd: Arc<Mutex<Option<Option<String>>>>, pub signin_view: Option<embed::SignInView>, pub signin_done_for: String, pub qr_join: Arc<Mutex<Option<Result<ServerId, String>>>>, pub link_info: Arc<Mutex<Option<(String, String, tokio::sync::mpsc::UnboundedSender<String>)>>>, pub link_paste: String, pub inbox_pings_only: bool, pub group_tex: HashMap<(reaper_core::identity::PublicId, u8), (u64, egui::TextureHandle)>, pub att_seen: HashMap<[u8; 16], Instant>, pub notice_skip: std::collections::HashSet<ServerId>, pub notice_busy: Arc<Mutex<Option<String>>>, pub cloud_nag_done: bool, pub cloud_nag_never: bool, pub sp_name: String, pub sp_pic: Option<Vec<u8>>, pub reply_to: Option<([u8; 16], String, String)>, pub editing: Option<[u8; 16]>, pub thread_lock_kind: u8, pub thread_pass: String, pub unlock_pass: String,
+    pub home_icon: Option<egui::TextureHandle>, pub keyboard_shown: bool, pub exp: account_ui::ExportState, pub imp: account_ui::ImportState, pub picking: Option<account_ui::PickFor>, pub bg_saved: Instant, pub settings_page_open: bool, pub insets: platform::Insets, pub insets_at: Instant, pub pane: Pane, pub pane_view: Option<View>, pub keyboard_off_since: Option<Instant>, pub invite_pick: std::collections::HashSet<reaper_core::identity::PublicId>, pub signin_req: Option<String>, pub signin_sticky: bool, pub web_cmd: Arc<Mutex<Option<Option<String>>>>, pub signin_view: Option<embed::SignInView>, pub signin_done_for: String, pub qr_join: Arc<Mutex<Option<Result<ServerId, String>>>>, pub link_info: Arc<Mutex<Option<(String, String, tokio::sync::mpsc::UnboundedSender<String>)>>>, pub link_paste: String, pub inbox_pings_only: bool, pub group_tex: HashMap<(reaper_core::identity::PublicId, u8), (u64, egui::TextureHandle)>, pub att_seen: HashMap<[u8; 16], Instant>, pub notice_skip: std::collections::HashSet<ServerId>, pub notice_busy: Arc<Mutex<Option<String>>>, pub ping_busy: Arc<Mutex<Option<(reaper_node::PingRetry, String, bool)>>>, pub cloud_nag_done: bool, pub cloud_nag_never: bool, pub sp_name: String, pub sp_pic: Option<Vec<u8>>, pub reply_to: Option<([u8; 16], String, String)>, pub editing: Option<[u8; 16]>, pub thread_lock_kind: u8, pub thread_pass: String, pub unlock_pass: String,
     pub srv_tab: u8, pub role_edit: Option<reaper_core::server::Role>, pub cat_name: String, pub collapsed_cats: std::collections::HashSet<[u8; 8]>,
     pub srv_file: Option<(ServerId, reaper_core::server::ChannelId, PathBuf)>, pub srv_file_cloud: bool, pub srv_caption: String, pub auto_fetched: std::collections::HashSet<[u8; 16]>,
     // cloud backup
@@ -188,6 +191,8 @@ pub struct App {
     // activity
     pub games: media::GameDetector, last_game_check: Instant, pub running_apps: Vec<String>, pub add_game_exe: String, pub add_game_name: String,
     pub unread_total: usize,
+    /// "Remember my passphrase on this device" (the checkbox), it is saved, unlock with it once.
+    pub remember_pass: bool, pub pass_saved: bool, pub auto_unlock: bool, auto_used: bool,
     pub wallpaper: Option<(PathBuf, egui::TextureHandle)>,
     pub srv_tex: HashMap<ServerId, (u64, egui::TextureHandle)>,
 }
@@ -249,6 +254,22 @@ pub fn hexid(id: &PublicId) -> String { id.0.iter().map(|b| format!("{b:02x}")).
 
 impl App {
     fn new(cc: &eframe::CreationContext, rt: Arc<tokio::runtime::Runtime>) -> Self {
+        *REPAINT.lock().unwrap() = Some(cc.egui_ctx.clone());
+        let mut app = Self::fresh(cc, rt);
+        // Phones: the app was closed but its engine kept running: pick it up again (no unlock).
+        let kept = KEPT.lock().unwrap().take();
+        if let Some(k) = kept {
+            app.mixer_slot = k.mixer_slot; app.play_slot = k.play_slot; app.remote_screen = k.remote_screen; app.remote_cam = k.remote_cam;
+            app.cloud_nag_done = true; // (the same session: it was offered when the app was unlocked)
+            let Backend { node, events, tor, http } = k.be;
+            app.finish_unlock(node, events, tor, http);
+        } else if app.gate == Gate::Unlock {
+            // Passphrase saved on this device: open without asking.
+            if let Some(p) = saved_pass::load(&app.data_dir) { app.u_pass = p; app.remember_pass = true; app.pass_saved = true; app.auto_unlock = true; }
+        }
+        app
+    }
+    fn fresh(cc: &eframe::CreationContext, rt: Arc<tokio::runtime::Runtime>) -> Self {
         let dir = data_dir();
         let prefs = prefs::Prefs::load(&dir);
         i18n::set_lang(&prefs.language);
@@ -262,7 +283,7 @@ impl App {
             u_name: String::new(), u_pass: String::new(), u_pass2: String::new(), u_err: String::new(), u_sync: String::new(), u_auto_backup: true, show_tor_log: false, log_all: false, incoming: Incoming::default(), be: None,
             view: View::Friends, tab: Tab::Online, search: String::new(), input: String::new(),
             contacts: vec![], servers: vec![], chat: vec![], dirty: true, last_refresh: Instant::now(),
-            cards: HashMap::new(), images: Default::default(), videos: HashMap::new(), fullscreen: None, group_pick: Default::default(), group_name: String::new(), open_thread: None, thread_title: String::new(), thread_body: String::new(), new_thread: false, srv_community: false, new_channel_thread: false, web_player: None, web_rect: None, web_seen: Instant::now(), web_request: None, msg_window: MSG_PAGE, scroll_fix: None, pending_offset: None, jump_to: None, highlight: None,
+            cards: HashMap::new(), images: Default::default(), videos: HashMap::new(), fullscreen: None, group_pick: Default::default(), group_name: String::new(), open_thread: None, thread_title: String::new(), thread_body: String::new(), new_thread: false, srv_community: false, srv_anarchy: false, srv_limit: String::new(), new_channel_thread: false, new_channel_repo: false, web_player: None, web_rect: None, web_seen: Instant::now(), web_request: None, msg_window: MSG_PAGE, scroll_fix: None, pending_offset: None, jump_to: None, highlight: None,
             last_channel: None, search_open: false, search_q: String::new(), search_all: false, search_hits: vec![], search_ran: String::new(), translator: None, prefs_saved_translate: (true, None), shown_original: Default::default(), typing: HashMap::new(),
             my_name: String::new(), my_bio: String::new(), my_pronouns: String::new(), my_tag: String::new(), my_status: Status::Online, profile_msg: String::new(),
             my_card: Default::default(), my_card_edit: Default::default(), my_avatar_key: None, my_banner_key: None, pics: HashMap::new(), pop: None,
@@ -270,7 +291,7 @@ impl App {
             invite_pass: String::new(), invite_str: String::new(), invite_err: String::new(), invite_reusable: false, invite_ttl: 15 * 60, invite_label: String::new(), confirm_delete: None,
             paste: String::new(), paste_pass: String::new(), paste_msg: String::new(),
             add_result: Arc::new(Mutex::new(None)), adding: false, safety_for: None, modal: Modal::None, flash: Default::default(),
-            srv_name: String::new(), srv_icon: None, srv_import: String::new(), srv_pass: String::new(), srv_msg: String::new(), srv_history: false, srv_export: String::new(), new_channel: String::new(), new_channel_voice: false, home_icon: None, keyboard_shown: false, exp: Default::default(), imp: Default::default(), picking: None, bg_saved: Instant::now() - Duration::from_secs(55), settings_page_open: false, insets: Default::default(), insets_at: Instant::now() - Duration::from_secs(9), pane: Pane::Nav, pane_view: None, keyboard_off_since: None, invite_pick: Default::default(), signin_req: None, signin_view: None, signin_sticky: false, web_cmd: Default::default(), signin_done_for: String::new(), qr_join: Default::default(), link_info: Default::default(), link_paste: String::new(), inbox_pings_only: false, group_tex: HashMap::new(), att_seen: HashMap::new(), notice_skip: Default::default(), notice_busy: Default::default(), cloud_nag_done: false, cloud_nag_never: false, sp_name: String::new(), sp_pic: None, reply_to: None, editing: None, thread_lock_kind: 0, thread_pass: String::new(), unlock_pass: String::new(), srv_tab: 0, role_edit: None, cat_name: String::new(), collapsed_cats: Default::default(), srv_file: None, srv_file_cloud: true, srv_caption: String::new(), auto_fetched: Default::default(),
+            srv_name: String::new(), srv_icon: None, srv_import: String::new(), srv_pass: String::new(), srv_msg: String::new(), srv_history: false, srv_export: String::new(), new_channel: String::new(), new_channel_voice: false, home_icon: None, keyboard_shown: false, exp: Default::default(), imp: Default::default(), picking: None, bg_saved: Instant::now() - Duration::from_secs(55), settings_page_open: false, insets: Default::default(), insets_at: Instant::now() - Duration::from_secs(9), pane: Pane::Nav, pane_view: None, keyboard_off_since: None, invite_pick: Default::default(), signin_req: None, signin_view: None, signin_sticky: false, web_cmd: Default::default(), signin_done_for: String::new(), qr_join: Default::default(), link_info: Default::default(), link_paste: String::new(), inbox_pings_only: false, group_tex: HashMap::new(), att_seen: HashMap::new(), notice_skip: Default::default(), notice_busy: Default::default(), ping_busy: Default::default(), cloud_nag_done: false, cloud_nag_never: false, sp_name: String::new(), sp_pic: None, reply_to: None, editing: None, thread_lock_kind: 0, thread_pass: String::new(), unlock_pass: String::new(), srv_tab: 0, role_edit: None, cat_name: String::new(), collapsed_cats: Default::default(), srv_file: None, srv_file_cloud: true, srv_caption: String::new(), auto_fetched: Default::default(),
             keys: cloud_keys(), backup_confirm: None, backup_ack: false,
             backup_msg: Default::default(), link_msg: Default::default(), linking: Default::default(),
             pw_old: String::new(), pw_new: String::new(), pw_new2: String::new(), pw_msg: String::new(),
@@ -278,13 +299,20 @@ impl App {
             call_audio: None, group_audio: None, mixer_slot: Default::default(), share: None, share_sources: vec![], remote_screen: Default::default(), remote_cam: Default::default(), cam_tex: None, camera: None, cam_preview_tex: None, cam_test: None, cameras: vec![], screen_tex: None, play_slot: Default::default(),
             call_msg: String::new(), call_msg_at: Instant::now(), mic_test: None, mic_test_gain: Arc::new(media::AtomicF32::new(1.0)),
             games: media::GameDetector::new(), last_game_check: Instant::now() - Duration::from_secs(60), running_apps: vec![], add_game_exe: String::new(), add_game_name: String::new(),
-            unread_total: 0, wallpaper: None, srv_tex: HashMap::new(),
+            unread_total: 0, wallpaper: None, srv_tex: HashMap::new(), remember_pass: false, pass_saved: false, auto_unlock: false, auto_used: false,
         }
     }
 
     fn node_config(&self, fetcher: Arc<LateFetcher>, http: Arc<LateHttp>) -> NodeConfig {
         let ctx = self.ctx.clone();
-        NodeConfig { fetcher: Some(fetcher), on_event: Some(Arc::new(move || ctx.request_repaint())), backup_reader: Some(CloudReader::new(http)), ..Default::default() }
+        // Phones: notifications straight from the engine while the app is in the background (Android
+        // stops drawing it then, so the screen's own notification code doesn't run).
+        let on_notify: Option<Arc<dyn Fn(&str, &str, bool) + Send + Sync>> = if cfg!(target_os = "android") {
+            Some(Arc::new(|t: &str, b: &str, _ping: bool| { if !on_screen() { platform::system_notify(t, b); } }))
+        } else { None };
+        let _ = ctx;
+        // (Through REPAINT: on phones the screen can close and open again around the same engine.)
+        NodeConfig { fetcher: Some(fetcher), on_event: Some(Arc::new(|| { if let Some(c) = REPAINT.lock().unwrap().as_ref() { c.request_repaint(); } })), on_notify, backup_reader: Some(CloudReader::new(http)), ..Default::default() }
     }
 
     /// Unlock (or create) the encrypted data file right away (so a wrong passphrase fails instantly), then bootstrap Tor in the background.
@@ -303,8 +331,18 @@ impl App {
         let _enter = self.rt.enter(); // Node::open spawns its background tasks
         let (node, events) = match Node::open(&self.data_dir, &self.u_pass, self.u_name.trim(), late.clone(), in_rx, cfg) {
             Ok(x) => x,
-            Err(e) => { self.u_err = match e { reaper_node::NodeError::Vault(reaper_node::VaultError::BadPassphrase) => tr("Wrong passphrase.").into(), e => e.to_string() }; return; }
+            Err(e) => {
+                let bad = matches!(e, reaper_node::NodeError::Vault(reaper_node::VaultError::BadPassphrase));
+                // The saved one doesn't work (changed on another device?): forget it, ask.
+                if bad && self.auto_used { saved_pass::forget(&self.data_dir); self.pass_saved = false; self.remember_pass = false; self.u_pass.clear(); self.u_err = tr("The passphrase saved on this device didn't work (it was forgotten). Type it to unlock.").into(); return; }
+                self.u_err = if bad { tr("Wrong passphrase.").into() } else { e.to_string() };
+                return;
+            }
         };
+        // "Remember my passphrase on this device": keep it in the system's secret store (or stop).
+        if self.remember_pass {
+            match saved_pass::save(&self.data_dir, &self.u_pass) { Ok(()) => self.pass_saved = true, Err(e) => self.toast(format!("{}: {e}", tr("Couldn't save the passphrase on this device"))) }
+        } else if self.pass_saved { saved_pass::forget(&self.data_dir); self.pass_saved = false; }
         if self.gate == Gate::Create { node.set_auto_backup_new(self.u_auto_backup); }
         // Made from "Sign in with your cloud": that cloud is linked from the start.
         if let Some(l) = self.pending_cloud.take() { node.set_cloud_link(Some(l)); }
@@ -405,6 +443,24 @@ impl App {
 
     fn finish_unlock(&mut self, node: Node, events: tokio::sync::mpsc::UnboundedReceiver<Event>, tor: Arc<Mutex<TorStatus>>, http: Arc<LateHttp>) {
         if let Some(link) = node.cloud_link() { install_store(&node, &link, &self.keys, http.clone()); }
+        { let (a, p) = node.cloud_limits(); reaper_cloud::meter::set_limits(a, p); }
+        // Phones: the background check's list, now and every 15 s (whether or not the screen is drawn).
+        if cfg!(target_os = "android") {
+            *BG_NODE.lock().unwrap() = Some(node.clone());
+            write_bg_list(&node);
+            static LOOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !LOOP.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let n = node.clone();
+                self.rt.spawn(async move { loop { tokio::time::sleep(Duration::from_secs(15)).await; write_bg_list(&n); } });
+            }
+            // Stay connected after the screen closes (a foreground service keeps the process).
+            platform::keep_running(self.prefs.keep_running);
+            // Once: ask Android to leave the connection alone while the phone is idle (its own dialog).
+            if self.prefs.keep_running && !self.prefs.battery_asked && !platform::battery_unrestricted() {
+                self.prefs.battery_asked = true; self.prefs.save(&self.data_dir);
+                platform::ask_battery_unrestricted();
+            }
+        }
         if let Some(rx) = node.take_voice_rx() { media::spawn_voice_receiver(&self.rt, rx, self.mixer_slot.clone()); }
         if let Some(rx) = node.take_media_rx() { media::spawn_receiver(&self.rt, rx, self.play_slot.clone(), self.remote_screen.clone(), self.remote_cam.clone(), self.ctx.clone()); }
         let p = node.my_profile();
@@ -453,6 +509,14 @@ impl App {
                 Event::Notify { title, body, ping } => notices.push((title, body, ping)),
                 Event::Call(CallEvent::Ended(_, why)) => { self.call_msg = why; self.call_msg_at = Instant::now(); }
                 // Moved (not linked): this device no longer has the account.
+                Event::SettingsChanged => {
+                    // Changed on another of my devices.
+                    // (An empty snapshot: the next frame's save_settings writes the plain prefs file too,
+                    // which the lock screen reads.)
+                    self.settings = node.settings(); self.settings_snapshot.clear();
+                    i18n::set_lang(&self.settings.language);
+                    theme::apply(&self.ctx, self.settings.appearance.accent, self.settings.appearance.ui_scale);
+                }
                 Event::Transfer => { if node.transfer_stage() == Some(reaper_node::TransferStage::Done) && !node.transfer_is_link() { self.after_transfer_out(); return; } }
                 _ => {}
             }
@@ -513,7 +577,8 @@ impl App {
         if self.settings.notify.sound && (!focused || items.iter().any(|x| x.2)) { media::ding(self.settings.voice.output_device.clone()); }
         if let Some((t, b, _)) = items.last() { if !focused || !matches!(self.view, View::Dm(_) | View::Server(..)) { self.toast(format!("{t}: {b}")); } }
         // Phones: a real notification while the app is in the background.
-        if !focused { for (t, b, _) in items.iter().rev().take(3) { platform::system_notify(t, b); } }
+        // (Phones get theirs straight from the engine, see `on_notify`.)
+        if !focused && !cfg!(target_os = "android") { for (t, b, _) in items.iter().rev().take(3) { platform::system_notify(t, b); } }
     }
 
     /// Audio started without the microphone because the permission wasn't given yet: has it been now?
@@ -999,19 +1064,17 @@ fn append_log(dir: &Path, text: &str) -> std::io::Result<()> {
 
 impl App {
     fn frame_update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        FOCUSED.store(ctx.input(|i| i.focused), std::sync::atomic::Ordering::Relaxed);
         // Phone-sized screens: all text wraps (even in rows), so nothing runs off the screen.
         let wrap = if phone(ctx) { Some(true) } else { None };
         if ctx.style().wrap != wrap { ctx.style_mut(|s| s.wrap = wrap); }
         self.safe_area(ctx);
         // Phones: keep the background check's list current (it runs while the app is closed).
+        // (Also written every 15 s off the UI thread and when Android pauses the app: the screen
+        // stops being drawn in the background, so this alone missed new friends.)
         if cfg!(target_os = "android") && self.bg_saved.elapsed() > Duration::from_secs(60) {
             self.bg_saved = Instant::now();
-            if let Some(n) = self.node() {
-                if let Ok(b) = postcard::to_allocvec(&n.bg_list()) {
-                    let d = data_dir(); let tmp = d.join("bg-list.tmp");
-                    if std::fs::write(&tmp, b).is_ok() { let _ = std::fs::rename(&tmp, d.join("bg-list.bin")); }
-                }
-            }
+            if let Some(n) = self.node() { write_bg_list(&n); }
         }
         // Phones: open the on-screen keyboard while a text box has focus, close it after.
         {
@@ -1034,6 +1097,10 @@ impl App {
         if self.be.is_none() { self.poll_picks(None); self.unlock_screen(ctx); self.place_signin(ctx, frame); return; }
         self.pump();
         let Some(node) = self.node() else { return };
+        // Phones: present me as offline while the app is in the background, back to my chosen status
+        // when it's on screen again. Desktop never touches this (it stays "foreground").
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        node.set_foreground(on_screen());
         self.poll_picks(Some(&node));
         ctx.request_repaint_after(Duration::from_secs(1));
 
@@ -1070,6 +1137,7 @@ impl App {
             match self.view {
                 View::Friends => self.friends_view(ui, &node),
                 View::Blocked => self.blocked_view(ui, &node),
+                View::Cloud => self.cloud_view(ui, &node),
                 View::Dm(id) => self.dm_view(ui, &node, id),
                 View::Server(s, c) => self.channel_view(ui, &node, s, c),
             }
@@ -1125,6 +1193,7 @@ impl App {
                 let title = match self.view {
                     View::Friends => tr("Friends").to_string(),
                     View::Blocked => tr("Blocked").to_string(),
+                    View::Cloud => tr("Cloud").to_string(),
                     View::Dm(id) => self.contacts.iter().find(|c| c.id == id).map(|c| c.name.clone()).unwrap_or_default(),
                     View::Server(s, c) => self.server(s).map(|sv| { let ch = sv.channels.iter().find(|x| x.0.id == c).map(|x| x.0.name.clone()).unwrap_or_default(); if ch.is_empty() { sv.name.clone() } else { format!("#{ch}") } }).unwrap_or_default(),
                 };
@@ -1148,6 +1217,7 @@ impl App {
                         match self.view {
                             View::Friends => self.friends_view(ui, node),
                             View::Blocked => self.blocked_view(ui, node),
+                            View::Cloud => self.cloud_view(ui, node),
                             View::Dm(id) => self.dm_view(ui, node, id),
                             View::Server(s, c) => self.channel_view(ui, node, s, c),
                         }
@@ -1179,10 +1249,47 @@ impl App {
     }
 }
 
+impl App {
+    /// Phones with "keep running in the background": the screen closes, the engine stays (calls
+    /// and voice end: there's no screen for them). Opening the app picks it up again. True if kept.
+    /// (From `on_exit`, and from `Drop` in case the window toolkit skipped `on_exit`.)
+    fn keep_engine(&mut self) -> bool {
+        // Phones with "keep running in the background": the screen closes, the engine stays
+        // (calls and voice end: there's no screen for them). Opening the app picks it up again.
+        if !(cfg!(target_os = "android") && self.prefs.keep_running && self.be.is_some()) { return false; }
+        {
+            if let Some(n) = self.node() {
+                n.leave_voice();
+                if let Some((s, t)) = self.open_thread.take() { n.close_thread(s, t); }
+                if n.call_info().is_some() { let n2 = n.clone(); self.rt.block_on(async move { let _ = tokio::time::timeout(Duration::from_secs(2), n2.end_call()).await; }); }
+            }
+            if let Some(be) = self.be.take() {
+                *KEPT.lock().unwrap() = Some(Kept { be, rt: self.rt.clone(), mixer_slot: self.mixer_slot.clone(), play_slot: self.play_slot.clone(), remote_screen: self.remote_screen.clone(), remote_cam: self.remote_cam.clone() });
+                // Nobody reads the engine's events while the screen is closed: drop them.
+                self.rt.spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        let mut g = KEPT.lock().unwrap();
+                        let Some(k) = g.as_mut() else { break };
+                        while k.be.events.try_recv().is_ok() {}
+                    }
+                });
+            }
+            return true;
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) { self.keep_engine(); }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) { self.frame_update(ctx, frame) }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        *REPAINT.lock().unwrap() = None;
+        if self.keep_engine() { return; }
         // Tell server members I'm gone (at most 2 s), so I don't look connected after closing.
         if let Some(n) = self.node() { let _ = self.rt.block_on(n.say_goodbye(Duration::from_secs(2))); }
         if let Some(n) = self.node() {
@@ -1210,6 +1317,9 @@ impl App {
                 egui::Frame::none().fill(SIDEBAR).rounding(8.0).inner_margin(20.0).show(ui, |ui| {
                     ui.set_width(340.0);
                     let mut go = false;
+                    // Saved passphrase: unlock right away (once; a failure falls back to typing it).
+                    if self.auto_unlock && self.gate == Gate::Unlock { self.auto_unlock = false; self.auto_used = true; self.unlock(); self.auto_used = false; }
+                    let remember_hint = tr("Anarchia opens without asking for it on this device. It's kept in the system's secure storage (Windows Credential Manager, macOS Keychain, Android Keystore), but anyone who can use this device can then open Anarchia.");
                     match self.gate {
                         Gate::Create if self.cloud_signin_active() => self.cloud_signin_ui(ui),
                         Gate::Create => {
@@ -1221,6 +1331,7 @@ impl App {
                             let r = ui.add(egui::TextEdit::singleline(&mut self.u_pass2).password(true).hint_text(tr("Repeat passphrase")).desired_width(f32::INFINITY));
                             go |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                             ui.label(egui::RichText::new(tr("There is no password reset. If you forget it, the data can't be recovered.")).small().color(IDLE));
+                            ui.checkbox(&mut self.remember_pass, tr("Remember my passphrase on this device")).on_hover_text(remember_hint);
                             ui.checkbox(&mut self.u_auto_backup, tr("Back up for all friends automatically"))
                                 .on_hover_text(tr("Once you link a cloud account, text your new friends haven't received yet waits in your own cloud storage (encrypted). You can change this any time in Settings > Cloud backups."));
                             go |= ui.add_sized([ui.available_width(), 32.0], egui::Button::new(egui::RichText::new(tr("Create profile")).color(Color32::WHITE)).fill(accent())).clicked();
@@ -1235,6 +1346,7 @@ impl App {
                             let once = egui::Id::new("unlock-autofocus");
                             if !ui.data(|d| d.get_temp::<bool>(once).unwrap_or(false)) { r.request_focus(); ui.data_mut(|d| d.insert_temp(once, true)); }
                             go |= (r.lost_focus() || r.has_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            ui.checkbox(&mut self.remember_pass, tr("Remember my passphrase on this device")).on_hover_text(remember_hint);
                             go |= ui.add_sized([ui.available_width(), 32.0], egui::Button::new(egui::RichText::new(tr("Unlock")).color(Color32::WHITE)).fill(accent())).clicked();
                         }
                         Gate::Receive => self.receive_ui(ui),
@@ -1545,6 +1657,10 @@ pub fn desktop_main() -> eframe::Result<()> {
         struct T { p: Option<embed::WebPlayer>, url: String }
         impl eframe::App for T {
             fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+                // Same as the app: GTK (the web view) runs on this thread and has to be pumped.
+                #[cfg(target_os = "linux")]
+                while gtk::events_pending() { gtk::main_iteration_do(false); }
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.label("Anarchia embed test");
                     let (r, _) = ui.allocate_exact_size(Vec2::new(640.0, 360.0), egui::Sense::hover());
@@ -1581,14 +1697,16 @@ pub use winit::platform::android::activity::AndroidApp;
 pub fn android_main(app: AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
     if let Some(p) = app.internal_data_path() { let _ = ANDROID_DATA.set(p); }
-    let _ = platform::ANDROID_APP.set(app.clone());
+    *platform::ANDROID_APP.lock().unwrap() = Some(app.clone());
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     platform::android_setup();
     APP_RUNNING.store(true, std::sync::atomic::Ordering::SeqCst);
     let dir = data_dir();
     install_crash_log(dir.clone());
     applog::install();
-    let rt = Arc::new(tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build().expect("tokio runtime"));
+    // The engine kept running since the app was last closed: its runtime too.
+    let kept = KEPT.lock().unwrap().as_ref().map(|k| k.rt.clone());
+    let rt = kept.unwrap_or_else(|| Arc::new(tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build().expect("tokio runtime")));
     let _rt_guard = rt.enter();
     let opts = eframe::NativeOptions {
         event_loop_builder: Some(Box::new(move |b| { b.with_android_app(app); })),
@@ -1606,19 +1724,24 @@ static APP_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// check list the app saved, looks over Tor, remembers what it saw.
 #[cfg(target_os = "android")]
 pub fn android_bg_check(files_dir: PathBuf) -> Vec<(String, String)> {
-    if APP_RUNNING.load(std::sync::atomic::Ordering::SeqCst) { return vec![]; }
+    // On screen: the app itself is connected and notifies. In the background (Android keeps the
+    // process but stops it), check anyway: that's exactly when nothing else will.
+    if APP_RUNNING.load(std::sync::atomic::Ordering::SeqCst) && on_screen() { return vec![]; }
+    // The engine is still connected (kept running after the screen closed): it notifies itself.
+    if KEPT.lock().unwrap().is_some() { return vec![]; }
     let _ = ANDROID_DATA.set(files_dir);
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let dir = data_dir();
     let Ok(raw) = std::fs::read(dir.join(BG_LIST)) else { return vec![] };
     let Ok(list) = postcard::from_bytes::<reaper_node::bgcheck::BgList>(&raw) else { return vec![] };
-    if list.friends.is_empty() && list.servers.is_empty() { return vec![]; }
+    if list.friends.is_empty() && list.servers.is_empty() && list.inbox.is_none() && list.member_files.is_empty() { return vec![]; }
     let mut seen: reaper_node::bgcheck::BgSeen = std::fs::read(dir.join(BG_SEEN)).ok().and_then(|b| postcard::from_bytes(&b).ok()).unwrap_or_default();
     let Ok(rt) = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build() else { return vec![] };
     let notes = rt.block_on(async {
         let work = async {
             let client = reaper_tor::TorTransport::client_only(&dir.join("tor-bg")).await.map_err(|e| e.to_string())?;
-            let reader = CloudReader::new(Arc::new(TorHttp::new(client)));
+            // (The API key lets it see new comments on my Google Drive files: pings, friend requests.)
+            let reader = CloudReader::with_google_key(Arc::new(TorHttp::new(client)), cloud_keys().google_api_key);
             Ok::<_, String>(reaper_node::bgcheck::bg_check(&list, &mut seen, reader.as_ref()).await)
         };
         match tokio::time::timeout(Duration::from_secs(240), work).await { Ok(Ok(n)) => n, Ok(Err(e)) => { applog::push(applog::Source::Tor, format!("background check: {e}")); vec![] } Err(_) => vec![] }
@@ -1631,6 +1754,44 @@ pub fn android_bg_check(files_dir: PathBuf) -> Vec<(String, String)> {
 const BG_LIST: &str = "bg-list.bin";
 #[cfg(target_os = "android")]
 const BG_SEEN: &str = "bg-seen.bin";
+
+/// The app's window has focus (set on every frame; Android sends a last frame without focus when
+/// the app goes to the background).
+static FOCUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The app is on screen and in use (phones: Android says so; the window's focus as well).
+pub fn on_screen() -> bool { FOCUSED.load(std::sync::atomic::Ordering::Relaxed) && platform::app_visible() }
+
+/// The screen to wake when the engine has news (None while no screen is open).
+static REPAINT: Mutex<Option<egui::Context>> = Mutex::new(None);
+/// Phones: the engine (and what the screen shares with it) while the app is closed but kept running.
+struct Kept {
+    be: Backend,
+    #[allow(dead_code)] // (read on Android only)
+    rt: Arc<tokio::runtime::Runtime>,
+    mixer_slot: Arc<Mutex<Option<Arc<Mutex<media::Mixer>>>>>,
+    play_slot: Arc<Mutex<Option<Arc<Mutex<media::Playback>>>>>,
+    remote_screen: Arc<media::RemoteScreen>,
+    remote_cam: Arc<media::RemoteScreen>,
+}
+static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+/// The running account (phones: written to the background check's list when Android pauses the app).
+static BG_NODE: Mutex<Option<Node>> = Mutex::new(None);
+/// The background check's list (phones): who to look for while the app is closed. Written only
+/// when it changed.
+fn write_bg_list(n: &Node) {
+    if !cfg!(target_os = "android") { return; }
+    let mut l = n.bg_list();
+    l.written_at = 0; // compare without the time stamp
+    static LAST: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    let Ok(same) = postcard::to_allocvec(&l) else { return };
+    if *LAST.lock().unwrap() == same { return; }
+    l.written_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let Ok(b) = postcard::to_allocvec(&l) else { return };
+    let d = data_dir(); let tmp = d.join("bg-list.tmp");
+    if std::fs::write(&tmp, b).is_ok() && std::fs::rename(&tmp, d.join("bg-list.bin")).is_ok() { *LAST.lock().unwrap() = same; }
+}
+/// Android paused the app (it went to the background): save the background check's list now.
+pub fn android_paused() { let n = BG_NODE.lock().unwrap().clone(); if let Some(n) = n { n.set_foreground(false); write_bg_list(&n); } }
 
 /// Running without a desktop browser (the VM image sets ANARCHIA_NO_BROWSER).
 pub fn vm_no_browser() -> bool { std::env::var("ANARCHIA_NO_BROWSER").map_or(false, |v| !v.trim().is_empty()) }

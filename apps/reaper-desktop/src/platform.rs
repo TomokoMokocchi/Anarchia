@@ -27,11 +27,12 @@ pub fn soft_keyboard(show: bool) {
     // NativeActivity doesn't open the keyboard by itself: ask Android's input method service.
     if let Err(e) = jni_soft_keyboard(show) {
         tracing::warn!("keyboard via JNI failed ({e}); trying the activity's own call");
-        if let Some(app) = ANDROID_APP.get() { if show { app.show_soft_input(true); } else { app.hide_soft_input(true); } }
+        if let Some(app) = ANDROID_APP.lock().unwrap().clone() { if show { app.show_soft_input(true); } else { app.hide_soft_input(true); } }
     }
 }
 #[cfg(target_os = "android")]
-pub static ANDROID_APP: std::sync::OnceLock<winit::platform::android::activity::AndroidApp> = std::sync::OnceLock::new();
+/// The current activity (replaced when the app is opened again while its engine kept running).
+pub static ANDROID_APP: std::sync::Mutex<Option<winit::platform::android::activity::AndroidApp>> = std::sync::Mutex::new(None);
 #[cfg(target_os = "android")]
 fn jni_soft_keyboard(show: bool) -> Result<(), jni::errors::Error> {
     use jni::objects::{JObject, JValue};
@@ -84,11 +85,47 @@ fn jni_insets() -> Result<Insets, jni::errors::Error> {
 /// Android: our Java class (loaded through the app's class loader; FindClass can't see it from
 /// native threads).
 #[cfg(target_os = "android")]
-fn check_job_class<'a>(env: &mut jni::JNIEnv<'a>, activity: &jni::objects::JObject) -> Result<jni::objects::JClass<'a>, jni::errors::Error> {
+fn check_job_class<'a>(env: &mut jni::JNIEnv<'a>, activity: &jni::objects::JObject) -> Result<jni::objects::JClass<'a>, jni::errors::Error> { app_class(env, activity, "org.anarchia.app.CheckJob") }
+#[cfg(target_os = "android")]
+fn app_class<'a>(env: &mut jni::JNIEnv<'a>, activity: &jni::objects::JObject, class: &str) -> Result<jni::objects::JClass<'a>, jni::errors::Error> {
     use jni::objects::JValue;
     let loader = env.call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?.l()?;
-    let name = env.new_string("org.anarchia.app.CheckJob")?;
+    let name = env.new_string(class)?;
     Ok(env.call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[JValue::Object(&name)])?.l()?.into())
+}
+/// Android: the Java VM and the application context, kept for calls made while no activity is
+/// around (the engine keeps running after the screen closes: notifications, the service).
+#[cfg(target_os = "android")]
+static JVM: std::sync::OnceLock<jni::JavaVM> = std::sync::OnceLock::new();
+#[cfg(target_os = "android")]
+static APP_CTX: std::sync::OnceLock<jni::objects::GlobalRef> = std::sync::OnceLock::new();
+/// Call our Java bridge (CheckJob) with the application context.
+#[cfg(target_os = "android")]
+fn with_bridge<R>(f: impl FnOnce(&mut jni::JNIEnv, &jni::objects::JObject, jni::objects::JClass) -> Result<R, jni::errors::Error>) -> Result<R, jni::errors::Error> { with_class("org.anarchia.app.CheckJob", f) }
+/// Call one of our Java classes with the application context.
+#[cfg(target_os = "android")]
+fn with_class<R>(name: &str, f: impl FnOnce(&mut jni::JNIEnv, &jni::objects::JObject, jni::objects::JClass) -> Result<R, jni::errors::Error>) -> Result<R, jni::errors::Error> {
+    let vm = JVM.get().ok_or(jni::errors::Error::NullPtr("no Java VM yet"))?;
+    let ctx = APP_CTX.get().ok_or(jni::errors::Error::NullPtr("no app context yet"))?;
+    let mut env = vm.attach_current_thread()?;
+    let class = app_class(&mut env, ctx.as_obj(), name)?;
+    f(&mut env, ctx.as_obj(), class)
+}
+/// Android Keystore (SavedPass.java): encrypt / decrypt with a key that never leaves it.
+#[cfg(target_os = "android")]
+pub fn keystore(seal: bool, data: &[u8]) -> Option<Vec<u8>> {
+    let r = with_class("org.anarchia.app.SavedPass", |env, ctx, class| {
+        use jni::objects::JValue;
+        let arr = env.byte_array_from_slice(data)?;
+        let out = env.call_static_method(class, if seal { "seal" } else { "open" }, "(Landroid/content/Context;[B)[B", &[JValue::Object(ctx), JValue::Object(&arr)])?.l()?;
+        if out.is_null() { return Ok(None); }
+        Ok(Some(env.convert_byte_array(jni::objects::JByteArray::from(out))?))
+    });
+    match r { Ok(v) => v, Err(e) => { tracing::warn!("keystore: {e}"); None } }
+}
+#[cfg(target_os = "android")]
+pub fn keystore_forget() {
+    let _ = with_class("org.anarchia.app.SavedPass", |env, ctx, class| { env.call_static_method(class, "forget", "(Landroid/content/Context;)V", &[jni::objects::JValue::Object(ctx)])?; Ok(()) });
 }
 /// Android, at start: notification channel + permission, and the 15-minute background check.
 #[cfg(target_os = "android")]
@@ -99,28 +136,63 @@ pub fn android_setup() {
         let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }?;
         let activity = unsafe { JObject::from_raw(ctx.context().cast()) };
         let mut env = vm.attach_current_thread()?;
+        if APP_CTX.get().is_none() {
+            let app = env.call_method(&activity, "getApplicationContext", "()Landroid/content/Context;", &[])?.l()?;
+            let _ = APP_CTX.set(env.new_global_ref(app)?);
+        }
         let class = check_job_class(&mut env, &activity)?;
         env.call_static_method(class, "setup", "(Landroid/app/Activity;)V", &[JValue::Object(&activity)])?;
+        drop(env);
+        if JVM.get().is_none() { let _ = JVM.set(unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }?); }
         Ok(())
     })();
     if let Err(e) = r { tracing::warn!("background check setup failed: {e}"); }
+}
+
+/// "Keep running in the background" (Android: a foreground service keeps the process, and so
+/// the engine, alive after the screen closes). No-op elsewhere.
+#[cfg(not(target_os = "android"))]
+pub fn keep_running(_on: bool) {}
+#[cfg(target_os = "android")]
+pub fn keep_running(on: bool) {
+    let r = with_bridge(|env, ctx, class| { env.call_static_method(class, "keepRunning", "(Landroid/content/Context;Z)V", &[jni::objects::JValue::Object(ctx), jni::objects::JValue::Bool(on as u8)])?; Ok(()) });
+    if let Err(e) = r { tracing::warn!("keep running in the background: {e}"); }
+}
+/// Is the app exempt from battery optimization? (Always true off Android.)
+#[cfg(not(target_os = "android"))]
+pub fn battery_unrestricted() -> bool { true }
+#[cfg(target_os = "android")]
+pub fn battery_unrestricted() -> bool {
+    with_bridge(|env, ctx, class| env.call_static_method(class, "batteryUnrestricted", "(Landroid/content/Context;)Z", &[jni::objects::JValue::Object(ctx)])?.z()).unwrap_or(false)
+}
+/// Ask Android to exempt the app from battery optimization (its own dialog).
+#[cfg(not(target_os = "android"))]
+pub fn ask_battery_unrestricted() {}
+#[cfg(target_os = "android")]
+pub fn ask_battery_unrestricted() {
+    let r = with_bridge(|env, ctx, class| { env.call_static_method(class, "askBattery", "(Landroid/content/Context;)V", &[jni::objects::JValue::Object(ctx)])?; Ok(()) });
+    if let Err(e) = r { tracing::warn!("battery exemption: {e}"); }
+}
+/// The app's page in Android's settings (some phones have extra battery switches there).
+#[cfg(not(target_os = "android"))]
+pub fn open_app_settings() {}
+#[cfg(target_os = "android")]
+pub fn open_app_settings() {
+    let r = with_bridge(|env, ctx, class| { env.call_static_method(class, "openAppSettings", "(Landroid/content/Context;)V", &[jni::objects::JValue::Object(ctx)])?; Ok(()) });
+    if let Err(e) = r { tracing::warn!("app settings: {e}"); }
 }
 /// A system notification (Android; desktop uses the in-app toast and taskbar flash).
 #[cfg(not(target_os = "android"))]
 pub fn system_notify(_title: &str, _body: &str) {}
 #[cfg(target_os = "android")]
 pub fn system_notify(title: &str, body: &str) {
-    let r = (|| -> Result<(), jni::errors::Error> {
-        use jni::objects::{JObject, JValue};
-        let ctx = ndk_context::android_context();
-        let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }?;
-        let activity = unsafe { JObject::from_raw(ctx.context().cast()) };
-        let mut env = vm.attach_current_thread()?;
-        let class = check_job_class(&mut env, &activity)?;
+    // The application context: this also runs while the screen is closed (no activity then).
+    let r = with_bridge(|env, ctx, class| {
+        use jni::objects::JValue;
         let (t, b) = (env.new_string(title)?, env.new_string(body)?);
-        env.call_static_method(class, "post", "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V", &[JValue::Object(&activity), JValue::Object(&t), JValue::Object(&b)])?;
+        env.call_static_method(class, "post", "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V", &[JValue::Object(ctx), JValue::Object(&t), JValue::Object(&b)])?;
         Ok(())
-    })();
+    });
     if let Err(e) = r { tracing::warn!("notification failed: {e}"); }
 }
 
@@ -377,3 +449,16 @@ pub fn mic_allowed(ask: bool) -> bool {
 }
 /// Shown while waiting for the user to allow the microphone (the app retries when they have).
 pub const MIC_WAIT: &str = "allow Anarchia to use the microphone (your phone asks now)";
+
+/// The app is on screen (Android: between the activity's onResume and onPause). Desktop: always.
+pub fn app_visible() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        return with_activity(|env, activity| {
+            let class = load_class(env, activity, "org.anarchia.app.AnarchiaActivity")?;
+            Ok(env.call_static_method(class, "isVisible", "()Z", &[])?.z()?)
+        }).unwrap_or(false);
+    }
+    #[cfg(not(target_os = "android"))]
+    { true }
+}

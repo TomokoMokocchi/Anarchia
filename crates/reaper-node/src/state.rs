@@ -482,6 +482,8 @@ pub struct ServerView {
     /// My permission bits (`perm::*`).
     pub my_perms: u32,
     pub is_community: bool,
+    /// Anarchy server: its member limit (0 = none). No roles, moderation or settings there.
+    pub anarchy: Option<u32>,
 }
 
 // ---------------- encrypted file ----------------

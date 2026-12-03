@@ -5,6 +5,8 @@ edition = "2021"
 description = "Anarchia messaging engine: handshake, E2E send/receive, queue + retry, presence, persistence. Transport-agnostic (Tor lives in reaper-tor)."
 
 [dependencies]
+# Repository channels: each follower's copy is a bare git repository (pure Rust, every platform).
+gix = { version = "0.91", default-features = false, features = ["sha1", "revision", "merge"] }
 reaper-core = { path = "../reaper-core" }
 tokio = { version = "1", features = ["rt", "macros", "io-util", "sync", "time", "net"] }
 async-trait = "0.1"

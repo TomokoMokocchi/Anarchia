@@ -4,6 +4,13 @@
 #[no_mangle]
 fn android_main(app: reaper_desktop::AndroidApp) { reaper_desktop::android_main(app) }
 
+/// `static native void nativePaused()` in org.anarchia.app.AnarchiaActivity: the app went to the background.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "system" fn Java_org_anarchia_app_AnarchiaActivity_nativePaused(_env: jni::JNIEnv, _class: jni::objects::JClass) {
+    let _ = std::panic::catch_unwind(reaper_desktop::android_paused);
+}
+
 /// `static native String[] nativeCheck(String dataDir)` in org.anarchia.app.CheckJob: title, body, ...
 #[cfg(target_os = "android")]
 #[no_mangle]

@@ -133,6 +133,38 @@ pub enum Packet {
     /// over Tor) and my member file's link if I keep one. Members read these too, so newcomers are
     /// found without the host and without anyone passing them on.
     Joined { ticket: MemberTicket, link: Option<MailboxLink> },
+    // ---- appended in v5 ----
+    /// Who's in which voice channel right now? (Sent when I open a server; anyone who knows answers.)
+    VoiceAsk,
+    /// Answer: the people I know are in each voice channel (me included if I am).
+    VoiceRoster(Vec<(ChannelId, Vec<PublicId>)>),
+    /// I don't have this thread open, but these people do (as far as I know): try them.
+    ThreadKnown { thread: [u8; 16], open: Vec<PublicId> },
+    /// Where pings can wait for me when I can't be reached: my identity inbox (a commentable file in
+    /// my cloud), signed by me. Only shared if I turned "receive server pings through my cloud" on.
+    PingInbox(MailboxLink),
+    /// Repository channels (see docs/git-channels.md): I keep (or stopped keeping) a copy.
+    GitFollow { channel: ChannelId, on: bool },
+    /// The branches I have, each signed by whoever pushed it.
+    GitRefs { channel: ChannelId, refs: Vec<RefUpdate> },
+    /// Send me these commits (and what they need that I lack; I have `haves`).
+    GitWant { channel: ChannelId, wants: Vec<String>, haves: Vec<String> },
+    /// Git objects: (1 commit, 2 tree, 3 blob, 4 tag; raw data). Their ids are recomputed on arrival.
+    GitObjects { channel: ChannelId, objs: Vec<(u8, Vec<u8>)> },
+}
+
+/// A branch of a repository channel moved: signed by the member who pushed it there.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct RefUpdate { pub name: String, pub oid: String, pub prev: String, pub pusher: PublicId, pub at: u64, pub sig: Vec<u8> }
+fn ref_bytes(server: &ServerId, ch: &ChannelId, name: &str, oid: &str, prev: &str, at: u64) -> Vec<u8> { postcard::to_allocvec(&(b"anarchia-git-ref", server, ch, name, oid, prev, at)).unwrap() }
+impl RefUpdate {
+    pub fn new(me: &Identity, server: &ServerId, ch: &ChannelId, name: &str, oid: &str, prev: &str, at: u64) -> RefUpdate {
+        RefUpdate { name: name.into(), oid: oid.into(), prev: prev.into(), pusher: me.public(), at, sig: me.sign(&ref_bytes(server, ch, name, oid, prev, at)) }
+    }
+    pub fn verify(&self, server: &ServerId, ch: &ChannelId) -> bool {
+        self.name.len() <= 200 && !self.name.contains("..") && self.name.starts_with("heads/") && self.oid.len() == 40 && self.prev.len() <= 40
+            && self.pusher.verify(&ref_bytes(server, ch, &self.name, &self.oid, &self.prev, self.at), &self.sig).is_ok()
+    }
 }
 /// Messages a full thread's member hands out as a read-only preview.
 pub const PEEK_MSGS: usize = 30;
@@ -289,11 +321,89 @@ pub const MAX_THREAD_LIVE: usize = 30;
 
 /// Server names starting with this are group DMs (shown in the DM list, created from friends).
 pub const GROUP_PREFIX: &str = "👥 ";
+
+// ---- anarchy servers ----
+/// Anarchy servers: no roles, permissions, bans, kicks or mutes; anyone may post and make channels.
+/// The only setting is a member limit chosen when it's made, which can never change: it lives in
+/// the server's id (which nothing can change), after this marker. 0 = no limit.
+pub const ANARCHY_MAGIC: [u8; 4] = *b"ANR1";
+/// Shown in front of an anarchy server's name.
+pub const ANARCHY_PREFIX: &str = "Ⓐ ";
+/// Smallest member limit (a limit of 0 means none).
+pub const ANARCHY_MIN: u32 = 2;
+/// An anarchy server's member limit (0 = unlimited), or None for any other server.
+pub fn anarchy_limit(id: &ServerId) -> Option<u32> {
+    (id[..4] == ANARCHY_MAGIC).then(|| u32::from_le_bytes(id[4..8].try_into().unwrap()))
+}
+/// A new anarchy server id with member limit `limit` (0 = unlimited; otherwise at least 2).
+pub fn new_anarchy_id(limit: u32) -> ServerId {
+    let mut id = rand16();
+    id[..4].copy_from_slice(&ANARCHY_MAGIC);
+    let limit = if limit == 0 { 0 } else { limit.max(ANARCHY_MIN) };
+    id[4..8].copy_from_slice(&limit.to_le_bytes());
+    id
+}
+/// Anarchy: the hidden channel where everyone's "new channel" posts live (signed like any post).
+pub fn anarchy_channels_channel(id: &ServerId) -> ChannelId {
+    let h = blake3::hash(&[b"anarchia/anarchy-channels/".as_slice(), id].concat());
+    h.as_bytes()[..8].try_into().unwrap()
+}
+/// Anarchy: the id of the channel a "new channel" post (message `msg`) makes.
+pub fn anarchy_channel_id(msg: &[u8; 16]) -> ChannelId {
+    let h = blake3::hash(&[b"anarchia/anarchy-channel/".as_slice(), msg].concat());
+    h.as_bytes()[..8].try_into().unwrap()
+}
+const ANARCHY_CHANNEL_TAG: &str = "\u{1}channel\u{1}";
+const ANARCHY_CATEGORY_TAG: &str = "\u{1}category\u{1}";
+const ANARCHY_RENAME_TAG: &str = "\u{1}rename\u{1}";
+fn hex8(b: &[u8; 8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
+fn unhex8(s: &str) -> Option<[u8; 8]> {
+    if s.len() != 16 { return None; }
+    let mut out = [0u8; 8];
+    for i in 0..8 { out[i] = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?; }
+    Some(out)
+}
+fn clean_name(name: &str) -> String { name.trim().chars().take(48).collect() }
+fn ok_name(n: &str) -> Option<&str> { let n = n.trim(); (!n.is_empty() && n.chars().count() <= 48).then_some(n) }
+/// The body of a "new channel" post (in category `cat`, or none).
+pub fn anarchy_channel_body(name: &str) -> String { format!("{ANARCHY_CHANNEL_TAG}{}", clean_name(name)) }
+pub fn anarchy_channel_body_in(name: &str, cat: Option<[u8; 8]>) -> String {
+    match cat { Some(c) => format!("{ANARCHY_CHANNEL_TAG}{}\u{1}{}", hex8(&c), clean_name(name)), None => anarchy_channel_body(name) }
+}
+/// A "new channel" post: (its category, if any; its name).
+pub fn anarchy_channel_def(body: &str) -> Option<(Option<[u8; 8]>, &str)> {
+    let rest = body.strip_prefix(ANARCHY_CHANNEL_TAG)?;
+    if let Some((c, n)) = rest.split_once('\u{1}') { if let Some(cat) = unhex8(c) { return ok_name(n).map(|n| (Some(cat), n)); } }
+    ok_name(rest).map(|n| (None, n))
+}
+/// The channel name in a "new channel" post.
+pub fn anarchy_channel_name(body: &str) -> Option<&str> { anarchy_channel_def(body).map(|x| x.1) }
+/// The body of a "new category" post.
+pub fn anarchy_category_body(name: &str) -> String { format!("{ANARCHY_CATEGORY_TAG}{}", clean_name(name)) }
+pub fn anarchy_category_name(body: &str) -> Option<&str> { body.strip_prefix(ANARCHY_CATEGORY_TAG).and_then(ok_name) }
+/// The id of the category a "new category" post (message `msg`) makes.
+pub fn anarchy_category_id(msg: &[u8; 16]) -> [u8; 8] {
+    let h = blake3::hash(&[b"anarchia/anarchy-category/".as_slice(), msg].concat());
+    h.as_bytes()[..8].try_into().unwrap()
+}
+/// The body of a "rename category" post (only its creator's count).
+pub fn anarchy_rename_body(cat: [u8; 8], name: &str) -> String { format!("{ANARCHY_RENAME_TAG}{}\u{1}{}", hex8(&cat), clean_name(name)) }
+pub fn anarchy_rename_def(body: &str) -> Option<([u8; 8], &str)> {
+    let (c, n) = body.strip_prefix(ANARCHY_RENAME_TAG)?.split_once('\u{1}')?;
+    Some((unhex8(c)?, ok_name(n)?))
+}
+/// A category's posts (making or renaming it) can't be deleted: categories are never removed.
+pub fn anarchy_undeletable(body: &str) -> bool { body.starts_with(ANARCHY_CATEGORY_TAG) || body.starts_with(ANARCHY_RENAME_TAG) }
+/// Most channels an anarchy server lists (the oldest win).
+pub const ANARCHY_MAX_CHANNELS: usize = 500;
 pub fn is_group(name: &str) -> bool { name.starts_with(GROUP_PREFIX) }
 
 /// Channel names starting with this are voice channels (older versions just show them as text channels).
 pub const VOICE_PREFIX: &str = "🔊 ";
 pub fn is_voice_channel(name: &str) -> bool { name.starts_with(VOICE_PREFIX) }
+/// A repository channel: a git repository every follower keeps a copy of (see docs/git-channels.md).
+pub const REPO_PREFIX: &str = "📦 ";
+pub fn is_repo_channel(name: &str) -> bool { name.starts_with(REPO_PREFIX) }
 /// Most people in any voice call at once: server voice channels and group-DM calls (it's a mesh:
 /// everyone sends to everyone, so this keeps each person's upload to 4 streams).
 pub const MAX_VOICE: usize = 5;
@@ -328,7 +438,19 @@ pub struct BulletinExtra {
     /// Profile cards (the host's), written after the deletions.
     #[serde(skip)]
     pub cards: Vec<MemberCard>,
+    /// Repository channels the host follows: their branches (signed by whoever pushed), written after
+    /// the cards, so members who were away know what's new and fetch it from any follower.
+    #[serde(skip)]
+    pub repos: Vec<(ChannelId, Vec<RefUpdate>)>,
+    /// Google Drive: the host's comment boards, in order (each also links to the next). Members
+    /// leave notices on the emptiest one they can, so no single file gets too many comments.
+    /// Written after the repositories, so older readers ignore it.
+    #[serde(skip)]
+    pub boards: Vec<crate::mailbox::Endpoint>,
 }
+/// Most comment boards a host keeps (they start at `BOARDS_START` and double as they fill).
+pub const BOARDS_MAX: usize = 320;
+pub const BOARDS_START: usize = 10;
 pub const BULLETIN_IMAGES: usize = 5;
 pub const BULLETIN_IMAGE_MAX: u64 = 2 * 1024 * 1024;
 /// A bulletin extra from before `images` existed.
@@ -351,6 +473,13 @@ impl MailboxLink {
 /// the server key (so the cloud provider and outsiders can't read it) and signed by the member.
 const NOTICE: &str = "anarchia-notice:";
 /// Any notice packet as comment text (a new thread goes as `Packet::RelayThread`).
+/// A ping left as a comment on someone's identity inbox: which server, and the messages sealed to them.
+const PING_TAG: &str = "anarchia-ping:";
+pub fn ping_text(server: &ServerId, sealed: &[u8]) -> String { format!("{PING_TAG}{}", B64.encode(postcard::to_allocvec(&(server, sealed)).unwrap_or_default())) }
+pub fn ping_parse(text: &str) -> Option<(ServerId, Vec<u8>)> {
+    let b = B64.decode(text.trim().strip_prefix(PING_TAG)?).ok()?;
+    postcard::from_bytes::<(ServerId, Vec<u8>)>(&b).ok().filter(|(_, s)| s.len() <= 64 * 1024)
+}
 pub fn notice_text(key: &[u8; 32], p: &Packet) -> String { format!("{NOTICE}{}", B64.encode(seal_with(key, p))) }
 pub fn notice_packet(key: &[u8; 32], text: &str) -> Option<Packet> {
     let d = B64.decode(text.trim().strip_prefix(NOTICE)?.trim()).ok()?;
@@ -391,6 +520,14 @@ impl MailboxFile {
         let shared = eph.diffie_hellman(&x25519_dalek::PublicKey::from(xp)).to_bytes();
         let body = seal_blob(&box_key(&shared, server, u64::MAX, to), &postcard::to_allocvec(msgs).ok()?);
         Some([&eph_pub[..], &body].concat())
+    }
+    /// One entry sealed with `seal_for` (e.g. a ping left as a comment): the messages, if it's mine.
+    pub fn open_sealed(me: &Identity, server: &ServerId, e: &[u8]) -> Vec<ServerMsg> {
+        if e.len() < 32 { return vec![]; }
+        let secret = x25519_dalek::StaticSecret::from(me.x25519_secret());
+        let eph: [u8; 32] = e[..32].try_into().unwrap();
+        let shared = secret.diffie_hellman(&x25519_dalek::PublicKey::from(eph)).to_bytes();
+        open_blob(&box_key(&shared, server, u64::MAX, &me.public()), &e[32..]).and_then(|pt| postcard::from_bytes::<Vec<ServerMsg>>(&pt).ok()).unwrap_or_default()
     }
     /// Try every entry; return the messages sealed to me.
     pub fn open_mine(&self, me: &Identity) -> Vec<ServerMsg> {
@@ -485,6 +622,8 @@ impl BulletinFile {
         pt.extend(postcard::to_allocvec(&extra.pics).unwrap());
         pt.extend(postcard::to_allocvec(&extra.deletes).unwrap());
         pt.extend(postcard::to_allocvec(&extra.cards).unwrap());
+        pt.extend(postcard::to_allocvec(&extra.repos).unwrap());
+        pt.extend(postcard::to_allocvec(&extra.boards).unwrap());
         seal_blob(key, &pt)
     }
     /// Open it and check it's really from the owner of `server`.
@@ -501,9 +640,13 @@ impl BulletinFile {
                 e.pics = pics.into_iter().filter(|p| p.verify()).collect();
                 let (dels, tail) = postcard::take_from_bytes::<Vec<([u8; 16], PublicId, Vec<u8>)>>(tail).unwrap_or_default();
                 e.deletes = dels.into_iter().filter(|(id, who, sig)| verify_delete(who, id, sig)).collect();
-                e.cards = postcard::from_bytes::<Vec<MemberCard>>(tail).unwrap_or_default().into_iter().filter(|c| c.verify()).collect();
+                let (cards, tail) = postcard::take_from_bytes::<Vec<MemberCard>>(tail).unwrap_or_default();
+                e.cards = cards.into_iter().filter(|c| c.verify()).collect();
+                let (repos, tail) = postcard::take_from_bytes::<Vec<(ChannelId, Vec<RefUpdate>)>>(tail).unwrap_or_default();
+                e.repos = repos.into_iter().take(64).map(|(c, r)| (c, r.into_iter().filter(|u| u.verify(server, &c)).take(200).collect())).collect();
+                e.boards = postcard::from_bytes::<Vec<crate::mailbox::Endpoint>>(tail).unwrap_or_default().into_iter().take(BOARDS_MAX).filter(|b| b.provider.len() <= 32 && b.locator.len() <= 512).collect();
                 e
-            }).or_else(|| postcard::from_bytes(rest).ok()).or_else(|| postcard::from_bytes::<BulletinExtraV1>(rest).ok().map(|o| BulletinExtra { tickets: o.tickets, msgs: o.msgs, mailboxes: o.mailboxes, layout: o.layout, images: vec![], pics: vec![], deletes: vec![], cards: vec![] })).unwrap_or_default()
+            }).or_else(|| postcard::from_bytes(rest).ok()).or_else(|| postcard::from_bytes::<BulletinExtraV1>(rest).ok().map(|o| BulletinExtra { tickets: o.tickets, msgs: o.msgs, mailboxes: o.mailboxes, layout: o.layout, images: vec![], pics: vec![], deletes: vec![], cards: vec![], repos: vec![], boards: vec![] })).unwrap_or_default()
         };
         Some((b, extra))
     }
@@ -531,6 +674,8 @@ impl ServerMeta {
 /// deterministically so every member converges.
 pub fn accept_meta(cur: &ServerMeta, new: &ServerMeta) -> bool {
     if new.server != cur.server || new.owner != cur.owner { return false; }
+    // Anarchy: what it was made with is final (the creator can't rename it, ban anyone, ...).
+    if anarchy_limit(&cur.server).is_some() { return false; }
     if new.version < cur.version || (new.version == cur.version && new.sig <= cur.sig) { return false; }
     new.verify().is_ok() && new.sane().is_ok()
 }
@@ -575,18 +720,73 @@ pub struct ServerFile {
 }
 
 impl ServerFile {
-    pub fn layout(&self) -> Layout { self.layout.clone().unwrap_or_else(|| Layout::empty(self.id(), self.meta.owner)) }
+    pub fn layout(&self) -> Layout {
+        // Anarchy: no roles or bans; the categories are everyone's "new category" posts.
+        if self.is_anarchy() { let mut l = Layout::empty(self.id(), self.meta.owner); l.categories = self.anarchy_categories(); return l; }
+        self.layout.clone().unwrap_or_else(|| Layout::empty(self.id(), self.meta.owner))
+    }
+    /// Anarchy: the categories (oldest first), each with its newest name from its creator and the
+    /// channels made in it.
+    pub fn anarchy_categories(&self) -> Vec<Category> {
+        let sys = anarchy_channels_channel(&self.id());
+        let mut posts: Vec<&ServerMsg> = self.messages.iter().filter(|m| m.channel == sys).collect();
+        posts.sort_by(|a, b| a.sent_at.cmp(&b.sent_at).then(a.id.cmp(&b.id)));
+        let mut cats: Vec<(Category, PublicId)> = vec![];
+        for m in &posts {
+            if cats.len() >= ANARCHY_MAX_CHANNELS { break; }
+            if let Some(n) = anarchy_category_name(&m.body) { cats.push((Category { id: anarchy_category_id(&m.id), name: n.to_string(), channels: vec![] }, m.author)); }
+        }
+        for m in &posts {
+            if let Some((cat, n)) = anarchy_rename_def(&m.body) {
+                if let Some((c, _)) = cats.iter_mut().find(|(c, by)| c.id == cat && *by == m.author) { c.name = n.to_string(); }
+            }
+        }
+        let listed: Vec<ChannelId> = self.channels().iter().map(|c| c.id).collect();
+        for m in &posts {
+            if let Some((Some(cat), _)) = anarchy_channel_def(&m.body) {
+                let ch = anarchy_channel_id(&m.id);
+                if !listed.contains(&ch) { continue; }
+                if let Some((c, _)) = cats.iter_mut().find(|(c, _)| c.id == cat) { c.channels.push(ch); }
+            }
+        }
+        cats.into_iter().map(|x| x.0).collect()
+    }
+    /// Anarchy: who made channel `ch` (None: the creator's first channel, or not a made one).
+    pub fn anarchy_channel_creator(&self, ch: &ChannelId) -> Option<(PublicId, [u8; 16])> {
+        let sys = anarchy_channels_channel(&self.id());
+        self.messages.iter().find(|m| m.channel == sys && anarchy_channel_def(&m.body).is_some() && anarchy_channel_id(&m.id) == *ch).map(|m| (m.author, m.id))
+    }
+    /// Anarchy: who made category `cat`.
+    pub fn anarchy_category_creator(&self, cat: &[u8; 8]) -> Option<PublicId> {
+        let sys = anarchy_channels_channel(&self.id());
+        self.messages.iter().find(|m| m.channel == sys && anarchy_category_name(&m.body).is_some() && anarchy_category_id(&m.id) == *cat).map(|m| m.author)
+    }
     /// The owner's channels and the ones moderators made.
     pub fn channels(&self) -> Vec<Channel> {
         let mut v = self.meta.channels.clone();
+        // Anarchy: anyone's "new channel" posts (the channel's id comes from the post's), the oldest first.
+        if self.is_anarchy() {
+            let sys = anarchy_channels_channel(&self.id());
+            let mut defs: Vec<&ServerMsg> = self.messages.iter().filter(|m| m.channel == sys).collect();
+            defs.sort_by(|a, b| a.sent_at.cmp(&b.sent_at).then(a.id.cmp(&b.id)));
+            for m in defs {
+                if v.len() >= ANARCHY_MAX_CHANNELS { break; }
+                let id = anarchy_channel_id(&m.id);
+                if let Some((_, n)) = anarchy_channel_def(&m.body) { if !v.iter().any(|c| c.id == id) { v.push(Channel { id, name: n.to_string() }); } }
+            }
+            return v;
+        }
         if let Some(l) = &self.layout { v.extend(l.channels.iter().filter(|c| !self.meta.channels.iter().any(|x| x.id == c.id)).cloned()); }
         v
     }
-    pub fn is_banned(&self, id: &PublicId) -> bool { self.meta.banned.contains(id) || self.layout.as_ref().map_or(false, |l| l.banned.contains(id)) }
-    pub fn perms_of(&self, id: &PublicId) -> u32 { self.layout().perms_of(&self.meta.owner, id) }
+    /// Nobody is banned from an anarchy server.
+    pub fn is_banned(&self, id: &PublicId) -> bool { !self.is_anarchy() && (self.meta.banned.contains(id) || self.layout.as_ref().map_or(false, |l| l.banned.contains(id))) }
+    /// Nobody has permissions in an anarchy server (its creator neither).
+    pub fn perms_of(&self, id: &PublicId) -> u32 { if self.is_anarchy() { 0 } else { self.layout().perms_of(&self.meta.owner, id) } }
     pub fn can(&self, id: &PublicId, p: u32) -> bool { self.perms_of(id) & p != 0 }
     /// A new layout, changed by me (if I'm allowed to make that change).
     pub fn edit_layout(&self, me: &Identity, f: impl FnOnce(&mut Layout)) -> Result<Layout> {
+        if self.is_anarchy() { return Err(Error::NotAllowed("an anarchy server has no roles, permissions or moderation")); }
         let cur = self.layout();
         let mut l = cur.clone();
         f(&mut l);
@@ -600,7 +800,7 @@ impl ServerFile {
     /// Should `new` replace the layout I have?
     pub fn accept_layout(&self, new: &Layout) -> bool {
         let cur = self.layout();
-        if new.server != self.id() { return false; }
+        if new.server != self.id() || self.is_anarchy() { return false; }
         if self.layout.is_some() && (new.version < cur.version || (new.version == cur.version && new.sig <= cur.sig)) { return false; }
         new.editor.verify(&layout_bytes(new), &new.sig).is_ok() && self.layout_allowed(&cur, new)
     }
@@ -644,12 +844,27 @@ impl ServerFile {
         Ok(f)
     }
     pub fn id(&self) -> ServerId { self.meta.server }
+    /// An anarchy server (see `ANARCHY_MAGIC`)?
+    pub fn is_anarchy(&self) -> bool { anarchy_limit(&self.meta.server).is_some() }
+    /// Its member limit (0 = unlimited); None for other servers.
+    pub fn anarchy_limit(&self) -> Option<u32> { anarchy_limit(&self.meta.server) }
+    /// A new anarchy server: `limit` members at most (0 = unlimited, else at least 2), forever.
+    pub fn create_anarchy(me: &Identity, my_name: &str, my_onion: &str, name: &str, icon: Option<Vec<u8>>, limit: u32) -> Result<ServerFile> {
+        let name = name.trim().trim_start_matches(ANARCHY_PREFIX);
+        let mut f = Self::create(me, my_name, my_onion, &format!("{ANARCHY_PREFIX}{name}"), icon)?;
+        f.meta.server = new_anarchy_id(limit);
+        f.meta.sig = me.sign(&f.meta.signing_bytes());
+        f.tickets.clear();
+        let t = f.ticket(me, my_name, my_onion, 0, false);
+        f.merge_tickets(vec![t]);
+        Ok(f)
+    }
 
     /// Current members: latest ticket per person, not left, not banned, first 5 by join time.
     pub fn members(&self) -> Vec<Member> {
         let mut v: Vec<&MemberTicket> = self.tickets.iter().filter(|t| !t.left && !self.is_banned(&t.member.id)).collect();
         v.sort_by(|a, b| (a.member.id != self.meta.owner).cmp(&(b.member.id != self.meta.owner)).then(a.joined_at.cmp(&b.joined_at)).then(a.member.id.0.cmp(&b.member.id.0)));
-        let cap = if self.is_community() { usize::MAX } else { MAX_MEMBERS };
+        let cap = match self.anarchy_limit() { Some(0) => usize::MAX, Some(n) => n as usize, None if self.is_community() => usize::MAX, None => MAX_MEMBERS };
         v.into_iter().take(cap).map(|t| t.member.clone()).collect()
     }
     pub fn is_community(&self) -> bool { is_community(&self.meta.name) }
@@ -662,6 +877,8 @@ impl ServerFile {
     /// with "Post in announcement channels"; anyone in thread channels (= start a thread) and threads.
     /// A channel limited to some roles: those roles, admins and the owner.
     pub fn may_post(&self, author: &PublicId, ch: &ChannelId) -> bool {
+        // Anarchy: anyone, anywhere (the hidden "new channel" channel too).
+        if self.is_anarchy() { let _ = author; return *ch == anarchy_channels_channel(&self.id()) || self.channels().iter().any(|c| &c.id == ch) || self.thread_of(ch).is_some(); }
         let chans = self.channels();
         let Some(c) = chans.iter().find(|c| &c.id == ch) else { return self.thread_of(ch).is_some() };
         let p = self.perms_of(author);
@@ -671,14 +888,19 @@ impl ServerFile {
                 return p & perm::ADMIN != 0 || only.iter().any(|r| mine.contains(r));
             }
         }
-        // Voice channels: anyone (unless limited to some roles, above).
-        is_voice_channel(&c.name) || !self.is_community() || is_thread_channel(&c.name) || p & perm::POST != 0
+        // Voice and repository channels: anyone (unless limited to some roles, above).
+        is_voice_channel(&c.name) || is_repo_channel(&c.name) || !self.is_community() || is_thread_channel(&c.name) || p & perm::POST != 0
     }
     pub fn is_member(&self, id: &PublicId) -> bool { self.members().iter().any(|m| &m.id == id) }
     pub fn member(&self, id: &PublicId) -> Option<Member> { self.members().into_iter().find(|m| &m.id == id) }
     pub fn ticket_of(&self, id: &PublicId) -> Option<&MemberTicket> { self.tickets.iter().find(|t| &t.member.id == id) }
     /// Would `id` get a seat if they joined now?
-    pub fn has_room_for(&self, id: &PublicId) -> bool { self.is_community() || self.is_member(id) || self.members().len() < MAX_MEMBERS }
+    pub fn has_room_for(&self, id: &PublicId) -> bool {
+        match self.anarchy_limit() {
+            Some(limit) => limit == 0 || self.is_member(id) || self.members().len() < limit as usize,
+            None => self.is_community() || self.is_member(id) || self.members().len() < MAX_MEMBERS,
+        }
+    }
 
     /// A new ticket for me (join, update, or leave). `now` = join time if this is my first.
     pub fn ticket(&self, me: &Identity, name: &str, onion: &str, now: u64, left: bool) -> MemberTicket {
@@ -709,6 +931,7 @@ impl ServerFile {
     /// Owner only: a new signed meta.
     pub fn edit(&self, me: &Identity, f: impl FnOnce(&mut ServerMeta)) -> Result<ServerMeta> {
         if me.public() != self.meta.owner { return Err(Error::FriendString("only the server owner can do that")); }
+        if self.is_anarchy() { return Err(Error::NotAllowed("an anarchy server can't be changed (its member limit is the only setting, chosen when it was made)")); }
         let mut m = self.meta.clone();
         f(&mut m);
         m.version = self.meta.version + 1;
@@ -732,7 +955,8 @@ impl ServerFile {
             if self.messages.iter().any(|x| x.id == m.id) { continue; }
             if !self.may_post(&m.author, &m.channel) { continue; }
             // Communities have too many members to always know everyone's ticket: a valid signature is enough there.
-            if (self.ticket_of(&m.author).is_none() && !self.is_community()) || (self.is_banned(&m.author) && !vouched) || m.verify().is_err() { continue; }
+            // (Anarchy: posts travel hop by hop, maybe ahead of their author's ticket: a valid signature is enough too.)
+            if (self.ticket_of(&m.author).is_none() && !self.is_community() && !self.is_anarchy()) || (self.is_banned(&m.author) && !vouched) || m.verify().is_err() { continue; }
             fresh.push(m.clone());
             self.messages.push(m);
         }
@@ -744,6 +968,9 @@ impl ServerFile {
         let all = self.channels();
         let forums: Vec<ChannelId> = all.iter().filter(|c| is_thread_channel(&c.name)).map(|c| c.id).collect();
         let mut chans: Vec<(ChannelId, usize)> = all.iter().map(|c| (c.id, if forums.contains(&c.id) { KEEP_THREADS } else { KEEP_PER_CHANNEL })).collect();
+        // Anarchy: the "new channel" posts are the channel list: keep them all.
+        let sys = self.is_anarchy().then(|| anarchy_channels_channel(&self.id()));
+        if let Some(sys) = sys { chans.push((sys, ANARCHY_MAX_CHANNELS * 2)); }
         // Threads of the forum channels count as channels too (while their starter is kept).
         let threads: Vec<ChannelId> = self.messages.iter().filter(|m| forums.contains(&m.channel)).map(|m| thread_channel(&m.id)).collect();
         chans.extend(threads.into_iter().map(|t| (t, KEEP_PER_CHANNEL)));
@@ -755,7 +982,7 @@ impl ServerFile {
             }
         }
         // Replies whose thread starter is gone go too.
-        let alive: std::collections::HashSet<ChannelId> = all.iter().map(|c| c.id)
+        let alive: std::collections::HashSet<ChannelId> = all.iter().map(|c| c.id).chain(sys)
             .chain(self.messages.iter().filter(|m| forums.contains(&m.channel)).map(|m| thread_channel(&m.id))).collect();
         self.messages.retain(|m| alive.contains(&m.channel));
     }
@@ -1230,5 +1457,88 @@ mod invite_tests {
         assert_eq!(InviteCard::find(&msg), Some(card.clone()));
         assert_eq!(card.server(), Some(f.id()));
         assert!(InviteCard::find("anarchia-invite1:garbage").is_none());
+    }
+}
+
+#[cfg(test)]
+mod anarchy_tests {
+    use super::*;
+    use crate::identity::Identity;
+
+    #[test]
+    fn limit_lives_in_the_id_and_is_kept() {
+        let me = Identity::generate();
+        let f = ServerFile::create_anarchy(&me, "Ann", "a.onion", "Wild", None, 3).unwrap();
+        assert!(f.is_anarchy() && f.anarchy_limit() == Some(3) && f.meta.verify().is_ok());
+        assert!(f.meta.name.starts_with(ANARCHY_PREFIX));
+        assert_eq!(anarchy_limit(&new_anarchy_id(1)), Some(ANARCHY_MIN), "at least 2");
+        assert_eq!(anarchy_limit(&new_anarchy_id(0)), Some(0), "0 = unlimited");
+        let normal = ServerFile::create(&me, "Ann", "a.onion", "Plain", None).unwrap();
+        assert!(!normal.is_anarchy());
+    }
+
+    #[test]
+    fn member_limit_then_full() {
+        let me = Identity::generate();
+        let mut f = ServerFile::create_anarchy(&me, "Ann", "a.onion", "Two", None, 2).unwrap();
+        let bob = Identity::generate();
+        assert!(f.has_room_for(&bob.public()));
+        let t = f.ticket(&bob, "Bob", "b.onion", 5, false); f.merge_tickets(vec![t]);
+        assert_eq!(f.members().len(), 2);
+        assert!(!f.has_room_for(&Identity::generate().public()), "full at 2");
+        // Unlimited: well past the normal 20.
+        let mut big = ServerFile::create_anarchy(&me, "Ann", "a.onion", "Big", None, 0).unwrap();
+        for i in 0..40 { let p = Identity::generate(); let t = big.ticket(&p, "x", "x.onion", i, false); big.merge_tickets(vec![t]); }
+        assert_eq!(big.members().len(), 41);
+        assert!(big.has_room_for(&Identity::generate().public()));
+    }
+
+    #[test]
+    fn anyone_posts_and_makes_channels_nobody_moderates() {
+        let me = Identity::generate();
+        let mut f = ServerFile::create_anarchy(&me, "Ann", "a.onion", "Free", None, 0).unwrap();
+        let bob = Identity::generate();
+        let t = f.ticket(&bob, "Bob", "b.onion", 5, false); f.merge_tickets(vec![t]);
+        assert_eq!(f.perms_of(&me.public()), 0, "not even the creator");
+        assert_eq!(f.perms_of(&bob.public()), 0);
+        // Bob makes a channel by posting in the hidden channel; then posts in it.
+        let sys = anarchy_channels_channel(&f.id());
+        let def = ServerMsg::new(&bob, "Bob", sys, &anarchy_channel_body("memes"), 10);
+        assert_eq!(f.merge(vec![def.clone()]).len(), 1);
+        let ch = f.channels().into_iter().find(|c| c.name == "memes").expect("Bob's channel").id;
+        assert_eq!(ch, anarchy_channel_id(&def.id));
+        let post = ServerMsg::new(&bob, "Bob", ch, "hello", 11);
+        assert_eq!(f.merge(vec![post]).len(), 1);
+        // A stranger's post (no ticket yet: it came hop by hop) still counts.
+        let carol = Identity::generate();
+        assert_eq!(f.merge(vec![ServerMsg::new(&carol, "Carol", ch, "hi from afar", 12)]).len(), 1);
+        // Bans don't exist here.
+        f.meta.banned.push(bob.public());
+        assert!(!f.is_banned(&bob.public()));
+        // The creator can't change anything, and nobody's changes are taken.
+        assert!(f.edit(&me, |m| m.name = "Mine".into()).is_err());
+        assert!(f.edit_layout(&me, |_| {}).is_err());
+        let mut forged = f.meta.clone(); forged.version += 1; forged.name = "Renamed".into(); forged.sig = me.sign(&forged.signing_bytes());
+        assert!(!accept_meta(&f.meta, &forged));
+        // Lots of posts later, the channel list stays.
+        for i in 0..(KEEP_PER_CHANNEL as u64 + 50) { f.merge(vec![ServerMsg::new(&bob, "Bob", ch, "spam", 100 + i)]); }
+        assert!(f.channels().iter().any(|c| c.name == "memes"), "channel list never trimmed away");
+        // Categories: Bo makes one and a channel in it; only Bo's renames count.
+        let cat_post = ServerMsg::new(&bob, "Bob", sys, &anarchy_category_body("Fun"), 500);
+        f.merge(vec![cat_post.clone()]);
+        let cat = anarchy_category_id(&cat_post.id);
+        let inside = ServerMsg::new(&carol, "Carol", sys, &anarchy_channel_body_in("games", Some(cat)), 501);
+        f.merge(vec![inside.clone()]);
+        let l = f.layout();
+        assert_eq!(l.categories.len(), 1);
+        assert_eq!(l.categories[0].name, "Fun");
+        assert_eq!(l.categories[0].channels, vec![anarchy_channel_id(&inside.id)], "Carol's channel is in Bo's category");
+        assert_eq!(f.anarchy_category_creator(&cat), Some(bob.public()));
+        assert_eq!(f.anarchy_channel_creator(&anarchy_channel_id(&inside.id)).map(|x| x.0), Some(carol.public()));
+        f.merge(vec![ServerMsg::new(&carol, "Carol", sys, &anarchy_rename_body(cat, "Carol's now"), 502)]);
+        assert_eq!(f.layout().categories[0].name, "Fun", "not Carol's to rename");
+        f.merge(vec![ServerMsg::new(&bob, "Bob", sys, &anarchy_rename_body(cat, "Fun & games"), 503)]);
+        assert_eq!(f.layout().categories[0].name, "Fun & games", "Bo renames his own");
+        assert!(anarchy_undeletable(&cat_post.body));
     }
 }

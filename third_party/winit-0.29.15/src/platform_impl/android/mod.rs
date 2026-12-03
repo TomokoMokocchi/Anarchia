@@ -136,6 +136,11 @@ impl RedrawRequester {
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
 pub struct KeyEventExtra {}
 
+// (Anarchia patch) see `allow_event_loop_recreation_android`.
+impl<T: 'static> Drop for EventLoop<T> {
+    fn drop(&mut self) { crate::event_loop::allow_event_loop_recreation_android(); }
+}
+
 pub struct EventLoop<T: 'static> {
     android_app: AndroidApp,
     window_target: event_loop::EventLoopWindowTarget<T>,
@@ -293,9 +298,12 @@ impl<T: 'static> EventLoop<T> {
                     warn!("TODO: forward onStop notification to application");
                 }
                 MainEvent::Destroy => {
-                    // XXX: maybe exit mainloop to drop things before being
-                    // killed by the OS?
-                    warn!("TODO: forward onDestroy notification to application");
+                    // (Anarchia patch) The activity is being destroyed: Android's onDestroy waits
+                    // for android_main to return, so end the loop (the app gets LoopExiting and
+                    // can keep its engine running in the background). Without this, onDestroy
+                    // blocks forever and the app stops responding.
+                    debug!("App Destroyed - exiting the event loop");
+                    self.window_target.p.exit();
                 }
                 MainEvent::InsetsChanged { .. } => {
                     // XXX: how to forward this state to applications?

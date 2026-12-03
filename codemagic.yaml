@@ -1,0 +1,43 @@
+# Codemagic (codemagic.io) builds for Apple platforms: connect this repository in Codemagic, then
+# start "macOS app" from its dashboard (or on every push to main, see `triggering`).
+# The .dmg is attached to the build as an artifact.
+#
+# iOS: queued (needs the iOS app wrapper first: the egui app as an iOS target plus an Xcode project
+# for signing). The workflow will go here as `ios-app`.
+workflows:
+  mac-app:
+    name: macOS app
+    instance_type: mac_mini_m2
+    max_build_duration: 90
+    triggering:
+      events: [push]
+      branch_patterns:
+        - pattern: main
+          include: true
+      cancel_previous_builds: true
+    environment:
+      vars:
+        CARGO_TERM_COLOR: always
+    cache:
+      cache_paths:
+        - $HOME/.cargo/registry
+        - $HOME/.cargo/git
+        - $CM_BUILD_DIR/target
+    scripts:
+      - name: Rust
+        script: |
+          if ! command -v rustup >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          source "$HOME/.cargo/env"
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Engine tests
+        script: |
+          source "$HOME/.cargo/env"
+          cargo test --release --target aarch64-apple-darwin -p reaper-core -p reaper-node -p reaper-cloud
+      - name: Anarchia.app and Anarchia.dmg
+        script: |
+          source "$HOME/.cargo/env"
+          bash tools/mac/build-mac.sh
+    artifacts:
+      - dist/Anarchia.dmg

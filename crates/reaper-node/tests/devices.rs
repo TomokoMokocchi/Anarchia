@@ -413,3 +413,89 @@ async fn main_address_follows_the_online_device() {
     wait_until("and Bob's message", || has_text(&a, b.my_id(), "pc is off")).await;
     a.shutdown(); a2.shutdown(); b.shutdown(); c.shutdown();
 }
+
+/// The first device is off (or lost): the second one takes over writing the cloud by itself, so a
+/// text to a friend who's away still reaches them through the cloud.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn second_device_writes_the_cloud_when_the_first_is_gone() {
+    let (net, cloud) = (MemNet::new(), MemCloud::new());
+    let (da, db, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ccfg = || NodeConfig { tick: Some(Duration::from_millis(200)), backup_reader: Some(cloud.clone()), backup_grace_secs: Some(0), ..Default::default() };
+    let open = |dir: &Path, name: &str, onion: &str| {
+        let (tr, incoming) = net.host(onion);
+        let (n, e) = Node::open(dir, "passphrase1", name, tr, incoming, ccfg()).unwrap();
+        n.set_backup_store(Some(cloud.store(name)));
+        let mut s = n.settings(); s.mailbox_poll_secs = 1; n.set_settings(s);
+        n.transport_ready();
+        (n, e)
+    };
+    let (a, _ea) = open(da.path(), "Ann", "wa1.onion");
+    let (b, _eb) = open(db.path(), "Bob", "wb.onion");
+    friends(&a, &b).await;
+    let (aid, bid) = (a.my_id(), b.my_id());
+    a.set_backup(bid, true).await.unwrap();
+    wait_until("Bob knows Ann's share", || b.contacts()[0].backup_theirs).await;
+    let (a2, _e2) = link_with(&net, &a, d2.path(), "wa2.onion", ccfg()).await;
+    a2.set_backup_store(Some(cloud.store("Ann")));
+    wait_until("Bob knows both devices", || b.friend_devices(aid).len() == 2).await;
+    // Ann's first device is gone for good. Bob is away too.
+    a.shutdown(); net.take_offline("wa1.onion");
+    b.shutdown(); net.take_offline("wb.onion");
+    tokio::time::sleep(Duration::from_secs(6)).await; // (the first device stops counting as alive)
+    a2.send_text(bid, "only my phone is left", None).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    a2.shutdown(); net.take_offline("wa2.onion");
+    let (b2, _eb2) = open(db.path(), "Bob", "wb.onion");
+    wait_until("Bob reads it from Ann's cloud", || has_text(&b2, aid, "only my phone is left")).await;
+    b2.shutdown();
+}
+
+/// Settings follow me between my devices (the newest change wins); what's about one device
+/// (folders, audio devices, online status) stays on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settings_between_devices() {
+    let net = MemNet::new();
+    let (da, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, _ea) = start(&net, da.path(), "Ann", "sa1.onion");
+    let (a2, _e2) = link(&net, &a, d2.path(), "sa2.onion").await;
+    let mut s2 = a2.settings(); s2.voice.input_device = Some("Phone mic".into()); a2.set_settings(s2);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut s = a.settings();
+    s.language = "de".into();
+    s.appearance.compact = true;
+    s.voice.input_device = Some("Desk mic".into());
+    a.set_settings(s);
+    wait_until("the phone has the new settings", || { let x = a2.settings(); x.language == "de" && x.appearance.compact }).await;
+    assert_eq!(a2.settings().voice.input_device.as_deref(), Some("Phone mic"), "audio devices stay per device");
+    // And back the other way.
+    let mut s = a2.settings(); s.appearance.compact = false; a2.set_settings(s);
+    wait_until("the PC has the phone's change", || !a.settings().appearance.compact).await;
+    assert_eq!(a.settings().language, "de");
+    a.shutdown(); a2.shutdown();
+}
+
+/// Pins are mine only: they follow me to my other devices (both ways, the newest change wins) and
+/// nobody else ever gets them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pins_follow_me_to_my_devices_only() {
+    let net = MemNet::new();
+    let (da, d2, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, _ea) = start(&net, da.path(), "Ann", "pin1.onion");
+    a.transport_ready();
+    let (b, _eb) = start(&net, db.path(), "Bo", "pinb.onion");
+    b.transport_ready();
+    let sid = a.create_server("Mine", None).unwrap();
+    let ch = a.servers().into_iter().find(|s| s.id == sid).unwrap().channels[0].0.id;
+    b.import_server_string(&a.export_server_string(sid, None, false).unwrap(), None).unwrap();
+    let (a2, _e2) = link(&net, &a, d2.path(), "pin2.onion").await;
+    a.pin(sid, ch, None, "general");
+    wait_until("my other device has the pin", || a2.is_pinned(sid, ch)).await;
+    // Unpinned on the other device: gone here too.
+    a2.unpin(sid, ch);
+    wait_until("unpinned on both", || !a.is_pinned(sid, ch)).await;
+    a2.pin(sid, ch, None, "general");
+    wait_until("pinned again from the other device", || a.is_pinned(sid, ch)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(b.pins().is_empty(), "another member never gets my pins");
+    a.shutdown(); a2.shutdown(); b.shutdown();
+}

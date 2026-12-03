@@ -72,6 +72,10 @@ impl EventLoopBuilder<()> {
 }
 
 static EVENT_LOOP_CREATED: AtomicBool = AtomicBool::new(false);
+/// (Anarchia patch) Android: a new activity can start in the same process after the old one was
+/// destroyed (the app's engine kept running in the background), and it needs its own event loop.
+#[cfg(android_platform)]
+pub(crate) fn allow_event_loop_recreation_android() { EVENT_LOOP_CREATED.store(false, Ordering::Relaxed); }
 
 impl<T> EventLoopBuilder<T> {
     /// Start building a new event loop, with the given type as the user event

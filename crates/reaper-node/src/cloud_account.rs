@@ -28,10 +28,23 @@ const DIGEST: &str = "cloud_signin_digest2";
 const AT: &str = "cloud_signin_at";
 /// The stretched passphrase key and its salt (this device's encrypted data file only).
 const PASS_KEY: &str = "cloud_signin_pk";
-const EVERY_SECS: u64 = 600;
+const EVERY_SECS: u64 = 120;
 /// Format: MAGIC || salt (16) || nonce (24) || ciphertext.
 const MAGIC: &[u8] = b"ANCS2";
 
+/// ext7: when the cloud copy was last checked; how often.
+const CHECKED: &str = "cloud_signin_checked";
+const CHECK_SECS: u64 = 1800;
+/// The last uploaded copy and its key, kept in the data folder.
+const BACKUP_COPY: &str = "cloud-signin.bak";
+const BACKUP_KEY: &str = "cloud-signin.key";
+/// Does this copy open with my passphrase (same salt) and this cloud secret?
+fn copy_opens(blob: &[u8], stretched: &[u8; 32], salt: &[u8; 16], secret: &[u8]) -> bool {
+    if secret.len() != 32 || blob.len() < MAGIC.len() + 16 + 24 + 16 || !blob.starts_with(MAGIC) { return false; }
+    let rest = &blob[MAGIC.len()..];
+    if &rest[..16] != &salt[..] { return false; }
+    XChaCha20Poly1305::new((&copy_key(stretched, secret)).into()).decrypt(XNonce::from_slice(&rest[16..40]), &rest[40..]).is_ok()
+}
 fn copy_key(stretched: &[u8; 32], secret: &[u8]) -> [u8; 32] { blake3::derive_key("anarchia 2026 cloud sign-in v2", &[&stretched[..], secret].concat()) }
 
 /// An account copy found in a cloud, still locked (it opens with the account passphrase).
@@ -100,6 +113,13 @@ impl Node {
     pub fn cloud_signin_needs_passphrase(&self) -> bool { let st = self.inner.st(); st.ext7.get::<bool>(ON).unwrap_or(false) && st.ext7.get::<([u8; 32], [u8; 16])>(PASS_KEY).is_none() }
     /// When the copy in my cloud was last updated (0 = not yet).
     pub fn cloud_signin_updated(&self) -> u64 { self.inner.st().ext7.get::<u64>(AT).unwrap_or(0) }
+    /// Update the sign-in copy now (if anything changed). Only the device that writes it does.
+    pub fn upload_cloud_signin_now(&self) -> bool {
+        if !self.inner.is_cloud_writer() { return false; }
+        let i = self.inner.clone();
+        tokio::spawn(async move { i.cloud_account_tick(now(), true).await; });
+        true
+    }
 }
 
 impl Inner {
@@ -139,6 +159,7 @@ impl Inner {
         // My own address in the copy's device list (a device signing in from it reaches me there).
         let _ = self.transport.enable_device_onion().await;
         crate::devices::ready_for_cloud_copy(self);
+        let prefs = self.cloud_sync_prefs();
         let raw = {
             let mut st = self.st().clone();
             st.cloud = None;               // sign-ins stay on each device
@@ -148,6 +169,8 @@ impl Inner {
             st.ext7.kv.remove(ON); st.ext7.kv.remove(DIGEST); st.ext7.kv.remove(AT); st.ext7.kv.remove(PASS_KEY);
             st.ext7.kv.remove(crate::account::RESTORE_PENDING);
             crate::devices::strip_device_local(&mut st);
+            // What the user chose to leave out (Cloud screen / Settings).
+            crate::cloud_prefs::strip_for_cloud(&mut st, &prefs);
             st.ext7.set(crate::devices::MAIN_KEY_FILES, &self.main_key_files());
             let Ok(mut b) = postcard::to_allocvec(&st) else { return };
             let Ok(e) = crate::state::encode_ext(&st) else { return };
@@ -155,7 +178,30 @@ impl Inner {
             b
         };
         let digest = *blake3::hash(&raw).as_bytes();
-        if self.st().ext7.get::<[u8; 32]>(DIGEST) == Some(digest) { return; }
+        // Now and then (every 30 minutes): is the copy in the cloud still there and readable? If not
+        // (deleted, damaged), put back the last good one kept on this device, or upload anew.
+        let check_due = force || t.saturating_sub(self.st().ext7.get::<u64>(CHECKED).unwrap_or(0)) >= if self.fast() { 2 } else { CHECK_SECS };
+        if check_due {
+            self.st().ext7.set(CHECKED, &t);
+            let ok = match (store.get(ACCOUNT_FILE).await, store.get(KEY_FILE).await) {
+                (Ok(Some(blob)), Ok(Some(secret))) => copy_opens(&blob, &stretched, &salt, &secret),
+                (Err(_), _) | (_, Err(_)) => true, // couldn't look: try again next time
+                _ => false,
+            };
+            if !ok {
+                tracing::warn!("cloud sign-in copy missing or damaged: putting it back");
+                let bak = (std::fs::read(self.dir.join(BACKUP_COPY)), std::fs::read(self.dir.join(BACKUP_KEY)));
+                let restored = match bak {
+                    (Ok(blob), Ok(secret)) if copy_opens(&blob, &stretched, &salt, &secret) =>
+                        store.put(KEY_FILE, &secret).await.is_ok() && store.put(ACCOUNT_FILE, &blob).await.is_ok(),
+                    _ => false,
+                };
+                // No good copy here either: make a new one below.
+                if !restored { self.st().ext7.kv.remove(DIGEST); }
+            }
+        }
+        // Unchanged: nothing to upload (and no need to look again before the next interval).
+        if self.st().ext7.get::<[u8; 32]>(DIGEST) == Some(digest) { self.st().ext7.set(AT, &now()); return; }
         // The key: made once, kept in the cloud next to the copy.
         let secret = match store.get(KEY_FILE).await {
             Ok(Some(s)) if s.len() == 32 => s,
@@ -170,7 +216,11 @@ impl Inner {
         let mut nonce = [0u8; 24];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
         let Ok(ct) = XChaCha20Poly1305::new((&copy_key(&stretched, &secret)).into()).encrypt(XNonce::from_slice(&nonce), raw.as_ref()) else { return };
-        if store.put(ACCOUNT_FILE, &[MAGIC, &salt[..], &nonce[..], &ct].concat()).await.is_err() { return; }
+        let blob = [MAGIC, &salt[..], &nonce[..], &ct].concat();
+        if store.put(ACCOUNT_FILE, &blob).await.is_err() { return; }
+        // The last good copy, kept on this device too (put back if the cloud's is ever damaged).
+        let _ = std::fs::write(self.dir.join(BACKUP_COPY), &blob);
+        let _ = std::fs::write(self.dir.join(BACKUP_KEY), &secret);
         { let mut st = self.st(); st.ext7.set(DIGEST, &digest); st.ext7.set(AT, &now()); }
         self.save();
     }

@@ -26,13 +26,15 @@ impl App {
     pub fn channel_tree(&mut self, ui: &mut egui::Ui, node: &Node, s: &ServerView, cur: ChannelId) {
         let sid = s.id;
         let can = s.my_perms & perm::MANAGE_CHANNELS != 0;
+        // Anarchy: anyone makes channels (nothing else: no renaming, moving or deleting).
+        let can_add = can || s.anarchy.is_some();
         let mentions = node.server_mentions(sid);
         let in_cat: std::collections::HashSet<ChannelId> = s.layout.categories.iter().flat_map(|c| c.channels.iter().copied()).collect();
         let loose: Vec<Channel> = s.channels.iter().map(|c| c.0.clone()).filter(|c| !in_cat.contains(&c.id)).collect();
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(tr("CHANNELS")).small().strong().color(MUTED));
-            if can { ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("📁+").on_hover_text(tr("Create category")).clicked() { self.cat_name.clear(); self.modal = Modal::NewCategory(sid); }
+            if can_add { ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if can && ui.small_button("📁+").on_hover_text(tr("Create category")).clicked() { self.cat_name.clear(); self.modal = Modal::NewCategory(sid); }
                 if ui.small_button("+").on_hover_text(tr("Create channel")).clicked() { self.new_channel.clear(); self.modal = Modal::NewChannel(sid, None); }
             }); }
         });
@@ -123,9 +125,19 @@ impl App {
 
     /// Right-click a channel (people who may manage channels): rename, move, who may post, delete.
     fn channel_menu(&mut self, resp: &egui::Response, node: &Node, s: &ServerView, ch: &Channel) {
-        if s.my_perms & perm::MANAGE_CHANNELS == 0 { return; }
         let (sid, cid) = (s.id, ch.id);
+        // Pin / unpin (anyone: it's only on my home screen).
+        let pinned = node.is_pinned(sid, cid);
+        let pin_item = |ui: &mut egui::Ui| {
+            if ui.button(if pinned { format!("📌 {}", tr("Unpin")) } else { format!("📌 {}", tr("Pin to home screen")) }).clicked() {
+                if pinned { node.unpin(sid, cid); } else { node.pin(sid, cid, None, &ch.name); }
+                ui.close_menu();
+            }
+        };
+        if s.my_perms & perm::MANAGE_CHANNELS == 0 { resp.context_menu(|ui| pin_item(ui)); return; }
         resp.context_menu(|ui| {
+            pin_item(ui);
+            ui.separator();
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.cat_name).hint_text(&ch.name).desired_width(140.0));
                 if ui.button(tr("Rename")).clicked() && !self.cat_name.trim().is_empty() {
@@ -170,14 +182,15 @@ impl App {
         egui::Window::new(tr("Create channel")).open(&mut open).collapsible(false).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).fit(ctx).show(ctx, |ui| {
             ui.add(egui::TextEdit::singleline(&mut self.new_channel).hint_text(tr("new-channel")).desired_width(260.0));
             ui.horizontal(|ui| {
-                if ui.radio(!self.new_channel_voice && !self.new_channel_thread, tr("Text")).clicked() { self.new_channel_voice = false; self.new_channel_thread = false; }
-                if ui.radio(self.new_channel_voice, tr("Voice")).clicked() { self.new_channel_voice = true; self.new_channel_thread = false; }
-                if ui.radio(self.new_channel_thread, tr("Threads")).on_hover_text(tr("Everyone can start threads here; each thread only connects the people who have it open.")).clicked() { self.new_channel_thread = true; self.new_channel_voice = false; }
+                if ui.radio(!self.new_channel_voice && !self.new_channel_thread && !self.new_channel_repo, tr("Text")).clicked() { self.new_channel_voice = false; self.new_channel_thread = false; self.new_channel_repo = false; }
+                if ui.radio(self.new_channel_voice, tr("Voice")).clicked() { self.new_channel_voice = true; self.new_channel_thread = false; self.new_channel_repo = false; }
+                if ui.radio(self.new_channel_thread, tr("Threads")).on_hover_text(tr("Everyone can start threads here; each thread only connects the people who have it open.")).clicked() { self.new_channel_thread = true; self.new_channel_voice = false; self.new_channel_repo = false; }
+                if ui.radio(self.new_channel_repo, tr("Repository")).on_hover_text(tr("A git repository with no host: everyone who follows it keeps a copy, and pushes spread member to member over Tor.")).clicked() { self.new_channel_repo = true; self.new_channel_voice = false; self.new_channel_thread = false; }
             });
             if ui.add_enabled(!self.new_channel.trim().is_empty(), egui::Button::new(egui::RichText::new(tr("Create channel")).color(Color32::WHITE)).fill(accent())).clicked() {
-                let name = if self.new_channel_voice { format!("{}{}", reaper_core::server::VOICE_PREFIX, self.new_channel.trim()) } else if self.new_channel_thread { format!("{}{}", reaper_core::server::THREAD_PREFIX, self.new_channel.trim()) } else { self.new_channel.trim().to_string() };
+                let name = if self.new_channel_voice { format!("{}{}", reaper_core::server::VOICE_PREFIX, self.new_channel.trim()) } else if self.new_channel_thread { format!("{}{}", reaper_core::server::THREAD_PREFIX, self.new_channel.trim()) } else if self.new_channel_repo { format!("{}{}", reaper_core::server::REPO_PREFIX, self.new_channel.trim()) } else { self.new_channel.trim().to_string() };
                 match node.create_channel(sid, &name, cat) {
-                    Ok(ch) => { self.new_channel.clear(); self.new_channel_voice = false; self.new_channel_thread = false; self.modal = Modal::None; if !name.starts_with(reaper_core::server::VOICE_PREFIX) { self.view = View::Server(sid, ch); } self.dirty = true; }
+                    Ok(ch) => { self.new_channel.clear(); self.new_channel_voice = false; self.new_channel_thread = false; self.new_channel_repo = false; self.modal = Modal::None; if !name.starts_with(reaper_core::server::VOICE_PREFIX) { self.view = View::Server(sid, ch); } self.dirty = true; }
                     Err(e) => self.toast(e.to_string()),
                 }
             }

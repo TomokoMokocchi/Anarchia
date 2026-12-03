@@ -21,10 +21,16 @@ pub mod friend_inbox;
 pub mod gifs;
 pub mod devices;
 pub mod cloud_account;
+pub mod cloud_prefs;
+pub mod git_local;
+pub mod repos;
+pub mod boards;
+pub mod pins;
 
+pub use cloud_prefs::{CloudAction, CloudSync};
 pub use calls::{CallEvent, CallInfo, CallStage, MediaPacket};
 pub use voice::VoicePacket;
-pub use community::{ThreadLive, ThreadLockChoice};
+pub use community::{PingRetry, ThreadLive, ThreadLockChoice};
 pub use servers::{Place, SearchHit};
 pub use friend_servers::{DiscoverServer, Share};
 pub use friend_inbox::QueuedRequest;

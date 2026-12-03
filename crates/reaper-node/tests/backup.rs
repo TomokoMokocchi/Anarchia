@@ -488,3 +488,83 @@ async fn gif_library_lives_in_the_cloud() {
     wait_until("gone from the cloud", || cloud.all_bytes().into_iter().filter(|b| b.len() > 3000).count() == before - 1).await;
     n2.shutdown();
 }
+
+/// "Keep N GIFs in the cloud": the newest N stay up, older ones come out (but stay on the device);
+/// 0 = none in the cloud.
+#[tokio::test]
+async fn gif_cloud_limit() {
+    let (net, cloud) = (MemNet::new(), MemCloud::new());
+    let da = tempfile::tempdir().unwrap();
+    let a = start(&net, &cloud, da.path(), "Gil", "gl1.onion");
+    let gif = |n: u8| { let mut v = b"GIF89a".to_vec(); v.extend([n; 3000]); v };
+    for n in 1..=3 { a.node.import_gif(&format!("g{n}"), &gif(n)).unwrap(); }
+    let big = || cloud.all_bytes().into_iter().filter(|b| b.len() > 3000).count();
+    wait_until("all three up", || big() >= 3).await;
+    let mut s = a.node.cloud_sync();
+    s.gifs_max = 1;
+    a.node.set_cloud_sync(s);
+    wait_until("only the newest is left", || big() == 1).await;
+    assert_eq!(a.node.gifs().len(), 3, "still on this device");
+    s.gifs_max = 0;
+    a.node.set_cloud_sync(s);
+    wait_until("none in the cloud", || big() == 0).await;
+    a.node.shutdown();
+}
+
+/// The background check tells a DM that mentions me apart from other messages (still without
+/// reading it), once.
+#[tokio::test]
+async fn background_check_spots_dm_mentions() {
+    use reaper_node::bgcheck::{bg_check, BgSeen};
+    let (net, cloud) = (MemNet::new(), MemCloud::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = start(&net, &cloud, da.path(), "Alice", "bma.onion");
+    let b = start(&net, &cloud, db.path(), "Bob", "bmb.onion");
+    friends(&a.node, &b.node).await;
+    let bid = b.node.my_id();
+    a.node.set_backup(bid, true).await.unwrap();
+    wait_until("Bob knows Alice's share", || b.node.contacts()[0].backup_theirs).await;
+    let list = b.node.bg_list();
+    b.node.shutdown(); net.take_offline("bmb.onion");
+    let mut seen = BgSeen::default();
+    assert!(bg_check(&list, &mut seen, cloud.as_ref()).await.is_empty());
+    wait_until("A sees B gone", || !a.node.contacts()[0].online).await;
+    a.node.send_text(bid, "plain one", None).await.unwrap();
+    wait_until("in Alice's cloud", || a.node.messages(bid).iter().all(|m| m.backed_up)).await;
+    let n = bg_check(&list, &mut seen, cloud.as_ref()).await;
+    assert_eq!(n.len(), 1); assert_eq!(n[0].body, "sent you new messages");
+    a.node.send_text(bid, "hey @Bob look", None).await.unwrap();
+    wait_until("in Alice's cloud", || a.node.messages(bid).len() == 2 && a.node.messages(bid).iter().all(|m| m.backed_up)).await;
+    let n = bg_check(&list, &mut seen, cloud.as_ref()).await;
+    assert_eq!(n.len(), 1); assert_eq!(n[0].body, "mentioned you", "{n:?}");
+    assert!(!n[0].body.contains("look"), "the check can't read the message");
+    assert!(bg_check(&list, &mut seen, cloud.as_ref()).await.is_empty(), "only once");
+    a.node.send_text(bid, "and another", None).await.unwrap();
+    wait_until("in Alice's cloud", || a.node.messages(bid).len() == 3 && a.node.messages(bid).iter().all(|m| m.backed_up)).await;
+    let n = bg_check(&list, &mut seen, cloud.as_ref()).await;
+    assert_eq!(n.len(), 1); assert_eq!(n[0].body, "sent you new messages", "an old mention isn't repeated");
+    a.node.shutdown();
+}
+
+/// Comments left on my friend inbox while the app is closed (a friend request or a ping) are
+/// noticed by the background check, once each.
+#[tokio::test]
+async fn background_check_spots_inbox_comments() {
+    use reaper_node::bgcheck::{bg_check, BgSeen};
+    let (net, cloud) = (MemNet::new(), MemCloud::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = start(&net, &cloud, da.path(), "Alice", "bia.onion");
+    let b = start(&net, &cloud, db.path(), "Bob", "bib.onion");
+    wait_until("Bob's inbox", || b.node.friend_inbox().is_some()).await;
+    let inv = b.node.create_invite(None, 3600).unwrap();
+    let list = b.node.bg_list();
+    assert!(list.inbox.is_some());
+    b.node.shutdown(); net.take_offline("bib.onion");
+    let mut seen = BgSeen::default();
+    assert!(bg_check(&list, &mut seen, cloud.as_ref()).await.is_empty());
+    a.node.request_via_cloud(&inv, None).await.unwrap();
+    let n = bg_check(&list, &mut seen, cloud.as_ref()).await;
+    assert_eq!(n.len(), 1, "{n:?}"); assert!(n[0].body.contains("friend request"));
+    assert!(bg_check(&list, &mut seen, cloud.as_ref()).await.is_empty(), "only once");
+    a.node.shutdown();
+}

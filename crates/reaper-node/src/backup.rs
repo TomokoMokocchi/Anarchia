@@ -45,6 +45,9 @@ pub trait BackupStore: Send + Sync {
     /// Like `put`, but stored as a plain-text file (Google Drive takes comments on those everywhere,
     /// its website included). The bytes are the same; only the file's type differs.
     async fn put_text(&self, name: &str, data: &[u8]) -> Result<(), BackupError> { self.put(name, data).await }
+    /// `put_text` into a folder of its own (`folder`: hex, e.g. a server's id). Only Google Drive
+    /// has folders here (inside the app's "Anarchia" folder); elsewhere it's just `put_text`.
+    async fn put_text_in(&self, _folder: &str, name: &str, data: &[u8]) -> Result<(), BackupError> { self.put_text(name, data).await }
     /// Make `name` readable (read-only) by whoever holds the returned locator.
     async fn share(&self, name: &str) -> Result<Endpoint, BackupError>;
     /// Delete the file, which also kills its share link.
@@ -70,6 +73,9 @@ pub trait BackupStore: Send + Sync {
 pub trait BackupReader: Send + Sync {
     /// `Ok(None)` = the file isn't there (not uploaded yet, or the friend turned backups off).
     async fn fetch(&self, ep: &Endpoint, max_bytes: usize) -> Result<Option<Vec<u8>>, BackupError>;
+    /// The newest comment on a shared file (a time or other text that sorts later for newer
+    /// ones), without an account. `Ok(None)` = no comments, or this reader/cloud can't tell.
+    async fn newest_comment(&self, _ep: &Endpoint) -> Result<Option<String>, BackupError> { Ok(None) }
 }
 
 /// Encrypted cloud credentials, kept inside the vault. `secret` is provider-specific.
@@ -109,8 +115,14 @@ impl LateHttp {
 #[async_trait]
 impl Http for LateHttp {
     async fn send(&self, req: HttpRequest, max_body: usize) -> Result<HttpResponse, BackupError> {
-        let h = self.inner.read().unwrap().clone();
-        match h { Some(h) => h.send(req, max_body).await, None => Err(BackupError::msg("Tor is still starting")) }
+        // Tor not up yet: wait for it (up to 2 minutes) instead of failing every cloud call made
+        // during start-up (they'd all come back as errors and be retried later anyway).
+        for _ in 0..480 {
+            let h = self.inner.read().unwrap().clone();
+            if let Some(h) = h { return h.send(req, max_body).await; }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        Err(BackupError::msg("Tor is still starting"))
     }
 }
 
@@ -141,12 +153,27 @@ pub fn open_container(key: &[u8; 32], data: &[u8]) -> Option<Vec<Vec<u8>>> {
 /// Key for the small "newest message" tag after a friend's entry. Derived one-way from the pair's
 /// backup key: it reveals a counter, never a message.
 pub fn notify_key(backup_key: &[u8; 32]) -> [u8; 32] { blake3::derive_key("anarchia 2026 backup entry notify", backup_key) }
-/// The tag written after an entry: the newest message counter, masked with a fresh nonce.
-pub fn entry_trailer(nkey: &[u8; 32], newest: u64) -> Vec<u8> {
+/// The tag written after an entry: the newest message counter, then the newest one that mentions
+/// them (0 = none), each masked with a fresh nonce. (Older apps read only the first number.)
+pub fn entry_trailer(nkey: &[u8; 32], newest: u64, ping: u64) -> Vec<u8> {
     let mut nonce = [0u8; 16];
     OsRng.fill_bytes(&mut nonce);
-    let pad = u64::from_le_bytes(blake3::keyed_hash(nkey, &nonce).as_bytes()[..8].try_into().unwrap());
-    postcard::to_allocvec(&(nonce, newest ^ pad)).unwrap_or_default()
+    let h = blake3::keyed_hash(nkey, &nonce);
+    let pad = u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap());
+    let pad2 = u64::from_le_bytes(h.as_bytes()[8..16].try_into().unwrap());
+    let mut out = postcard::to_allocvec(&(nonce, newest ^ pad)).unwrap_or_default();
+    out.extend(postcard::to_allocvec(&(ping ^ pad2)).unwrap_or_default());
+    out
+}
+/// Both numbers of the tag: (newest, newest that mentions me). The second is 0 from older apps.
+pub fn read_trailer_full(nkey: &[u8; 32], entry: &[u8]) -> Option<(u64, u64)> {
+    let (_, rest) = postcard::take_from_bytes::<([u8; 16], Vec<u8>)>(entry).ok()?;
+    let ((nonce, masked), rest): (([u8; 16], u64), &[u8]) = postcard::take_from_bytes(rest).ok()?;
+    let h = blake3::keyed_hash(nkey, &nonce);
+    let pad = u64::from_le_bytes(h.as_bytes()[..8].try_into().ok()?);
+    let pad2 = u64::from_le_bytes(h.as_bytes()[8..16].try_into().ok()?);
+    let ping = postcard::from_bytes::<u64>(rest).map_or(0, |p| p ^ pad2);
+    Some((masked ^ pad, ping))
 }
 /// Read that tag from a whole entry (`(tag, inner)` then the trailer). None = an older app wrote it.
 pub fn read_trailer(nkey: &[u8; 32], entry: &[u8]) -> Option<u64> {
@@ -243,12 +270,33 @@ pub mod mem {
             let Some(path) = self.shared.lock().unwrap().get(&ep.locator).cloned() else { return Ok(None) };
             Ok(self.files.lock().unwrap().get(&path).cloned())
         }
+        async fn newest_comment(&self, ep: &Endpoint) -> Result<Option<String>, BackupError> {
+            let Some(path) = self.shared.lock().unwrap().get(&ep.locator).cloned() else { return Ok(None) };
+            // Ids are "c<n>" with a growing n (see `comment_on`).
+            Ok(self.comments.lock().unwrap().get(&path).and_then(|v| v.iter().map(|(id, _)| id.trim_start_matches('c').parse::<u64>().unwrap_or(0)).max()).map(|n| format!("{n:020}")))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trailer_works_with_older_apps_both_ways() {
+        let k = [7u8; 32];
+        let mut entry = postcard::to_allocvec(&([1u8; 16], vec![9u8; 5])).unwrap();
+        let base = entry.clone();
+        entry.extend(entry_trailer(&k, 42, 40));
+        assert_eq!(read_trailer(&k, &entry), Some(42), "an older app still reads the newest number");
+        assert_eq!(read_trailer_full(&k, &entry), Some((42, 40)));
+        // An older app's tag (one number): no mention.
+        let mut old = base;
+        let nonce = [3u8; 16];
+        let pad = u64::from_le_bytes(blake3::keyed_hash(&k, &nonce).as_bytes()[..8].try_into().unwrap());
+        old.extend(postcard::to_allocvec(&(nonce, 42u64 ^ pad)).unwrap());
+        assert_eq!(read_trailer_full(&k, &old), Some((42, 0)));
+    }
     #[test]
     fn container_roundtrip_padding_and_tamper() {
         let k = [7u8; 32];

@@ -16,6 +16,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- "Keep running in the background": a foreground service that keeps the engine connected
+         (see SyncService.java), and asking to be exempt from battery optimization. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- The 15-minute check keeps running after a reboot. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <application
@@ -42,6 +46,15 @@
             android:name="org.anarchia.app.ShareService"
             android:foregroundServiceType="mediaProjection"
             android:exported="false" />
+        <!-- Keeps the app connected while closed, so messages arrive at once (see SyncService.java). -->
+        <service
+            android:name="org.anarchia.app.SyncService"
+            android:foregroundServiceType="specialUse"
+            android:exported="false">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Peer-to-peer messaging over Tor: there is no push server, so the app keeps its own connection open to receive messages and calls." />
+        </service>
         <!-- Background check every ~15 minutes while the app is closed (see CheckJob.java). -->
         <service
             android:name="org.anarchia.app.CheckJob"

@@ -37,6 +37,20 @@ public class AnarchiaActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle b) { super.onCreate(b); }
 
+    /** On screen (between onResume and onPause): the app notifies by itself only then. */
+    static volatile boolean visible = false;
+    @Override protected void onResume() { super.onResume(); visible = true; }
+    @Override protected void onPause() {
+        visible = false;
+        // Save what the background check needs (friends, servers) before Android stops the app.
+        try { nativePaused(); } catch (Throwable t) { /* the library isn't loaded yet */ }
+        super.onPause();
+    }
+    static { try { System.loadLibrary("anarchia"); } catch (Throwable t) { } }
+    static native void nativePaused();
+    @Override protected void onDestroy() { visible = false; super.onDestroy(); }
+    public static boolean isVisible() { return visible; }
+
     /** Open Android's file picker (mime like "image/*" or "* /*" without the space). */
     public static void pick(final NativeActivity a, final String mime) {
         a.runOnUiThread(() -> {

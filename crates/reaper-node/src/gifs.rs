@@ -198,8 +198,23 @@ impl Inner {
                 st.ext7.set(INDEX_DIRTY, &true);
             }
         }
+        // Only the newest `gifs_max` are kept in the cloud (the user's choice, 0 = none): older
+        // ones that are up come out (they stay on this device).
+        let max = self.cloud_sync_prefs().gifs_max as usize;
+        let lib: Vec<GifEntry> = self.st().ext7.get(LIB).unwrap_or_default();
+        let wanted: Vec<[u8; 32]> = lib.iter().rev().take(max).map(|g| g.id).collect();
+        let extra: Vec<[u8; 32]> = { let st = self.st(); st.ext7.get::<Vec<[u8; 32]>>(UPLOADED).unwrap_or_default().into_iter().filter(|id| !wanted.contains(id)).collect() };
+        for id in extra {
+            if store.remove(&self.gif_cloud_name(&id)).await.is_ok() {
+                let mut st = self.st();
+                let mut up: Vec<[u8; 32]> = st.ext7.get(UPLOADED).unwrap_or_default();
+                up.retain(|x| *x != id);
+                st.ext7.set(UPLOADED, &up);
+                st.ext7.set(INDEX_DIRTY, &true);
+            }
+        }
         // New ones: up.
-        let todo: Vec<GifEntry> = { let st = self.st(); let up: Vec<[u8; 32]> = st.ext7.get(UPLOADED).unwrap_or_default(); st.ext7.get::<Vec<GifEntry>>(LIB).unwrap_or_default().into_iter().filter(|g| !up.contains(&g.id)).collect() };
+        let todo: Vec<GifEntry> = { let st = self.st(); let up: Vec<[u8; 32]> = st.ext7.get(UPLOADED).unwrap_or_default(); st.ext7.get::<Vec<GifEntry>>(LIB).unwrap_or_default().into_iter().filter(|g| !up.contains(&g.id) && wanted.contains(&g.id)).collect() };
         for g in todo {
             let Ok(bytes) = std::fs::read(self.gif_path(&g.id)) else { continue };
             let Some(text) = self.gif_seal(&bytes) else { continue };

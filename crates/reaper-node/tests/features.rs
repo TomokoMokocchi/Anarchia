@@ -853,6 +853,57 @@ async fn profile_set_before_befriending_reaches_both() {
     a.shutdown(); b.shutdown();
 }
 
+/// Sending a request shows the other person's full profile (picture, banner, pronouns) at once,
+/// before they accept, also when they have a cloud linked. The other way round stays gated: the
+/// one who got the request sees only the requester's name until accepting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requester_sees_full_profile_before_accept() {
+    let net = MemNet::new();
+    let cloud = MemCloud::new();
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, _ea) = start_cloud(&net, &cloud, da.path(), "Ann", "rq1.onion");
+    let (b, _eb) = start(&net, db.path(), "Ben", "rq2.onion");
+    a.transport_ready(); b.transport_ready();
+    a.set_backup_store(Some(cloud.store("ann")));
+    let png = |n: u8| { let mut v = vec![0x89, b'P', b'N', b'G']; v.extend([n; 40]); v };
+    a.set_picture(false, Some(png(1))).unwrap(); a.set_picture(true, Some(png(2))).unwrap(); a.set_pronouns("she/her");
+    b.set_picture(false, Some(png(3))).unwrap(); b.set_pronouns("he/him");
+    let inv = a.create_invite(None, 300).unwrap();
+    b.add_friend(&inv, None).await.unwrap(); // Ben asks Ann (who has a cloud)
+    wait_until("Ben sees Ann's name, picture, banner and pronouns while waiting", || {
+        b.contacts().iter().any(|c| c.id == a.my_id() && c.request == FriendState::Outgoing && c.name == "Ann" && c.avatar_key.is_some() && c.banner_key.is_some())
+            && b.pronouns(a.my_id()) == "she/her"
+    }).await;
+    wait_until("Ann sees Ben's request", || a.contacts().iter().any(|c| c.id == b.my_id() && c.name == "Ben")).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(a.contacts().iter().any(|c| c.id == b.my_id() && c.avatar_key.is_none()), "no pictures from a stranger before accepting");
+    a.accept_friend(b.my_id()).unwrap();
+    wait_until("Ann gets Ben's picture after accepting", || a.contacts().iter().any(|c| c.id == b.my_id() && c.avatar_key.is_some())).await;
+    a.shutdown(); b.shutdown();
+}
+
+/// A requester WITH a cloud: the one they asked sees their picture, banner and pronouns before
+/// accepting (the requester's cloud link vouches for them).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requester_with_cloud_shows_profile_before_accept() {
+    let net = MemNet::new();
+    let cloud = MemCloud::new();
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, _ea) = start(&net, da.path(), "Ann", "rc1.onion");
+    let (b, _eb) = start_cloud(&net, &cloud, db.path(), "Ben", "rc2.onion");
+    a.transport_ready(); b.transport_ready();
+    b.set_backup_store(Some(cloud.store("ben")));
+    let png = |n: u8| { let mut v = vec![0x89, b'P', b'N', b'G']; v.extend([n; 40]); v };
+    b.set_picture(false, Some(png(3))).unwrap(); b.set_picture(true, Some(png(4))).unwrap(); b.set_pronouns("he/him");
+    let inv = a.create_invite(None, 300).unwrap();
+    b.add_friend(&inv, None).await.unwrap(); // Ben (with a cloud) asks Ann
+    wait_until("Ann sees Ben's name, picture, banner and pronouns before accepting", || {
+        a.contacts().iter().any(|c| c.id == b.my_id() && c.request == FriendState::Incoming && c.name == "Ben" && c.avatar_key.is_some() && c.banner_key.is_some())
+            && a.pronouns(b.my_id()) == "he/him"
+    }).await;
+    a.shutdown(); b.shutdown();
+}
+
 /// The real case: a friend joins from an invite card (QR code inside), has no cloud account, and
 /// another member is offline. The host must list them, they must get every thread, and a thread
 /// they start must reach the host AND the host's bulletin (so cloud readers get it too).
@@ -1190,4 +1241,585 @@ async fn small_server_without_any_cloud() {
     c.send_server_message(sid, ch, "same").unwrap();
     wait_until("Ben gets Cid's", || has(&b, "same")).await;
     b.shutdown(); c.shutdown();
+}
+
+/// Someone who joins (or comes online) after a call started still sees who's in it.
+#[tokio::test]
+async fn late_viewers_see_the_call() {
+    let net = MemNet::new();
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes: Vec<(Node, Events)> = (0..3).map(|i| start(&net, dirs[i].path(), ["Own", "B", "C"][i], &format!("lv{i}.onion"))).collect();
+    let n = |i: usize| &nodes[i].0;
+    for (x, _) in &nodes { x.transport_ready(); }
+    let sid = n(0).create_server("Club", None).unwrap();
+    n(0).add_channel(sid, &format!("{}General", reaper_core::server::VOICE_PREFIX)).unwrap();
+    let s = n(0).export_server_string(sid, None, false).unwrap();
+    n(1).import_server_string(&s, None).unwrap();
+    wait_until("B is in", || n(0).servers().first().map_or(false, |s| s.members.len() == 2) && n(1).servers().first().map_or(false, |s| s.channels.len() == 2)).await;
+    let vc = n(0).servers()[0].channels.iter().find(|c| reaper_core::server::is_voice_channel(&c.0.name)).unwrap().0.id;
+    n(0).join_voice(sid, vc).unwrap();
+    n(1).join_voice(sid, vc).unwrap();
+    wait_until("both in", || n(0).voice_participants(sid, vc).len() == 2).await;
+    // C joins the server only now.
+    n(2).import_server_string(&s, None).unwrap();
+    wait_until("C has the server", || n(2).servers().first().map_or(false, |s| s.channels.len() == 2)).await;
+    let t0 = std::time::Instant::now();
+    n(2).set_viewing(Some((sid, vc)));
+    wait_until("C sees both in the call", || n(2).voice_participants(sid, vc).len() == 2).await;
+    assert!(t0.elapsed() < Duration::from_secs(10), "asking is quick (not the once-a-minute announcement)");
+    for (x, _) in &nodes { x.shutdown(); }
+}
+
+/// Normal servers too: a member who allowed comments on the host's file says "I joined" there,
+/// and the others find them through it while nobody is reachable over P2P.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn normal_servers_announce_joins_on_the_hosts_file() {
+    let net = MemNet::new();
+    let cloud = MemCloud::new();
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes: Vec<(Node, Events)> = (0..3).map(|i| start_cloud(&net, &cloud, dirs[i].path(), ["Host", "Amy", "Neo"][i], &format!("nj{i}.onion"))).collect();
+    for (x, _) in &nodes { x.transport_ready(); }
+    for (i, n) in ["Host", "Amy", "Neo"].iter().enumerate() { nodes[i].0.set_backup_store(Some(cloud.store(n))); }
+    let (h, a, n) = (nodes[0].0.clone(), nodes[1].0.clone(), nodes[2].0.clone());
+    let sid = h.create_server("Club", None).unwrap();
+    wait_until("bulletin", || h.server_has_bulletin(sid)).await;
+    let inv = h.export_server_string(sid, None, false).unwrap();
+    a.import_server_string(&inv, None).unwrap();
+    a.notice_granted(sid);
+    wait_until("host lists Amy", || h.servers().iter().find(|s| s.id == sid).map_or(false, |s| s.members.iter().any(|(m, _)| m.id == a.my_id()))).await;
+    net.take_offline("nj0.onion");
+    net.take_offline("nj1.onion");
+    n.import_server_string(&inv, None).unwrap();
+    n.notice_granted(sid);
+    wait_until("Amy found Neo through the host's file", || a.servers().iter().find(|s| s.id == sid).map_or(false, |s| s.members.iter().any(|(m, _)| m.id == n.my_id()))).await;
+    // Once each (again once when their member file's link exists), never on every tick.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let before = cloud.comments_on_file(&h.server_bulletin_locator(sid).unwrap());
+    assert!(before <= 4, "at most two per member: {before}");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(cloud.comments_on_file(&h.server_bulletin_locator(sid).unwrap()), before);
+    for (x, _) in &nodes { x.shutdown(); }
+}
+
+/// Two people who never wrote in a thread open it: they still find each other, through someone who
+/// heard from both (here the thread's starter, who doesn't have it open).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readers_who_never_posted_find_each_other_in_a_thread() {
+    use reaper_core::server::is_thread_channel;
+    let net = MemNet::new();
+    let cloud = MemCloud::new();
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let names = ["Host", "Bo", "Cy", "Dee"];
+    let nodes: Vec<(Node, Events)> = (0..4).map(|i| start_cloud(&net, &cloud, dirs[i].path(), names[i], &format!("rt{i}.onion"))).collect();
+    for (x, _) in &nodes { x.transport_ready(); }
+    for (i, (x, _)) in nodes.iter().enumerate() { x.set_backup_store(Some(cloud.store(names[i]))); }
+    let n = |i: usize| nodes[i].0.clone();
+    let sid = n(0).create_community("Readers", None).unwrap();
+    let s = n(0).export_server_string(sid, None, true).unwrap();
+    for i in 1..4 { n(i).import_server_string(&s, None).unwrap(); }
+    wait_until("members know the bulletin", || (1..4).all(|i| n(i).server_has_bulletin(sid))).await;
+    let forum = n(0).servers().into_iter().find(|x| x.id == sid).unwrap().channels.iter().find(|c| is_thread_channel(&c.0.name)).unwrap().0.id;
+    let th = n(1).start_thread(sid, forum, "Quiet thread", "hello").unwrap();
+    n(1).close_thread(sid, th); // Bo doesn't have it open any more
+    wait_until("thread listed", || (2..4).all(|i| n(i).threads(sid, forum).iter().any(|t| t.0.id == th))).await;
+    n(2).open_thread(sid, th);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    n(3).open_thread(sid, th);
+    wait_until("Cy and Dee see each other in the thread", || n(2).thread_live(sid, th) == reaper_node::ThreadLive::Live(2) && n(3).thread_live(sid, th) == reaper_node::ThreadLive::Live(2)).await;
+    for (x, _) in &nodes { x.shutdown(); }
+}
+
+/// A ping in a thread that can't reach someone (offline): with the setting on, the app offers to
+/// leave it as a comment on their member file, and they get it from there when they're back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreachable_pings_can_go_to_their_cloud_as_a_comment() {
+    use reaper_core::server::{is_thread_channel, thread_channel};
+    let net = MemNet::new();
+    let cloud = MemCloud::new();
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let names = ["Host", "Cy", "Dee"];
+    let nodes: Vec<(Node, Events)> = (0..3).map(|i| start_cloud(&net, &cloud, dirs[i].path(), names[i], &format!("pc{i}.onion"))).collect();
+    for (x, _) in &nodes { x.transport_ready(); }
+    for (i, (x, _)) in nodes.iter().enumerate() { x.set_backup_store(Some(cloud.store(names[i]))); }
+    let n = |i: usize| nodes[i].0.clone();
+    let sid = n(0).create_community("Pings", None).unwrap();
+    let s = n(0).export_server_string(sid, None, true).unwrap();
+    for i in 1..3 { n(i).import_server_string(&s, None).unwrap(); }
+    wait_until("members know the bulletin", || (1..3).all(|i| n(i).server_has_bulletin(sid))).await;
+    let forum = n(0).servers().into_iter().find(|x| x.id == sid).unwrap().channels.iter().find(|c| is_thread_channel(&c.0.name)).unwrap().0.id;
+    // Dee's member file exists and Cy knows where it is.
+    let th = n(2).start_thread(sid, forum, "Dee's thread", "hi").unwrap();
+    let dee = n(2).my_id();
+    wait_until("Cy knows Dee's member file", || n(1).server_member_files(sid).contains(&dee)).await;
+    // Cy keeps no mailbox of her own (so the comment is the only way), and allows ping comments.
+    n(1).set_member_cloud(true, false);
+    n(1).set_ping_comments(true);
+    nodes[2].0.shutdown(); net.take_offline("pc2.onion");
+    n(1).send_server_message(sid, thread_channel(&th), "@Dee look at this").unwrap();
+    wait_until("Cy is offered to leave it on Dee's cloud", || n(1).undelivered_pings().iter().any(|p| p.to == dee)).await;
+    let p = n(1).undelivered_pings().into_iter().find(|p| p.to == dee).unwrap();
+    n(1).send_ping_comment(p.server, p.to, p.msg).await.unwrap();
+    assert!(n(1).undelivered_pings().is_empty());
+    let (d2, _e) = start_cloud(&net, &cloud, dirs[2].path(), "Dee", "pc2b.onion");
+    d2.transport_ready();
+    d2.set_backup_store(Some(cloud.store("Dee")));
+    wait_until("Dee got the ping from the comment", || d2.inbox().iter().any(|x| x.ping && x.snippet.contains("look at this"))).await;
+    d2.shutdown();
+    for (x, _) in &nodes { x.shutdown(); }
+}
+
+/// In a call in a thread: looking elsewhere keeps me in the thread (its people stay connected);
+/// hanging up closes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn thread_call_keeps_the_thread_open() {
+    use reaper_core::server::{is_thread_channel, thread_channel};
+    let net = MemNet::new();
+    let cloud = MemCloud::new();
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let names = ["Host", "Bo", "Cy"];
+    let nodes: Vec<(Node, Events)> = (0..3).map(|i| start_cloud(&net, &cloud, dirs[i].path(), names[i], &format!("tc{i}.onion"))).collect();
+    for (x, _) in &nodes { x.transport_ready(); }
+    for (i, (x, _)) in nodes.iter().enumerate() { x.set_backup_store(Some(cloud.store(names[i]))); }
+    let n = |i: usize| nodes[i].0.clone();
+    let sid = n(0).create_community("Calls", None).unwrap();
+    let s = n(0).export_server_string(sid, None, true).unwrap();
+    for i in 1..3 { n(i).import_server_string(&s, None).unwrap(); }
+    wait_until("bulletin", || (1..3).all(|i| n(i).server_has_bulletin(sid))).await;
+    let forum = n(0).servers().into_iter().find(|x| x.id == sid).unwrap().channels.iter().find(|c| is_thread_channel(&c.0.name)).unwrap().0.id;
+    let th = n(1).start_thread(sid, forum, "Talk", "hi").unwrap();
+    wait_until("listed", || n(2).threads(sid, forum).iter().any(|t| t.0.id == th)).await;
+    n(2).open_thread(sid, th);
+    wait_until("Cy live", || n(2).thread_live(sid, th) == reaper_node::ThreadLive::Live(2)).await;
+    let tc = thread_channel(&th);
+    n(2).join_voice(sid, tc).unwrap();
+    n(2).close_thread(sid, th); // looks at something else
+    assert!(matches!(n(2).thread_live(sid, th), reaper_node::ThreadLive::Live(_)), "still in the thread during the call");
+    n(2).leave_voice();
+    assert_eq!(n(2).thread_live(sid, th), reaper_node::ThreadLive::Closed, "closed once the call ended");
+    for (x, _) in &nodes { x.shutdown(); }
+}
+
+/// A repository channel: following it makes a bare git repository on this device (what the user's
+/// own git clones from and pushes to); unfollowing removes it.
+#[tokio::test]
+async fn following_a_repository_channel() {
+    let net = MemNet::new();
+    let d = tempfile::tempdir().unwrap();
+    let (a, _e) = start(&net, d.path(), "Rae", "repo1.onion");
+    a.transport_ready();
+    let sid = a.create_server("Code", None).unwrap();
+    a.add_channel(sid, &format!("{}engine", reaper_core::server::REPO_PREFIX)).unwrap();
+    let ch = a.servers()[0].channels.iter().find(|c| reaper_core::server::is_repo_channel(&c.0.name)).unwrap().0.id;
+    let text = a.servers()[0].channels.iter().find(|c| !reaper_core::server::is_repo_channel(&c.0.name)).unwrap().0.id;
+    assert!(a.repo_follow(sid, text, true).is_err(), "only repository channels");
+    assert!(!a.repo_following(sid, ch));
+    a.repo_follow(sid, ch, true).unwrap();
+    assert!(a.repo_following(sid, ch));
+    assert!(a.repo_path(sid, ch).join("HEAD").is_file(), "a bare repository");
+    assert!(a.repo_branches(sid, ch).is_empty(), "empty until the first push");
+    a.repo_follow(sid, ch, false).unwrap();
+    assert!(!a.repo_path(sid, ch).exists());
+    a.shutdown();
+}
+
+/// A ping in a normal server, to someone who can't be reached and shares their identity inbox for
+/// pings: left there as a comment (sealed to them), and they get it from there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pings_wait_on_the_identity_inbox() {
+    let net = MemNet::new();
+    let cloud = MemCloud::new();
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let names = ["Host", "Amy", "Bo"];
+    let nodes: Vec<(Node, Events)> = (0..3).map(|i| start_cloud(&net, &cloud, dirs[i].path(), names[i], &format!("pi{i}.onion"))).collect();
+    for (x, _) in &nodes { x.transport_ready(); }
+    for (i, (x, _)) in nodes.iter().enumerate() { x.set_backup_store(Some(cloud.store(names[i]))); }
+    let n = |i: usize| nodes[i].0.clone();
+    wait_until("Bo has an identity inbox", || n(2).friend_inbox().is_some()).await;
+    n(2).set_ping_inbox_shared(true);
+    let sid = n(0).create_server("Club", None).unwrap();
+    let s = n(0).export_server_string(sid, None, false).unwrap();
+    n(1).import_server_string(&s, None).unwrap();
+    n(2).import_server_string(&s, None).unwrap();
+    wait_until("everyone in", || (0..3).all(|i| n(i).servers().first().map_or(false, |s| s.members.len() == 3))).await;
+    let ch = n(1).servers()[0].channels[0].0.id;
+    // Amy learns where Bo's pings can wait (it comes with his hellos).
+    n(1).send_server_message(sid, ch, "hello all").unwrap();
+    n(2).send_server_message(sid, ch, "hi").unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    n(1).set_ping_comments(true);
+    let bo = n(2).my_id();
+    nodes[2].0.shutdown(); net.take_offline("pi2.onion");
+    n(1).send_server_message(sid, ch, "@Bo where are you").unwrap();
+    wait_until("Amy is offered to leave it in Bo's cloud", || n(1).undelivered_pings().iter().any(|p| p.to == bo)).await;
+    let p = n(1).undelivered_pings().into_iter().find(|p| p.to == bo).unwrap();
+    assert_eq!(Some(p.file.clone()), cloud_inbox_locator(&n, 2), "his identity inbox, not a member file");
+    n(1).send_ping_comment(p.server, p.to, p.msg).await.unwrap();
+    // Bo comes back (nobody else online to hand it over P2P): the ping comes from his inbox.
+    nodes[0].0.shutdown(); net.take_offline("pi0.onion");
+    nodes[1].0.shutdown(); net.take_offline("pi1.onion");
+    let (b2, _e) = start_cloud(&net, &cloud, dirs[2].path(), "Bo", "pi2b.onion");
+    b2.transport_ready();
+    b2.set_backup_store(Some(cloud.store("Bo")));
+    wait_until("Bo got the ping from his inbox", || b2.inbox().iter().any(|x| x.ping && x.snippet.contains("where are you"))).await;
+    b2.shutdown();
+}
+fn cloud_inbox_locator(n: &impl Fn(usize) -> Node, i: usize) -> Option<String> { n(i).friend_inbox().map(|e| e.locator) }
+
+/// Repository channel, phase 2: a commit pushed into one follower's copy reaches the other
+/// follower's copy member to member, and back the other way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repository_copies_stay_in_step() {
+    use reaper_node::git_local;
+    let net = MemNet::new();
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes: Vec<(Node, Events)> = (0..2).map(|i| start(&net, dirs[i].path(), ["Amy", "Bo"][i], &format!("rs{i}.onion"))).collect();
+    for (x, _) in &nodes { x.transport_ready(); }
+    let (a, b) = (nodes[0].0.clone(), nodes[1].0.clone());
+    let sid = a.create_server("Code", None).unwrap();
+    a.add_channel(sid, &format!("{}engine", reaper_core::server::REPO_PREFIX)).unwrap();
+    let s = a.export_server_string(sid, None, false).unwrap();
+    b.import_server_string(&s, None).unwrap();
+    wait_until("Bo has the repo channel", || b.servers().first().map_or(false, |s| s.members.len() == 2 && s.channels.iter().any(|c| reaper_core::server::is_repo_channel(&c.0.name)))).await;
+    let ch = a.servers()[0].channels.iter().find(|c| reaper_core::server::is_repo_channel(&c.0.name)).unwrap().0.id;
+    a.repo_follow(sid, ch, true).unwrap();
+    b.repo_follow(sid, ch, true).unwrap();
+    // Amy pushes into her copy (here: a commit made straight in it, like `git push` would).
+    let ra = git_local::open_or_init(&a.repo_path(sid, ch)).unwrap();
+    let c1 = git_local::commit_file(&ra, "main", "README.md", b"# Engine\n", "first", "Amy").unwrap();
+    wait_until("Bo's copy has Amy's commit", || b.repo_branches(sid, ch).iter().any(|(n, id)| n == "main" && *id == c1)).await;
+    assert_eq!(b.repo_file(sid, ch, &c1, "README.md").as_deref(), Some(&b"# Engine\n"[..]));
+    // And back: Bo commits on top; Amy's copy follows (a fast-forward).
+    let rb = git_local::open_or_init(&b.repo_path(sid, ch)).unwrap();
+    let c2 = git_local::commit_file(&rb, "main", "notes.md", b"notes\n", "second", "Bo").unwrap();
+    wait_until("Amy's copy has Bo's commit", || a.repo_branches(sid, ch).iter().any(|(n, id)| n == "main" && *id == c2)).await;
+    assert_eq!(a.repo_log(sid, ch, &c2, 10).len(), 2);
+    // Pushes show in the channel.
+    wait_until("Bo's push is posted in the channel", || a.server_messages(sid, ch).iter().any(|m| m.body.contains("pushed to main: second"))).await;
+    // Editing in the app (phones): a file in a folder, committed and sent like any push.
+    let c3 = b.repo_commit(sid, ch, "main", "docs/guide/start.md", b"start here
+", "add a guide").unwrap();
+    wait_until("Amy's copy has the edit", || a.repo_branches(sid, ch).iter().any(|(n, id)| n == "main" && *id == c3)).await;
+    assert_eq!(a.repo_file(sid, ch, &c3, "docs/guide/start.md").as_deref(), Some(&b"start here
+"[..]));
+    assert_eq!(a.repo_file(sid, ch, &c3, "README.md").as_deref(), Some(&b"# Engine
+"[..]), "other files kept");
+    // A branch the owner (Amy) deletes in her copy goes away in Bo's too.
+    let _ = b.repo_commit(sid, ch, "old", "x.txt", b"x", "temp").unwrap();
+    wait_until("Amy has the old branch", || a.repo_branches(sid, ch).iter().any(|(n, _)| n == "old")).await;
+    git_local::delete_branch(&ra, "heads/old").unwrap();
+    wait_until("Bo's old branch is gone", || !b.repo_branches(sid, ch).iter().any(|(n, _)| n == "old")).await;
+    // Bo (not the owner) deleting a branch only in his copy: it comes back.
+    git_local::delete_branch(&rb, "heads/main").unwrap();
+    wait_until("main is back in Bo's copy", || b.repo_branches(sid, ch).iter().any(|(n, _)| n == "main")).await;
+    a.shutdown(); b.shutdown();
+}
+
+/// Repository channel, phase 3: the host's server file carries the branches, so a member who was
+/// away learns what's new while the host is offline, and gets it from another follower.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repository_branches_in_the_hosts_file() {
+    use reaper_node::git_local;
+    let net = MemNet::new();
+    let cloud = MemCloud::new();
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let names = ["Host", "Amy", "Bo"];
+    let nodes: Vec<(Node, Events)> = (0..3).map(|i| start_cloud(&net, &cloud, dirs[i].path(), names[i], &format!("rb{i}.onion"))).collect();
+    for (x, _) in &nodes { x.transport_ready(); }
+    let n = |i: usize| nodes[i].0.clone();
+    n(0).set_backup_store(Some(cloud.store("Host")));
+    let sid = n(0).create_server("Code", None).unwrap();
+    n(0).add_channel(sid, &format!("{}engine", reaper_core::server::REPO_PREFIX)).unwrap();
+    wait_until("bulletin", || n(0).server_has_bulletin(sid)).await;
+    let s = n(0).export_server_string(sid, None, false).unwrap();
+    for i in 1..3 { n(i).import_server_string(&s, None).unwrap(); }
+    wait_until("everyone in", || (0..3).all(|i| n(i).servers().first().map_or(false, |s| s.members.len() == 3 && s.channels.len() == 2))).await;
+    let ch = n(0).servers()[0].channels.iter().find(|c| reaper_core::server::is_repo_channel(&c.0.name)).unwrap().0.id;
+    n(0).repo_follow(sid, ch, true).unwrap();
+    n(1).repo_follow(sid, ch, true).unwrap();
+    let c1 = n(0).repo_commit(sid, ch, "main", "README.md", b"# Engine\n", "first").unwrap();
+    wait_until("Amy has it", || n(1).repo_branches(sid, ch).iter().any(|(_, id)| *id == c1)).await;
+    wait_until("the host's file lists the branch", || n(0).server_has_bulletin(sid)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await; // (the bulletin is republished with the branch)
+    // The host goes away. Bo follows now: he finds out through the host's file and gets it from Amy.
+    nodes[0].0.shutdown(); net.take_offline("rb0.onion");
+    n(2).repo_follow(sid, ch, true).unwrap();
+    wait_until("Bo has it", || n(2).repo_branches(sid, ch).iter().any(|(_, id)| *id == c1)).await;
+    for i in 1..3 { n(i).shutdown(); }
+}
+
+/// In a community, members may push to repository channels (like threads; the owner can limit a
+/// channel to some roles), while normal channels stay owner-only.
+#[tokio::test]
+async fn community_members_may_push_to_repositories() {
+    let net = MemNet::new();
+    let cloud = MemCloud::new();
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes: Vec<(Node, Events)> = (0..2).map(|i| start_cloud(&net, &cloud, dirs[i].path(), ["Host", "Amy"][i], &format!("cr{i}.onion"))).collect();
+    for (x, _) in &nodes { x.transport_ready(); }
+    let (h, a) = (nodes[0].0.clone(), nodes[1].0.clone());
+    h.set_backup_store(Some(cloud.store("Host")));
+    let sid = h.create_community("Big", None).unwrap();
+    h.add_channel(sid, &format!("{}code", reaper_core::server::REPO_PREFIX)).unwrap();
+    let s = h.export_server_string(sid, None, true).unwrap();
+    a.import_server_string(&s, None).unwrap();
+    wait_until("Amy has the repo channel", || a.servers().iter().any(|s| s.channels.iter().any(|c| reaper_core::server::is_repo_channel(&c.0.name)))).await;
+    let sv = a.servers().into_iter().find(|s| s.id == sid).unwrap();
+    let repo = sv.channels.iter().find(|c| reaper_core::server::is_repo_channel(&c.0.name)).unwrap().0.id;
+    let ann = sv.channels.iter().find(|c| !reaper_core::server::is_repo_channel(&c.0.name) && !reaper_core::server::is_thread_channel(&c.0.name)).unwrap().0.id;
+    assert!(a.may_post(sid, repo), "members push to repositories");
+    assert!(!a.may_post(sid, ann), "announcements stay owner-only");
+    h.shutdown(); a.shutdown();
+}
+
+/// No cloud: a request to someone who's offline is kept and retried over P2P, also after the
+/// sender restarts, until it gets through. Then accepting works as usual.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_request_retried_p2p_across_restarts() {
+    let net = MemNet::new();
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, _ea) = start(&net, da.path(), "Ann", "or1.onion");
+    let (b, _eb) = start(&net, db.path(), "Ben", "or2.onion");
+    a.transport_ready(); b.transport_ready();
+    let (aid, bid) = (a.my_id(), b.my_id());
+    let inv = a.create_invite(None, 3600).unwrap();
+    a.shutdown(); net.take_offline("or1.onion");
+    assert!(matches!(b.add_friend(&inv, None).await, Err(NodeError::Transport(_))), "Ann is offline");
+    b.queue_friend_request(&inv, None).unwrap();
+    // Ben goes away and comes back: the request is still waiting.
+    b.shutdown(); net.take_offline("or2.onion");
+    let (b, _eb) = start(&net, db.path(), "Ben", "or2.onion");
+    b.transport_ready();
+    assert_eq!(b.queued_requests().len(), 1);
+    let (a, _ea) = start(&net, da.path(), "Ann", "or1.onion");
+    a.transport_ready();
+    wait_until("Ann gets Ben's request", || a.contacts().iter().any(|c| c.id == bid && c.request == FriendState::Incoming)).await;
+    a.accept_friend(bid).unwrap();
+    wait_until("Ben sees it accepted", || b.contacts().iter().any(|c| c.id == aid && c.request == FriendState::Accepted)).await;
+    assert!(b.queued_requests().is_empty());
+    a.shutdown(); b.shutdown();
+}
+
+/// A request left in a cloud the recipient can't read (no comment access, or they unlinked it) is
+/// also sent over P2P, again and again, until it gets through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cloud_request_also_goes_p2p() {
+    let net = MemNet::new();
+    let cloud = MemCloud::new();
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, _ea) = start_cloud(&net, &cloud, da.path(), "Ann", "cp1.onion");
+    let (b, _eb) = start_cloud(&net, &cloud, db.path(), "Ben", "cp2.onion");
+    a.transport_ready(); b.transport_ready();
+    a.set_backup_store(Some(cloud.store("ann"))); b.set_backup_store(Some(cloud.store("ben")));
+    wait_until("Ann's inbox", || a.friend_inbox().is_some()).await;
+    let (aid, bid) = (a.my_id(), b.my_id());
+    let inv = a.create_invite(None, 3600).unwrap();
+    a.shutdown(); net.take_offline("cp1.onion");
+    b.request_via_cloud(&inv, None).await.unwrap();
+    // Ann comes back without her cloud: the comment is never read.
+    let (a, _ea) = start(&net, da.path(), "Ann", "cp1.onion");
+    a.transport_ready();
+    wait_until("Ann gets Ben's request over P2P", || a.contacts().iter().any(|c| c.id == bid && c.request == FriendState::Incoming)).await;
+    a.accept_friend(bid).unwrap();
+    wait_until("Ben sees it accepted", || b.contacts().iter().any(|c| c.id == aid && c.request == FriendState::Accepted)).await;
+    a.shutdown(); b.shutdown();
+}
+
+/// No cloud anywhere: a friend added to a group while offline gets in once they and the one who
+/// added them are both online again, and everyone sees them as a member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn group_add_while_offline_lands_later() {
+    let net = MemNet::new();
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (a, _e0) = start(&net, dirs[0].path(), "Ann", "go0.onion");
+    let (b, _e1) = start(&net, dirs[1].path(), "Bo", "go1.onion");
+    let (c, _e2) = start(&net, dirs[2].path(), "Cy", "go2.onion");
+    for x in [&a, &b, &c] { x.transport_ready(); }
+    friends(&a, &b).await;
+    friends(&a, &c).await;
+    let cid = c.my_id();
+    c.shutdown(); net.take_offline("go2.onion");
+    let gid = a.create_group("", &[b.my_id(), cid]).unwrap();
+    wait_until("Bo is in", || b.servers().iter().any(|s| s.id == gid)).await;
+    // Ann goes offline too before Cy is back; then both return.
+    a.shutdown(); net.take_offline("go0.onion");
+    let (c, _e2) = start(&net, dirs[2].path(), "Cy", "go2.onion");
+    c.transport_ready();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (a, _e0) = start(&net, dirs[0].path(), "Ann", "go0.onion");
+    a.transport_ready();
+    wait_until("Cy got the group", || c.servers().iter().any(|s| s.id == gid && s.is_group)).await;
+    wait_until("everyone lists Cy", || [&a, &b, &c].iter().all(|n| n.servers().iter().any(|s| s.id == gid && s.members.len() == 3))).await;
+    let chat = c.servers().into_iter().find(|s| s.id == gid).unwrap().channels.iter().find(|ch| !reaper_core::server::is_voice_channel(&ch.0.name)).unwrap().0.id;
+    c.send_server_message(gid, chat, "made it").unwrap();
+    wait_until("they get Cy's message", || [&a, &b].iter().all(|n| n.server_messages(gid, chat).iter().any(|m| m.body == "made it"))).await;
+    a.shutdown(); b.shutdown(); c.shutdown();
+}
+
+/// A ping to someone offline when the cloud way isn't there (no member file of mine, no comments,
+/// e.g. Dropbox): it's kept and sent again over P2P, and they get it once they're back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreachable_pings_retry_p2p_without_comments() {
+    use reaper_core::server::{is_thread_channel, thread_channel};
+    let net = MemNet::new();
+    let cloud = MemCloud::new();
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let names = ["Host", "Cy", "Dee"];
+    let nodes: Vec<(Node, Events)> = (0..3).map(|i| start_cloud(&net, &cloud, dirs[i].path(), names[i], &format!("pr{i}.onion"))).collect();
+    for (x, _) in &nodes { x.transport_ready(); }
+    for (i, (x, _)) in nodes.iter().enumerate() { x.set_backup_store(Some(cloud.store(names[i]))); }
+    let n = |i: usize| nodes[i].0.clone();
+    let sid = n(0).create_community("Pings", None).unwrap();
+    let s = n(0).export_server_string(sid, None, true).unwrap();
+    for i in 1..3 { n(i).import_server_string(&s, None).unwrap(); }
+    wait_until("members know the bulletin", || (1..3).all(|i| n(i).server_has_bulletin(sid))).await;
+    let forum = n(0).servers().into_iter().find(|x| x.id == sid).unwrap().channels.iter().find(|c| is_thread_channel(&c.0.name)).unwrap().0.id;
+    let th = n(2).start_thread(sid, forum, "Dee's thread", "hi").unwrap();
+    let dee = n(2).my_id();
+    wait_until("Cy has Dee's thread", || n(1).server_messages(sid, forum).iter().any(|m| m.id == th)).await;
+    // Cy keeps no member file and doesn't leave comments: only P2P is left.
+    n(1).set_member_cloud(true, false);
+    nodes[2].0.shutdown(); net.take_offline("pr2.onion");
+    n(1).send_server_message(sid, thread_channel(&th), "@Dee over p2p later").unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(n(1).undelivered_pings().iter().all(|p| p.to != dee), "no comment offer");
+    // Dee is back (no cloud): the ping arrives over P2P.
+    let (d2, _e) = start(&net, dirs[2].path(), "Dee", "pr2.onion");
+    d2.transport_ready();
+    wait_until("Dee got the ping over P2P", || d2.inbox().iter().any(|x| x.ping && x.snippet.contains("over p2p later"))).await;
+    d2.shutdown();
+    for (x, _) in &nodes { x.shutdown(); }
+}
+
+/// Google Drive: a community host keeps 10 comment boards (each linking to the next) and lists
+/// them in its bulletin; members leave notices on the emptiest board they can use, and a crowded
+/// board makes the host add more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn notices_spread_over_comment_boards() {
+    use reaper_node::backup::BackupReader;
+    let net = MemNet::new();
+    let cloud = MemCloud::new();
+    let names = ["Host", "Amy", "Neo", "Ola"];
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes: Vec<(Node, Events)> = (0..4).map(|i| start_cloud(&net, &cloud, dirs[i].path(), names[i], &format!("cb{i}.onion"))).collect();
+    for (x, _) in &nodes { x.transport_ready(); }
+    for (i, n) in names.iter().enumerate() { nodes[i].0.set_backup_store(Some(cloud.store(n))); }
+    let (h, a, n, o) = (nodes[0].0.clone(), nodes[1].0.clone(), nodes[2].0.clone(), nodes[3].0.clone());
+    let sid = h.create_community("Boards", None).unwrap();
+    wait_until("10 boards", || h.server_has_bulletin(sid) && h.comment_boards(sid) == 10).await;
+    let inv = h.export_server_string(sid, None, false).unwrap();
+    for m in [&a, &n, &o] { m.import_server_string(&inv, None).unwrap(); }
+    wait_until("members know the boards", || [&a, &n, &o].iter().all(|m| m.known_comment_boards(sid).len() == 10)).await;
+    let boards = a.known_comment_boards(sid);
+    // Each board links to the next.
+    for (i, b) in boards.iter().enumerate() {
+        let text = String::from_utf8(cloud.fetch(b, 4096).await.unwrap().unwrap()).unwrap();
+        let next = boards.get(i + 1).map_or(String::new(), |x| format!("{}:{}", x.provider, x.locator));
+        assert!(text.contains(&format!("next: {next}\n")), "board {i}: {text}");
+    }
+    let bulletin = h.server_bulletin_locator(sid).unwrap();
+    // Amy can use the first board only: her notice goes there, not on the bulletin.
+    a.remember_pick(&boards[0].locator);
+    a.notice_granted(sid);
+    wait_until("host lists Amy", || h.servers().iter().find(|s| s.id == sid).map_or(false, |s| s.members.iter().any(|(m, _)| m.id == a.my_id()))).await;
+    wait_until("Amy's notice is on the first board", || cloud.comments_on_file(&boards[0].locator) == 1).await;
+    assert_eq!(cloud.comments_on_file(&bulletin), 0, "nothing on the bulletin");
+    // Neo too: that board is now crowded (in tests: 2 kept notices), so the host adds boards.
+    n.remember_pick(&boards[0].locator);
+    n.notice_granted(sid);
+    wait_until("host lists Neo", || h.servers().iter().find(|s| s.id == sid).map_or(false, |s| s.members.iter().any(|(m, _)| m.id == n.my_id()))).await;
+    wait_until("twice as many boards", || h.comment_boards(sid) == 20).await;
+    wait_until("members see them", || a.known_comment_boards(sid).len() == 20).await;
+    // Ola can use two boards: she picks the emptier one.
+    o.remember_pick(&boards[0].locator);
+    o.remember_pick(&boards[1].locator);
+    o.notice_granted(sid);
+    wait_until("host lists Ola", || h.servers().iter().find(|s| s.id == sid).map_or(false, |s| s.members.iter().any(|(m, _)| m.id == o.my_id()))).await;
+    wait_until("Ola's notice is on the emptier board", || cloud.comments_on_file(&boards[1].locator) == 1).await;
+    assert_eq!(cloud.comments_on_file(&boards[0].locator), 2);
+    for (x, _) in &nodes { x.shutdown(); }
+}
+
+/// Anarchy servers: anyone makes channels and posts, nobody (not the creator either) can change
+/// or moderate anything, and the member limit chosen at the start holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn anarchy_servers_have_no_rulers() {
+    let net = MemNet::new();
+    let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes: Vec<(Node, Events)> = (0..4).map(|i| start(&net, dirs[i].path(), ["Ann", "Bo", "Cy", "Dee"][i], &format!("an{i}.onion"))).collect();
+    for (x, _) in &nodes { x.transport_ready(); }
+    let n = |i: usize| nodes[i].0.clone();
+    let sid = n(0).create_anarchy("Wild", None, 0).unwrap();
+    assert_eq!(n(0).anarchy_limit(sid), Some(0));
+    let s = n(0).export_server_string(sid, None, false).unwrap();
+    for i in 1..3 { n(i).import_server_string(&s, None).unwrap(); }
+    wait_until("all three in", || (0..3).all(|i| n(i).servers().iter().any(|x| x.id == sid && x.members.len() == 3))).await;
+    // Bo (not the creator) makes a channel; everyone gets it and can post in it.
+    let ch = n(1).create_channel(sid, "memes", None).unwrap();
+    wait_until("everyone has Bo's channel", || (0..3).all(|i| n(i).servers().iter().find(|x| x.id == sid).map_or(false, |x| x.channels.iter().any(|c| c.0.id == ch && c.0.name == "memes")))).await;
+    n(2).send_server_message(sid, ch, "first!").unwrap();
+    wait_until("everyone has Cy's post", || (0..3).all(|i| n(i).server_messages(sid, ch).iter().any(|m| m.body == "first!"))).await;
+    // Categories: anyone makes them; channels go in them; only the maker renames; never deleted.
+    let cat = n(2).create_category(sid, "Cy's corner").unwrap();
+    let inside = n(1).create_channel(sid, "bo-in-cy", Some(cat)).unwrap();
+    let cat_has = |i: usize, name: &str| n(i).servers().iter().find(|x| x.id == sid).map_or(false, |x| x.layout.categories.iter().any(|c| c.id == cat && c.name == name && c.channels.contains(&inside)));
+    wait_until("everyone has Cy's category with Bo's channel in it", || (0..3).all(|i| cat_has(i, "Cy's corner"))).await;
+    assert!(n(1).rename_category(sid, cat, "Bo's now").is_err(), "not Bo's category");
+    n(2).rename_category(sid, cat, "Cy's place").unwrap();
+    wait_until("renamed everywhere", || (0..3).all(|i| cat_has(i, "Cy's place"))).await;
+    // Only a channel's maker deletes it: not the server's creator, not someone else.
+    assert!(n(0).delete_channel(sid, inside).is_err());
+    assert!(n(2).delete_channel(sid, inside).is_err());
+    n(1).delete_channel(sid, inside).unwrap();
+    let has_ch = |i: usize| n(i).servers().iter().find(|x| x.id == sid).map_or(false, |x| x.channels.iter().any(|c| c.0.id == inside));
+    wait_until("Bo's channel is gone everywhere", || (0..3).all(|i| !has_ch(i))).await;
+    // Categories stay (even their maker can't delete the post that made it).
+    let sys = reaper_core::server::anarchy_channels_channel(&sid);
+    let cat_post = n(2).server_messages(sid, sys).into_iter().find(|m| reaper_core::server::anarchy_category_name(&m.body).is_some()).expect("Cy's category post").id;
+    n(2).delete_server_message(sid, cat_post);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!((0..3).all(|i| n(i).servers().iter().find(|x| x.id == sid).map_or(false, |x| x.layout.categories.iter().any(|c| c.id == cat))), "the category stays");
+    // The creator can't rename it or ban anyone.
+    assert!(n(0).edit_server(sid, |m| m.name = "Mine now".into()).is_err());
+    assert!(n(0).edit_layout(sid, |l| l.banned.push(n(1).my_id())).is_err());
+    // A limit of 2: the third person can't get in.
+    let small = n(0).create_anarchy("Pair", None, 2).unwrap();
+    let s2 = n(0).export_server_string(small, None, false).unwrap();
+    n(1).import_server_string(&s2, None).unwrap();
+    wait_until("Ann sees Bo", || n(0).servers().iter().find(|x| x.id == small).map_or(false, |x| x.members.len() == 2)).await;
+    // Dee had an invite from before Bo joined, so her copy thought there was room. Once the copies
+    // meet, the first two by join time keep the seats: Dee isn't a member, for anyone.
+    tokio::time::sleep(Duration::from_millis(1100)).await; // (join times are in seconds: Dee is clearly later)
+    let _ = n(3).import_server_string(&s2, None);
+    let dee = n(3).my_id();
+    let in_small = |i: usize| n(i).servers().iter().find(|x| x.id == small).map_or(false, |x| x.members.iter().any(|m| m.0.id == dee));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!in_small(0) && !in_small(1), "full at 2: Ann and Bo don't count Dee");
+    wait_until("Dee's copy agrees", || !in_small(3)).await;
+    for (x, _) in &nodes { x.shutdown(); }
+}
+
+/// Anarchy servers on Google Drive: a newcomer's "I joined" and a new channel also reach the
+/// creator through comments on the creator's files (here: while they can't reach each other).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn anarchy_joins_and_channels_reach_the_creator_by_comments() {
+    let net = MemNet::new();
+    let cloud = MemCloud::new();
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes: Vec<(Node, Events)> = (0..2).map(|i| start_cloud(&net, &cloud, dirs[i].path(), ["Ann", "Bo"][i], &format!("ad{i}.onion"))).collect();
+    for (x, _) in &nodes { x.transport_ready(); }
+    for (i, nm) in ["Ann", "Bo"].iter().enumerate() { nodes[i].0.set_backup_store(Some(cloud.store(nm))); }
+    let (a, b) = (nodes[0].0.clone(), nodes[1].0.clone());
+    let sid = a.create_anarchy("Drive", None, 0).unwrap();
+    wait_until("Ann's file", || a.server_has_bulletin(sid)).await;
+    let s = a.export_server_string(sid, None, false).unwrap();
+    // Ann is unreachable over P2P: only her Drive is left.
+    net.take_offline("ad0.onion");
+    b.import_server_string(&s, None).unwrap();
+    b.notice_granted(sid); // Bo picked Ann's file once
+    let ch = b.create_channel(sid, "from-bo", None).unwrap();
+    net.bring_back("ad0.onion");
+    net.take_offline("ad1.onion"); // and now Bo is away: Ann reads her comments
+    wait_until("Ann lists Bo", || a.servers().iter().find(|x| x.id == sid).map_or(false, |x| x.members.iter().any(|m| m.0.id == b.my_id()))).await;
+    wait_until("Ann has Bo's channel", || a.servers().iter().find(|x| x.id == sid).map_or(false, |x| x.channels.iter().any(|c| c.0.id == ch))).await;
+    for (x, _) in &nodes { x.shutdown(); }
 }

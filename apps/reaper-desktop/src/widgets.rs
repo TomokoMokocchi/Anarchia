@@ -340,7 +340,8 @@ fn remote_video_box(ui: &mut egui::Ui, ctx: &egui::Context, c: &mut Card, src: p
 
 /// Server icon (image, or initials on a rounded square).
 pub fn server_icon(ui: &mut egui::Ui, tex: Option<&egui::TextureHandle>, name: &str, size: f32, selected: bool) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    // click_and_drag so the rail can drag icons to reorder them (clicks still open the server).
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click_and_drag());
     let round = if selected || resp.hovered() { size * 0.3 } else { size / 2.0 };
     match tex {
         Some(t) => { let mut shape = egui::epaint::RectShape::filled(r, Rounding::same(round), Color32::WHITE); shape.fill_texture_id = t.id(); shape.uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)); ui.painter().add(shape); }

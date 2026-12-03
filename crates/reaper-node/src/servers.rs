@@ -22,12 +22,12 @@ pub(crate) struct ServerRuntime {
     changed: Mutex<HashMap<ServerId, u64>>,
     retry: Mutex<HashMap<(ServerId, PublicId), (u32, u64)>>,
     busy: Mutex<HashSet<(ServerId, PublicId)>>,
-    seen: Mutex<HashMap<PublicId, u64>>,
+    pub(crate) seen: Mutex<HashMap<PublicId, u64>>,
     change_seq: Mutex<HashMap<ServerId, u64>>,
     /// Bulletins being uploaded (true = changed again meanwhile).
     publishing: Mutex<HashMap<ServerId, bool>>,
     /// Last time I read each server's bulletin.
-    polled: Mutex<HashMap<ServerId, u64>>,
+    pub(crate) polled: Mutex<HashMap<ServerId, u64>>,
 }
 
 /// A server member counts as connected (and their streams stay open) this long after the last data
@@ -39,6 +39,10 @@ const INBOX_KEEP: usize = 300;
 fn hexs(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
 /// Deleted messages remembered per server (so they don't come back).
 const MAX_DELETES: usize = 1000;
+/// Anarchy servers: at most this many members each one keeps in step with (the rest through them).
+const ANARCHY_PEERS: usize = 30;
+/// ...of which this many on each side of me on the ring (the rest are shortcuts).
+const ANARCHY_RING: usize = 10;
 fn ban_name_key(who: &PublicId) -> String { format!("banname:{}", hexs(&who.0)) }
 fn del_key(id: &ServerId) -> String { format!("srvdel:{}", id.iter().map(|b| format!("{b:02x}")).collect::<String>()) }
 
@@ -144,6 +148,57 @@ impl Node {
         Ok(id)
     }
 
+    /// A new anarchy server: no roles, permissions or moderation (not even for me), anyone may post
+    /// and make channels. `limit` members at most (0 = no limit, else at least 2); it can never change.
+    /// Members keep each other up to date peer to peer, each with at most 30 others (a chain, not
+    /// everyone with everyone).
+    pub fn create_anarchy(&self, name: &str, icon: Option<Vec<u8>>, limit: u32) -> Result<ServerId, NodeError> {
+        let i = &self.inner;
+        let f = ServerFile::create_anarchy(&i.identity, &i.my_name(), &i.my_member_onion(), name, icon, limit)?;
+        let id = f.id();
+        let mut ss = ServerState { file: f, muted: false, last_read: HashMap::new(), synced: HashMap::new(), mentions: vec![], left: false };
+        ss.last_read.insert(ss.file.meta.channels[0].id, now());
+        i.st().servers.push(ss);
+        i.save();
+        i.touch(id);
+        i.emit(Event::Server(id));
+        // With a cloud: a bulletin (and, on Google Drive, comment boards for "joined" / "new channel").
+        let i2 = i.clone();
+        tokio::spawn(async move { let _ = i2.publish_bulletin(id).await; });
+        Ok(id)
+    }
+    /// Make a category (anarchy: anyone, as a post; elsewhere: needs "Manage channels").
+    pub fn create_category(&self, id: ServerId, name: &str) -> Result<[u8; 8], NodeError> {
+        let name: String = name.trim().chars().take(48).collect();
+        if name.is_empty() { return Err(NodeError::other("category names are 1-48 characters")); }
+        if server::anarchy_limit(&id).is_some() {
+            let mid = self.post(id, server::anarchy_channels_channel(&id), &server::anarchy_category_body(&name))?;
+            self.inner.clone().anarchy_channel_notice(id, mid);
+            return Ok(server::anarchy_category_id(&mid));
+        }
+        let mut cid = [0u8; 8];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut cid);
+        self.edit_layout(id, |l| l.categories.push(reaper_core::server::Category { id: cid, name, channels: vec![] }))?;
+        Ok(cid)
+    }
+    /// Rename a category (anarchy: only the person who made it).
+    pub fn rename_category(&self, id: ServerId, cat: [u8; 8], name: &str) -> Result<(), NodeError> {
+        let name: String = name.trim().chars().take(48).collect();
+        if name.is_empty() { return Err(NodeError::other("category names are 1-48 characters")); }
+        if server::anarchy_limit(&id).is_some() {
+            if self.category_creator(id, cat) != Some(self.my_id()) { return Err(NodeError::other("only the person who made a category can rename it")); }
+            self.post(id, server::anarchy_channels_channel(&id), &server::anarchy_rename_body(cat, &name))?;
+            return Ok(());
+        }
+        self.edit_layout(id, |l| if let Some(c) = l.categories.iter_mut().find(|c| c.id == cat) { c.name = name; })
+    }
+    /// Anarchy: who made this channel (None for the first one, or another kind of server).
+    pub fn channel_creator(&self, id: ServerId, ch: ChannelId) -> Option<PublicId> { self.inner.st().servers.iter().find(|s| s.file.id() == id).and_then(|s| s.file.anarchy_channel_creator(&ch)).map(|x| x.0) }
+    /// Anarchy: who made this category.
+    pub fn category_creator(&self, id: ServerId, cat: [u8; 8]) -> Option<PublicId> { self.inner.st().servers.iter().find(|s| s.file.id() == id).and_then(|s| s.file.anarchy_category_creator(&cat)) }
+    /// An anarchy server's member limit (0 = none); None if it isn't one.
+    pub fn anarchy_limit(&self, id: ServerId) -> Option<u32> { server::anarchy_limit(&id) }
+
     /// Import a `.anarchiaserver` file (or an older `.reaperserver` one) (or join with it). Adds you as a member if there's room.
     pub fn import_server_file(&self, data: &[u8], passphrase: Option<&str>) -> Result<ServerId, NodeError> {
         let f = ServerFile::import_file(data, passphrase)?;
@@ -207,6 +262,14 @@ impl Node {
         self.inner.emit(Event::Server(id));
     }
 
+    /// The order the server icons are shown in on the home rail. Servers not in the list are shown
+    /// after the listed ones, in their natural order. Stored per account (follows me to my devices).
+    pub fn server_order(&self) -> Vec<ServerId> { self.inner.st().ext7.get("server_order").unwrap_or_default() }
+    pub fn set_server_order(&self, order: Vec<ServerId>) {
+        self.inner.st().ext7.set("server_order", &order);
+        self.inner.save();
+    }
+
     // ---------------- roles, categories, channels ----------------
     pub fn server_layout(&self, id: ServerId) -> Option<Layout> { self.inner.st().servers.iter().find(|s| s.file.id() == id).map(|s| s.file.layout()) }
     /// My permission bits in a server (`perm::*`; the owner has all).
@@ -227,6 +290,12 @@ impl Node {
     pub fn create_channel(&self, id: ServerId, name: &str, category: Option<[u8; 8]>) -> Result<ChannelId, NodeError> {
         let name = name.trim().trim_start_matches('#').trim().to_string();
         if name.is_empty() || name.chars().count() > 48 { return Err(NodeError::other("channel names are 1-48 characters")); }
+        // Anarchy: anyone makes channels, with a (signed) post in the hidden channel list.
+        if server::anarchy_limit(&id).is_some() {
+            let mid = self.post(id, server::anarchy_channels_channel(&id), &server::anarchy_channel_body_in(&name, category))?;
+            self.inner.clone().anarchy_channel_notice(id, mid);
+            return Ok(server::anarchy_channel_id(&mid));
+        }
         let me = self.my_id();
         let (owner, n) = { let st = self.inner.st(); let s = st.servers.iter().find(|s| s.file.id() == id).ok_or(NodeError::other("no such server"))?; (s.file.meta.owner == me, s.file.meta.channels.len()) };
         let ch = server::new_channel_id();
@@ -244,6 +313,14 @@ impl Node {
     }
     pub fn delete_channel(&self, id: ServerId, ch: ChannelId) -> Result<(), NodeError> {
         let me = self.my_id();
+        // Anarchy: only the person who made a channel can delete it (by deleting their "new channel" post).
+        if server::anarchy_limit(&id).is_some() {
+            let made = { let st = self.inner.st(); st.servers.iter().find(|s| s.file.id() == id).and_then(|s| s.file.anarchy_channel_creator(&ch)) };
+            match made {
+                Some((by, post)) if by == me => { self.delete_server_message(id, post); return Ok(()); }
+                _ => return Err(NodeError::other("only the person who made a channel can delete it")),
+            }
+        }
         let in_meta = { let st = self.inner.st(); st.servers.iter().find(|s| s.file.id() == id).map_or(false, |s| s.file.meta.channels.iter().any(|c| c.id == ch) && s.file.meta.owner == me) };
         if in_meta { self.edit_server(id, |m| m.channels.retain(|c| c.id != ch))?; }
         let has = self.server_layout(id).map_or(false, |l| l.channels.iter().any(|c| c.id == ch) || l.categories.iter().any(|c| c.channels.contains(&ch)) || l.post_roles.iter().any(|(c, _)| *c == ch));
@@ -277,7 +354,7 @@ impl Node {
                 members: s.file.members().into_iter().map(|x| (x.clone(), x.id == me || friends_online.contains(&x.id) || seen.get(&x.id).map_or(false, |l| t.saturating_sub(*l) < CONNECTED_SECS))).collect(),
                 channels: chans.iter().map(|c| (c.clone(), unread_in(&c.id))).collect(),
                 muted: s.muted, unread: chans.iter().map(|c| unread_in(&c.id)).sum(), mentions: s.mentions.len(), banned,
-                layout: s.file.layout(), my_perms: s.file.perms_of(&me), is_community: s.file.is_community(),
+                layout: s.file.layout(), my_perms: s.file.perms_of(&me), is_community: s.file.is_community(), anarchy: s.file.anarchy_limit(),
                 is_group: server::is_group(&m.name),
                 last_activity: s.file.messages.iter().map(|x| x.sent_at).max().unwrap_or(0).max(s.file.tickets.iter().map(|t| t.joined_at).max().unwrap_or(0)),
             }
@@ -446,7 +523,9 @@ impl Node {
 
 impl Inner {
     fn touch(&self, id: ServerId) {
-        self.servers_rt.changed.lock().unwrap().insert(id, now());
+        // Strictly later than the last change (clock seconds alone aren't enough): a member synced
+        // in the same second as this change would otherwise count as up to date and never get it.
+        { let mut c = self.servers_rt.changed.lock().unwrap(); let e = c.entry(id).or_insert(0); *e = now().max(*e + 1); }
         *self.servers_rt.change_seq.lock().unwrap().entry(id).or_insert(0) += 1;
     }
     /// Counts every change (unlike `changed`, which is a time in whole seconds).
@@ -540,7 +619,7 @@ impl Inner {
         self.emit(Event::Server(id));
         if let Some(l2) = owner_countersign { self.adopt_layout(id, l2); }
     }
-    fn owner_of(&self, id: &ServerId) -> Option<PublicId> { self.st().servers.iter().find(|s| &s.file.id() == id).map(|s| s.file.meta.owner) }
+    pub(crate) fn owner_of(&self, id: &ServerId) -> Option<PublicId> { self.st().servers.iter().find(|s| &s.file.id() == id).map(|s| s.file.meta.owner) }
 
     /// Owner: new server key for everyone still in, sent over Tor to whoever is online now and put
     /// in the bulletin for everyone else.
@@ -574,6 +653,14 @@ impl Inner {
         });
     }
 
+    /// Anarchy: tell the creator's Google Drive about a channel I made (if I may comment there).
+    pub(crate) fn anarchy_channel_notice(self: Arc<Self>, id: ServerId, mid: [u8; 16]) {
+        let can = { let st = self.st(); st.ext6.notice_ok.contains(&id) || st.ext6.drive_notices.unwrap_or(false) };
+        if !can { return; }
+        let m = { let st = self.st(); st.servers.iter().find(|s| s.file.id() == id).and_then(|s| s.file.messages.iter().find(|m| m.id == mid).cloned()) };
+        let Some(m) = m else { return };
+        tokio::spawn(async move { let _ = self.post_thread_notice_pub(id, &m).await; });
+    }
     pub(crate) fn bulletin_name(&self, id: &ServerId) -> String {
         let h = blake3::keyed_hash(&self.st().identity_secret, &[b"reaper/server-bulletin/".as_slice(), id].concat());
         h.to_hex()[..32].to_string()
@@ -607,6 +694,9 @@ impl Inner {
         let images = self.bulletin_images(id);
         let my_pic = self.my_member_pic(id);
         let my_card = self.my_member_card();
+        let repos = self.repo_refs_for_bulletin(id);
+        // Google Drive: the comment boards members leave notices on (made once; listed below).
+        self.ensure_boards(id).await;
         let (data, key, have_ep) = {
             let mut st = self.st();
             let rekey = st.ext.server_keys.get(&id).and_then(|k| k.rekey.clone());
@@ -616,13 +706,15 @@ impl Inner {
             extra.images = images;
             extra.pics = my_pic.into_iter().collect();
             extra.cards = my_card.into_iter().collect();
+            extra.repos = repos;
             extra.deletes = st.ext7.get(&del_key(&id)).unwrap_or_default();
             let data = BulletinFile::make(&self.identity, &s.file, rekey, now()).seal_with_extra(&key, &extra);
             let have = st.ext.server_keys.entry(id).or_default().bulletin.is_some();
             (data, key, have)
         };
         let name = self.bulletin_name(&id);
-        store.put_text(&name, &data).await?; // plain text: Google Drive takes comments on it everywhere
+        // Plain text (Google Drive takes comments on it everywhere), in the server's own folder.
+        store.put_text_in(&crate::boards::folder_of(&id), &name, &data).await?;
         if !have_ep {
             // Commentable (Google Drive): community members leave notices on it (see `community`).
             let ep = store.share_commentable(&name).await?;
@@ -731,6 +823,8 @@ impl Inner {
         self.self_entry_edit(id)?;
         // A community: write my member file and say I'm here (a notice on the host's bulletin if
         // I can, else handed to a few members; the host last).
+        // Anarchy, on Google Drive: "I joined" as a comment on the creator's file (if I may comment there).
+        if !exists && server::anarchy_limit(&id).is_some() { let i = self.clone(); tokio::spawn(async move { i.post_notice(id).await; }); }
         if let Some(owner) = self.community_owner(&id) {
             self.feed_dirty(id);
             // New here: announce myself to the members listed in the host's bulletin (paced, the
@@ -842,27 +936,35 @@ impl Inner {
     /// From the host (bulletin, or the host's own connection): see `ServerFile::merge_from_host`.
     pub(crate) fn on_host_msgs(self: &Arc<Self>, id: ServerId, msgs: Vec<ServerMsg>) { self.on_remote_msgs_ex(id, msgs, true) }
     fn on_remote_msgs_ex(self: &Arc<Self>, id: ServerId, mut msgs: Vec<ServerMsg>, vouched: bool) {
-        let gone: HashSet<[u8; 16]> = self.deletes_of(&id).into_iter().map(|d| d.0).collect();
-        msgs.retain(|m| !gone.contains(&m.id));
+        let dels = self.deletes_of(&id);
+        if server::anarchy_limit(&id).is_some() {
+            // Anarchy: only a post's own author can delete it, and never a category.
+            msgs.retain(|m| server::anarchy_undeletable(&m.body) || !dels.iter().any(|d| d.0 == m.id && d.1 == m.author));
+        } else {
+            let gone: HashSet<[u8; 16]> = dels.into_iter().map(|d| d.0).collect();
+            msgs.retain(|m| !gone.contains(&m.id));
+        }
         let me = self.identity.public();
         let my_name = self.my_name();
         let my_server_name = { let st = self.st(); st.ext6.server_names.get(&id).cloned() };
         let pings = |body: &str| mentions(body, &my_name) || my_server_name.as_deref().map_or(false, |n| mentions(body, n));
+        // People I blocked never ping me or notify me (their posts still show where the server shows them).
+        let blocked: HashSet<PublicId> = self.st().contacts.values().filter(|c| c.blocked).map(|c| c.id).collect();
         let threads_muted = self.threads_muted_in(&id);
-        let (fresh, muted, name, community, thread_news) = {
+        let (fresh, name, community, thread_news) = {
             let mut st = self.st();
             let Some(s) = st.servers.iter_mut().find(|s| s.file.id() == id) else { return };
             let fresh = if vouched { s.file.merge_from_host(msgs) } else { s.file.merge(msgs) };
             let fresh: Vec<ServerMsg> = fresh.into_iter().filter(|m| m.author != me).collect();
-            for m in &fresh { if pings(&m.body) && !s.mentions.contains(&m.id) { s.mentions.push(m.id); } }
+            for m in &fresh { if (pings(&m.body) && !blocked.contains(&m.author)) && !s.mentions.contains(&m.id) { s.mentions.push(m.id); } }
             // Inbox: replies in threads I'm part of (started or wrote in), and pings anywhere.
             let mut news: Vec<(ServerMsg, bool)> = vec![];
             for m in &fresh {
-                let ping = pings(&m.body);
+                let ping = pings(&m.body) && !blocked.contains(&m.author);
                 let mine_thread = s.file.thread_of(&m.channel).map_or(false, |st_m| st_m.author == me || s.file.messages.iter().any(|x| x.channel == m.channel && x.author == me));
                 if ping || (mine_thread && !threads_muted) { news.push((m.clone(), ping)); }
             }
-            (fresh, s.muted, s.file.meta.name.clone(), s.file.is_community(), news)
+            (fresh, s.file.meta.name.clone(), s.file.is_community(), news)
         };
         if fresh.is_empty() { return; }
         if community && self.community_owner(&id) == Some(me) {
@@ -874,9 +976,10 @@ impl Inner {
         self.touch(id);
         self.emit(Event::Server(id));
         for m in fresh.iter().rev().take(3) {
-            let ping = pings(&m.body);
-            let thread_news_here = thread_news.iter().any(|(x, _)| x.id == m.id);
-            if ping || (!muted && (!community || thread_news_here)) { self.emit(Event::Notify { title: format!("{} — {}", name, m.author_name), body: { let (t, atts) = server::ServerAtt::split(&m.body); let mut b = t; for x in atts { b.push_str(&format!(" 📎 {}", x.name)); } b.trim().chars().take(140).collect() }, ping }); }
+            // Only an actual mention of me notifies for a server. Plain messages and thread replies
+            // no longer push a notification — they still show as unread and in the thread inbox.
+            let ping = pings(&m.body) && !blocked.contains(&m.author);
+            if ping { self.emit(Event::Notify { title: format!("{} — {}", name, m.author_name), body: { let (t, atts) = server::ServerAtt::split(&m.body); let mut b = t; for x in atts { b.push_str(&format!(" 📎 {}", x.name)); } b.trim().chars().take(140).collect() }, ping }); }
         }
     }
 
@@ -908,6 +1011,8 @@ impl Inner {
         match pkt {
             Packet::VoiceState { channel, joined } => self.on_voice_state(id, from, channel, joined),
             Packet::Voice { channel, seq, data } => self.on_voice(id, from, channel, seq, data),
+            Packet::VoiceAsk => self.on_voice_ask(id, from),
+            Packet::VoiceRoster(list) => self.on_voice_roster(id, from, list),
             Packet::Rekey(r) => { if self.adopt_rekey(id, &r) { let me = self.clone(); tokio::spawn(async move { me.sync_server(id, true).await; }); } }
             Packet::Bulletin { ep, key, sig } => {
                 let ok = self.owner_of(&id).map_or(false, |o| server::verify_bulletin_link(&o, &id, &ep, &key, &sig));
@@ -919,6 +1024,10 @@ impl Inner {
             Packet::Msgs(ms) => { if self.owner_of(&id) == Some(from) { self.on_host_msgs(id, ms) } else { self.on_remote_msgs(id, ms) } }
             Packet::Delete { id: mid, author, sig } => { self.apply_delete(id, mid, author, &sig); }
             Packet::Done => {
+                // Anarchy: someone without a seat (the member limit was reached before they joined)
+                // gets the member list, so their copy sees it's full too.
+                let seats = { let st = self.st(); st.servers.iter().find(|s| s.file.id() == id && s.file.is_anarchy() && !s.file.is_member(&from)).map(|s| s.file.seal(&Packet::Tickets(s.file.tickets.clone()))) };
+                if let Some(f) = seats { let _ = self.send_wire(conn, &Wire::ServerFrame(f)).await; }
                 let reply = { let st = self.st(); st.servers.iter().find(|s| s.file.id() == id).map(|s| s.file.seal(&Packet::Done)) };
                 if let Some(r) = reply { let _ = self.send_wire(conn, &Wire::ServerFrame(r)).await; }
                 // They're online now: if I have anything newer for them, push it back (not in a
@@ -944,6 +1053,12 @@ impl Inner {
             }
             Packet::ThreadPresence { thread, open } => self.on_thread_presence(id, from, thread, open).await,
             Packet::ThreadRoster { thread, open, full } => self.on_thread_roster(id, from, thread, open, full).await,
+            Packet::ThreadKnown { thread, open } => self.on_thread_known(id, from, thread, open).await,
+            Packet::PingInbox(l) => self.on_ping_inbox(id, from, l),
+            Packet::GitFollow { channel, on } => self.on_git_follow(id, from, channel, on).await,
+            Packet::GitRefs { channel, refs } => self.on_git_refs(id, from, channel, refs).await,
+            Packet::GitWant { channel, wants, haves } => self.on_git_want(id, from, channel, wants, haves).await,
+            Packet::GitObjects { channel, objs } => self.on_git_objects(id, from, channel, objs),
             Packet::Mailbox(link) => { if link.member == from { self.add_mailbox_link(id, link); } }
             Packet::Layout(l) => self.on_remote_layout(id, l),
             Packet::FileReq { att, start } => { self.serve_server_file(id, from, conn, att, start).await; return false; }
@@ -985,7 +1100,8 @@ impl Inner {
                 let lost = st.ext.server_keys.get(&id).map_or(true, |k| k.bulletin.is_none());
                 if o != me && (moderator || lost) { vec![o] } else { vec![] }
             }
-            None => self.st().servers.iter().find(|s| s.file.id() == id).map(|s| s.file.members().iter().map(|m| m.id).filter(|m| *m != me).collect()).unwrap_or_default(),
+            // (Anarchy: only my peers, at most 30; posts spread from them.)
+            None => self.st().servers.iter().find(|s| s.file.id() == id).map(|s| { let peers = self.anarchy_peers(&s.file); s.file.members().iter().map(|m| m.id).filter(|m| *m != me && peers.as_ref().map_or(true, |p| p.contains(m))).collect() }).unwrap_or_default(),
         };
         for m in members {
             if force { self.servers_rt.retry.lock().unwrap().remove(&(id, m)); }
@@ -1001,7 +1117,8 @@ impl Inner {
             let owner = s.file.meta.owner;
             let community = s.file.is_community();
             // Community: only to the owner (everyone else gets it through the bulletin).
-            s.file.members().into_iter().filter(|m| m.id != me && (!community || m.id == owner)).map(|m| { let d = s.file.seal(&pkt); (m, d) }).collect()
+            let peers = self.anarchy_peers(&s.file);
+            s.file.members().into_iter().filter(|m| m.id != me && (!community || m.id == owner) && peers.as_ref().map_or(true, |p| p.contains(&m.id))).map(|m| { let d = s.file.seal(&pkt); (m, d) }).collect()
         };
         let futs = targets.into_iter().map(|(m, data)| { let i = self.clone(); async move { let _ = i.push_frames(id, &m, vec![data]).await; } });
         futures_join(futs).await;
@@ -1048,10 +1165,21 @@ impl Inner {
         let ok = self.push_frames(id, &member, frames).await;
         self.servers_rt.busy.lock().unwrap().remove(&(id, who));
         if ok {
-            if let Some(p) = self.my_member_pic(id) { self.pics.sent.lock().unwrap().insert((id, who, p.at)); }
-            if let Some(c) = self.my_member_card() { self.pics.cards_sent.lock().unwrap().insert((id, who, c.at)); }
+            // Only what was in these frames: a picture or card changed meanwhile (its forced sync
+            // found this one running and was skipped) still goes with the next sync.
+            if let Some(p) = &my_pic { self.pics.sent.lock().unwrap().insert((id, who, p.at)); }
+            if let Some(c) = &my_card { self.pics.cards_sent.lock().unwrap().insert((id, who, c.at)); }
             self.servers_rt.retry.lock().unwrap().remove(&(id, who));
             self.servers_rt.seen.lock().unwrap().insert(who, now());
+            // Where my pings can wait (if I share it): once per member per run, on its own (an app
+            // too old to know it then just drops that one packet).
+            let inbox = { let st = self.st(); if st.ext7.get::<bool>(crate::community::PING_INBOX_ON).unwrap_or(false) { st.ext7.get::<reaper_core::mailbox::Endpoint>("inbox_ep") } else { None } };
+            if let Some(ep) = inbox {
+                if self.threads.inbox_sent.lock().unwrap().insert((id, who)) {
+                    let f = { let st = self.st(); st.servers.iter().find(|s| s.file.id() == id).map(|s| s.file.seal(&Packet::PingInbox(server::MailboxLink::new(&self.identity, id, ep)))) };
+                    if let Some(f) = f { let (i, m) = (self.clone(), member.clone()); tokio::spawn(async move { let _ = i.push_frames(id, &m, vec![f]).await; }); }
+                }
+            }
             if let Some(s) = self.st().servers.iter_mut().find(|s| s.file.id() == id) { s.synced.insert(who, changed); }
             self.save();
         } else {
@@ -1101,6 +1229,8 @@ impl Inner {
             let mut st = self.st();
             let Some(s) = st.servers.iter_mut().find(|s| s.file.id() == id) else { return false };
             let modr = s.file.can(&author, perm::MANAGE_MESSAGES);
+            // Anarchy: categories are never removed.
+            if s.file.is_anarchy() && s.file.messages.iter().any(|m| m.id == mid && server::anarchy_undeletable(&m.body)) { return false; }
             let target = s.file.messages.iter().find(|m| m.id == mid).map(|m| m.author);
             // Allowed: the author, a moderator, or (message not here) remembered anyway in case it arrives later.
             let allowed = target.map_or(true, |a| a == author || modr);
@@ -1134,6 +1264,14 @@ impl Inner {
         e.1 = now() + (15u64 << e.0).min(if self.fast() { 3 } else { cap });
     }
     /// Members whose copy is older than mine (and not being synced / backing off right now).
+    /// Anarchy servers: the members I keep in step with, at most `ANARCHY_PEERS`: my neighbours on a
+    /// ring of all members (the same ring for everyone, so it's connected), plus a few far ones that
+    /// change every hour (shortcuts). Everything spreads hop by hop. None for other servers.
+    pub(crate) fn anarchy_peers(&self, f: &ServerFile) -> Option<std::collections::HashSet<PublicId>> {
+        if !f.is_anarchy() { return None; }
+        let ms: Vec<PublicId> = f.members().into_iter().map(|m| m.id).collect();
+        Some(anarchy_peers_of(&f.id(), &ms, &self.identity.public(), now() / 3600))
+    }
     pub(crate) fn members_needing_sync(&self, id: ServerId) -> Vec<PublicId> {
         let t = now();
         let me = self.identity.public();
@@ -1142,7 +1280,9 @@ impl Inner {
         let retry = self.servers_rt.retry.lock().unwrap().clone();
         let st = self.st();
         let Some(s) = st.servers.iter().find(|s| s.file.id() == id && !s.left) else { return vec![] };
+        let peers = self.anarchy_peers(&s.file);
         s.file.members().into_iter()
+            .filter(|m| peers.as_ref().map_or(true, |p| p.contains(&m.id)))
             .filter(|m| m.id != me && !m.onion.is_empty() && !busy.contains(&(id, m.id)))
             .filter(|m| s.synced.get(&m.id).map_or(true, |x| *x < changed))
             .filter(|m| retry.get(&(id, m.id)).map_or(true, |(_, at)| t >= *at))
@@ -1188,6 +1328,8 @@ impl Inner {
                     Some(Packet::Meta(m)) => { self.on_remote_meta(id, m); false } // e.g. I've been banned
                     Some(Packet::ThreadPeekReply { thread, msgs, busy }) => { self.on_peek_reply(id, thread, msgs, busy); true }
                     Some(Packet::Rekey(r)) => { if self.adopt_rekey(id, &r) { self.servers_rt.retry.lock().unwrap().remove(&(id, m.id)); } false }
+                    // Anarchy: I have no seat (it was full): who does.
+                    Some(Packet::Tickets(ts)) => { self.on_remote_tickets(id, ts); true }
                     _ => false,
                 }
             }
@@ -1237,5 +1379,44 @@ impl Node {
         out.sort_by(|a, b| b.sent_at.cmp(&a.sent_at));
         out.truncate(limit);
         out
+    }
+}
+
+/// `me`'s peers among `members` of anarchy server `sid` (see `Inner::anarchy_peers`); `hour`
+/// picks the shortcuts.
+pub(crate) fn anarchy_peers_of(sid: &ServerId, members: &[PublicId], me: &PublicId, hour: u64) -> std::collections::HashSet<PublicId> {
+    let mut ms: Vec<PublicId> = members.to_vec();
+    if !ms.contains(me) { ms.push(*me); }
+    if ms.len() <= ANARCHY_PEERS + 1 { return ms.into_iter().filter(|m| m != me).collect(); }
+    ms.sort_by_key(|p| *blake3::hash(&[sid.as_slice(), &p.0].concat()).as_bytes());
+    let n = ms.len();
+    let pos = ms.iter().position(|m| m == me).unwrap_or(0);
+    let mut set = std::collections::HashSet::new();
+    for d in 1..=ANARCHY_RING { set.insert(ms[(pos + d) % n]); set.insert(ms[(pos + n - d) % n]); }
+    let mut far: Vec<PublicId> = ms.iter().copied().filter(|m| m != me && !set.contains(m)).collect();
+    far.sort_by_key(|p| *blake3::hash(&[&me.0[..], &p.0, &hour.to_le_bytes()].concat()).as_bytes());
+    let room = ANARCHY_PEERS.saturating_sub(set.len());
+    set.extend(far.into_iter().take(room));
+    set.remove(me);
+    set
+}
+
+#[cfg(test)]
+mod anarchy_peer_tests {
+    use super::*;
+    #[test]
+    fn at_most_30_each_and_everyone_reachable() {
+        let sid = reaper_core::server::new_anarchy_id(0);
+        for n in [2usize, 31, 32, 300] {
+            let ms: Vec<PublicId> = (0..n).map(|_| reaper_core::identity::Identity::generate().public()).collect();
+            let peers: HashMap<PublicId, std::collections::HashSet<PublicId>> = ms.iter().map(|m| (*m, anarchy_peers_of(&sid, &ms, m, 7))).collect();
+            assert!(peers.values().all(|p| p.len() <= ANARCHY_PEERS), "n={n}: at most {ANARCHY_PEERS} each");
+            // Posts go to peers, and anyone a post reaches passes it on: everyone gets it.
+            let mut seen = std::collections::HashSet::from([ms[0]]);
+            let mut todo = vec![ms[0]];
+            while let Some(x) = todo.pop() { for p in &peers[&x] { if seen.insert(*p) { todo.push(*p); } } }
+            assert_eq!(seen.len(), n, "n={n}: everyone reached");
+            if n <= ANARCHY_PEERS + 1 { assert!(peers.values().all(|p| p.len() == n - 1), "small: everyone with everyone"); }
+        }
     }
 }

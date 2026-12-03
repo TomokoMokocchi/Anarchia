@@ -54,7 +54,15 @@ jni = "0.21"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 ndk-context = "0.1"
 
+# "Remember my passphrase on this device": the system's own secret store (Windows Credential
+# Manager, macOS Keychain, the Secret Service on Linux). Android uses its Keystore (SavedPass.java).
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["async-secret-service", "tokio", "crypto-rust"] }
 webkit2gtk = { version = "3", features = ["v2_40"] }
 gtk = "0.19"
 

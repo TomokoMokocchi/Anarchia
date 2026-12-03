@@ -9,6 +9,9 @@ opt-level = 3
 opt-level = 3
 
 # winit 0.29 never fills in the typed text for Android key events, so egui gets no letters there.
-# Patched copy (one change, marked "Anarchia patch" in src/platform_impl/android/mod.rs).
+# Patched copies (changes marked "Anarchia patch"): Android activities can close and open again
+# around an engine that keeps running (winit: exit on destroy, a new event loop is allowed;
+# eframe: closing without a window doesn't panic).
 [patch.crates-io]
 winit = { path = "third_party/winit-0.29.15" }
+eframe = { path = "third_party/eframe-0.27.2" }

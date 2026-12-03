@@ -32,13 +32,17 @@ pub(crate) struct Voice {
     vseq: AtomicU64,
     seq: AtomicU64,
     last_announce: AtomicU64,
+    /// When I last told every member (not just the people around) that I'm in a channel.
+    last_all: AtomicU64,
+    /// When I last asked who's in a server's voice channels.
+    asked: Mutex<HashMap<ServerId, u64>>,
     tx: mpsc::Sender<VoicePacket>,
     rx: Mutex<Option<mpsc::Receiver<VoicePacket>>>,
 }
 impl Default for Voice {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel(2048);
-        Voice { cur: Mutex::new(None), present: Default::default(), out: Default::default(), vout: Default::default(), frames: Default::default(), vseq: AtomicU64::new(0), seq: AtomicU64::new(0), last_announce: AtomicU64::new(0), tx, rx: Mutex::new(Some(rx)) }
+        Voice { cur: Mutex::new(None), present: Default::default(), out: Default::default(), vout: Default::default(), frames: Default::default(), vseq: AtomicU64::new(0), seq: AtomicU64::new(0), last_announce: AtomicU64::new(0), last_all: AtomicU64::new(0), asked: Default::default(), tx, rx: Mutex::new(Some(rx)) }
     }
 }
 
@@ -77,6 +81,7 @@ impl Node {
         *i.voice.cur.lock().unwrap() = Some((sid, ch));
         i.voice.out.lock().unwrap().clear();
         i.voice.last_announce.store(0, Ordering::Relaxed);
+        i.voice.last_all.store(now(), Ordering::Relaxed);
         let me = i.clone();
         tokio::spawn(async move { me.announce_voice(sid, ch, true).await; });
         i.emit(Event::Server(sid));
@@ -86,6 +91,10 @@ impl Node {
     pub fn leave_voice(&self) {
         let i = &self.inner;
         let Some((sid, ch)) = i.voice.cur.lock().unwrap().take() else { return };
+        // A thread I only kept open for the call (I'd moved on to something else): close it now.
+        let held: Vec<(ServerId, [u8; 16])> = i.threads.held.lock().unwrap().drain().collect();
+        let viewing = *i.threads.viewing.lock().unwrap();
+        for (s, t) in held { if viewing != Some((s, server::thread_channel(&t))) { self.close_thread(s, t); } }
         i.voice.out.lock().unwrap().clear();
         i.voice.vout.lock().unwrap().clear();
         i.voice.frames.lock().unwrap().clear();
@@ -162,7 +171,10 @@ impl Inner {
 
     /// Tell every member whether I'm in a voice channel. A call in a community thread: only the
     /// people in that thread (and in the call), never the whole community.
-    pub(crate) async fn announce_voice(self: &Arc<Self>, sid: ServerId, ch: ChannelId, joined: bool) {
+    pub(crate) async fn announce_voice(self: &Arc<Self>, sid: ServerId, ch: ChannelId, joined: bool) { self.announce_voice_to(sid, ch, joined, None).await }
+    /// `around`: just these people (the periodic "still here" goes to the people around: in a call
+    /// or recently connected; everyone else hears it once a minute and can ask any time).
+    async fn announce_voice_to(self: &Arc<Self>, sid: ServerId, ch: ChannelId, joined: bool, around: Option<Vec<PublicId>>) {
         self.voice.last_announce.store(now(), Ordering::Relaxed);
         let me = self.identity.public();
         let thread = { let st = self.st(); st.servers.iter().find(|s| s.file.id() == sid && s.file.is_community()).and_then(|s| s.file.thread_of(&ch).map(|m| m.id)) };
@@ -174,7 +186,7 @@ impl Inner {
         let targets: Vec<(Member, Vec<u8>)> = {
             let st = self.st();
             let Some(s) = st.servers.iter().find(|s| s.file.id() == sid) else { return };
-            s.file.members().into_iter().filter(|m| m.id != me && !m.onion.is_empty() && only.as_ref().map_or(true, |o| o.contains(&m.id))).map(|m| (m, s.file.seal(&Packet::VoiceState { channel: ch, joined }))).collect()
+            s.file.members().into_iter().filter(|m| m.id != me && !m.onion.is_empty() && only.as_ref().map_or(true, |o| o.contains(&m.id)) && around.as_ref().map_or(true, |o| o.contains(&m.id))).map(|m| (m, s.file.seal(&Packet::VoiceState { channel: ch, joined }))).collect()
         };
         for (m, f) in targets {
             let i = self.clone();
@@ -184,10 +196,23 @@ impl Inner {
 
     /// Called from the background loop: keep saying I'm here.
     pub(crate) fn voice_tick(self: &Arc<Self>) {
+        // Looking at a server: ask again now and then who's in its voice channels.
+        let viewing = self.threads.viewing.lock().unwrap().map(|v| v.0);
+        if let Some(sid) = viewing {
+            let last = self.voice.asked.lock().unwrap().get(&sid).copied().unwrap_or(0);
+            if now().saturating_sub(last) >= 30 { self.ask_voice(sid); }
+        }
         let Some((sid, ch)) = *self.voice.cur.lock().unwrap() else { return };
         if now().saturating_sub(self.voice.last_announce.load(Ordering::Relaxed)) < ANNOUNCE_SECS { return; }
+        let t0 = now();
+        let all = t0.saturating_sub(self.voice.last_all.load(Ordering::Relaxed)) >= 60;
+        let around = if all { self.voice.last_all.store(t0, Ordering::Relaxed); None } else {
+            let mut v: Vec<PublicId> = self.voice.present.lock().unwrap().iter().filter(|(k, _)| k.0 == sid).flat_map(|(_, m)| m.keys().copied()).collect();
+            v.extend(self.servers_rt_seen_recent());
+            Some(v)
+        };
         let me = self.clone();
-        tokio::spawn(async move { me.announce_voice(sid, ch, true).await; });
+        tokio::spawn(async move { me.announce_voice_to(sid, ch, true, around).await; });
         // Forget people who stopped announcing.
         let t = now();
         for m in self.voice.present.lock().unwrap().values_mut() { m.retain(|_, at| t.saturating_sub(*at) < PRESENT_SECS * 2); }
@@ -268,6 +293,82 @@ impl Inner {
         self.voice.out.lock().unwrap().remove(&m.id);
     }
 }
+
+impl Inner {
+    /// Ask a few members (the owner and the ones I've heard from lately first) who's in this
+    /// server's voice channels. Everyone answers with what they know.
+    pub(crate) fn ask_voice(self: &Arc<Self>, sid: ServerId) {
+        self.voice.asked.lock().unwrap().insert(sid, now());
+        let me = self.identity.public();
+        let seen = self.servers_rt_seen();
+        let targets: Vec<(Member, Vec<u8>)> = {
+            let st = self.st();
+            let Some(s) = st.servers.iter().find(|s| s.file.id() == sid && !s.left) else { return };
+            if !s.file.channels().iter().any(|c| server::is_voice_channel(&c.name)) && !s.file.is_community() { return; }
+            let owner = s.file.meta.owner;
+            let mut m: Vec<Member> = s.file.members().into_iter().filter(|m| m.id != me && !m.onion.is_empty()).collect();
+            m.sort_by_key(|x| (x.id != owner, std::cmp::Reverse(seen.get(&x.id).copied().unwrap_or(0))));
+            m.truncate(ASK_VOICE);
+            let f = s.file.seal(&Packet::VoiceAsk);
+            m.into_iter().map(|m| (m, f.clone())).collect()
+        };
+        for (m, f) in targets {
+            let i = self.clone();
+            tokio::spawn(async move { let _ = timeout(DIAL_TIMEOUT, i.push_frames(sid, &m, vec![f])).await; });
+        }
+    }
+    pub(crate) fn on_voice_ask(self: &Arc<Self>, sid: ServerId, from: PublicId) {
+        let t = now();
+        let me = self.identity.public();
+        let mut list: HashMap<ChannelId, Vec<PublicId>> = self.voice.present.lock().unwrap().iter().filter(|(k, _)| k.0 == sid)
+            .map(|(k, m)| (k.1, m.iter().filter(|(_, at)| t.saturating_sub(**at) < PRESENT_SECS).map(|(id, _)| *id).collect::<Vec<_>>())).collect();
+        let cur = *self.voice.cur.lock().unwrap();
+        if let Some((s, c)) = cur { if s == sid { list.entry(c).or_default().push(me); } }
+        list.retain(|_, v| { v.retain(|x| *x != from); !v.is_empty() });
+        if list.is_empty() { return; }
+        let target = {
+            let st = self.st();
+            let Some(s) = st.servers.iter().find(|s| s.file.id() == sid) else { return };
+            let Some(m) = s.file.members().into_iter().find(|m| m.id == from && !m.onion.is_empty()) else { return };
+            (m, s.file.seal(&Packet::VoiceRoster(list.into_iter().collect())))
+        };
+        let i = self.clone();
+        tokio::spawn(async move { let _ = timeout(DIAL_TIMEOUT, i.push_frames(sid, &target.0, vec![target.1])).await; });
+    }
+    pub(crate) fn on_voice_roster(&self, sid: ServerId, _from: PublicId, list: Vec<(ChannelId, Vec<PublicId>)>) {
+        let me = self.identity.public();
+        let ok: Vec<(ChannelId, Vec<PublicId>)> = {
+            let st = self.st();
+            let Some(s) = st.servers.iter().find(|s| s.file.id() == sid) else { return };
+            list.into_iter().take(64).filter(|(ch, _)| voice_ok(&s.file, ch))
+                .map(|(ch, ids)| (ch, ids.into_iter().filter(|id| *id != me && s.file.is_member(id) && s.file.may_post(id, &ch)).take(MAX_VOICE).collect::<Vec<_>>())).collect()
+        };
+        let t = now();
+        let mut changed = false;
+        {
+            let mut p = self.voice.present.lock().unwrap();
+            for (ch, ids) in ok {
+                for id in ids {
+                    // Someone is only ever in one channel; what I heard from them directly wins.
+                    if p.values().any(|m| m.contains_key(&id)) { continue; }
+                    let e = p.entry((sid, ch)).or_default();
+                    if e.len() >= MAX_VOICE { break; }
+                    e.insert(id, t);
+                    changed = true;
+                }
+            }
+        }
+        if changed { self.emit(Event::Server(sid)); }
+    }
+    fn servers_rt_seen(&self) -> HashMap<PublicId, u64> { self.servers_rt.seen.lock().unwrap().clone() }
+    /// Members I've heard from in the last few minutes (likely looking at the server).
+    fn servers_rt_seen_recent(&self) -> Vec<PublicId> {
+        let t = now();
+        self.servers_rt.seen.lock().unwrap().iter().filter(|(_, at)| t.saturating_sub(**at) < crate::servers::CONNECTED_SECS).map(|(p, _)| *p).collect()
+    }
+}
+/// How many members I ask who's in voice.
+const ASK_VOICE: usize = 8;
 
 /// A voice channel, or (communities) a thread: a thread can hold a call too.
 fn voice_ok(f: &server::ServerFile, ch: &ChannelId) -> bool {

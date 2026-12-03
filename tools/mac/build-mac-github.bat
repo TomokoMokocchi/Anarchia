@@ -40,7 +40,13 @@ for /l %%t in (1,1,30) do if not defined RUN (
 if not defined RUN (echo The run didn't show up: check the repo's Actions tab. & goto :fail)
 
 echo Run !RUN! - waiting for it to finish ^(usually 10-20 minutes^)...
-gh run watch !RUN! --exit-status || (echo The build failed. Log: & gh run view !RUN! --log-failed & goto :fail)
+gh run watch !RUN! --exit-status || (
+  echo The build failed.
+  rem GitHub's own reason first, such as a runner that no longer exists, then the failed steps' log.
+  for /f "delims=" %%j in ('gh api repos/{owner}/{repo}/actions/runs/!RUN!/jobs --jq ".jobs[0].id"') do gh api repos/{owner}/{repo}/check-runs/%%j/annotations --jq ".[].message"
+  gh run view !RUN! --log-failed
+  goto :fail
+)
 
 if exist dist\mac rmdir /s /q dist\mac
 gh run download !RUN! -n Anarchia-macOS -D dist\mac || goto :fail

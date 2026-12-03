@@ -3,7 +3,7 @@ use crate::Fit;
 use crate::i18n::{tr, trf};
 use crate::theme::*;
 use crate::widgets::{self, human_size};
-use crate::{hexid, install_store, media, App, Modal, TorStatus};
+use crate::{hexid, install_store, media, platform, App, Modal, TorStatus};
 use eframe::egui::{self, Color32, Vec2};
 use reaper_cloud::Provider;
 use reaper_core::identity::PublicId;
@@ -84,13 +84,26 @@ impl App {
         if ui.button(tr("Change passphrase")).clicked() {
             self.pw_msg = if self.pw_new != self.pw_new2 { tr("The two passphrases don't match.").into() } else {
                 match node.change_passphrase(&self.pw_old, &self.pw_new) {
-                    Ok(()) => { self.pw_old.clear(); self.pw_new.clear(); self.pw_new2.clear(); tr("Passphrase changed.").into() }
+                    Ok(()) => {
+                        // Saved on this device: the new one replaces it.
+                        if self.pass_saved { let _ = crate::saved_pass::save(&self.data_dir, &self.pw_new); }
+                        self.pw_old.clear(); self.pw_new.clear(); self.pw_new2.clear(); tr("Passphrase changed.").into()
+                    }
                     Err(reaper_node::NodeError::Vault(reaper_node::VaultError::BadPassphrase)) => tr("The current passphrase is wrong.").into(),
                     Err(e) => e.to_string(),
                 }
             };
         }
         if !self.pw_msg.is_empty() { ui.label(&self.pw_msg); }
+        ui.add_space(6.0);
+        if self.pass_saved {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(tr("Your passphrase is saved on this device: Anarchia opens without asking for it.")).small().color(MUTED));
+                if ui.small_button(tr("Forget it")).clicked() { crate::saved_pass::forget(&self.data_dir); self.pass_saved = false; self.remember_pass = false; }
+            });
+        } else {
+            ui.label(egui::RichText::new(tr("To have Anarchia open without asking for your passphrase on this device, tick \"Remember my passphrase on this device\" when you unlock.")).small().color(MUTED));
+        }
 
         ui.add_space(14.0);
         self.devices_section(ui, node);
@@ -124,7 +137,7 @@ impl App {
             }
             let waiting = node.sibling_queue_len();
             if waiting > 0 { ui.label(egui::RichText::new(trf("{n} updates waiting for your other devices (they get them when they're online).", &[("n", &waiting.to_string())])).small().color(DIM)); }
-            if me != 0 { ui.label(egui::RichText::new(tr("Cloud backups: your first device writes to your cloud for all your devices (texts friends haven't received yet go through it); this one reads from it.")).small().color(DIM)); }
+            if me != 0 { ui.label(egui::RichText::new(tr("Cloud backups: one device writes to your cloud for all of them: the first of your devices that is online. When it's off (or lost), the next one takes over by itself.")).small().color(DIM)); }
             ui.label(egui::RichText::new(tr("Calls ring all your devices; answer on any. Files aren't copied between devices: friends download them from the device that sent them.")).small().color(DIM));
         }
         if ui.button(tr("Link another device…")).clicked() { self.modal = Modal::Transfer; self.tr_link = true; self.tr_pass.clear(); self.tr_string.clear(); self.tr_code.clear(); self.tr_msg.clear(); node.cancel_transfer(); }
@@ -345,6 +358,42 @@ impl App {
         ui.checkbox(&mut self.settings.notify.sound, tr("Play a sound"));
         ui.label(egui::RichText::new(tr("Muted conversations and servers stay quiet unless someone pings you (@your name, @everyone). Do Not Disturb silences everything except pings and calls.")).small().color(MUTED));
         if ui.button(tr("Test sound")).clicked() { media::ding(self.settings.voice.output_device.clone()); }
+        if cfg!(target_os = "android") { self.s_background(ui); }
+        // iPhone has no 15-minute background check like Android: a fully closed app receives nothing.
+        #[cfg(target_os = "ios")]
+        {
+            ui.add_space(12.0);
+            h(ui, tr("While the app is closed"));
+            ui.label(egui::RichText::new(tr("On iPhone, Anarchia only receives messages, pings and calls while it's open or in the background. If you fully close it (swipe it away in the app switcher), nothing arrives until you open it again.")).small().color(IDLE));
+        }
+    }
+
+    /// Phones: staying connected while the app is closed.
+    fn s_background(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(12.0);
+        h(ui, tr("While the app is closed"));
+        if ui.checkbox(&mut self.prefs.keep_running, tr("Keep running in the background")).changed() {
+            self.prefs.save(&self.data_dir);
+            platform::keep_running(self.prefs.keep_running);
+        }
+        ui.label(egui::RichText::new(if self.prefs.keep_running {
+            tr("Messages, pings and friend requests arrive right away, even from friends without a cloud. Android shows a quiet \"Anarchia is connected\" notification while it runs. Uses more battery.")
+        } else {
+            tr("Off: Anarchia checks friends' and servers' cloud files about every 15 minutes. Friends without a cloud reach you only once you open the app.")
+        }).small().color(MUTED));
+        if self.prefs.keep_running {
+            ui.add_space(6.0);
+            if platform::battery_unrestricted() {
+                ui.label(egui::RichText::new(format!("✔ {}", tr("Battery: unrestricted (Android won't cut the connection while the phone is idle)."))).small().color(GREEN));
+            } else {
+                ui.label(egui::RichText::new(tr("Android may still cut the connection while the phone is idle. Allow Anarchia to run without battery limits:")).small().color(IDLE));
+                if ui.button(tr("Allow unrestricted battery use")).clicked() { platform::ask_battery_unrestricted(); }
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(tr("Some phones (Samsung, Xiaomi, Huawei…) have their own battery switches, e.g. \"Never sleeping apps\". Set Anarchia to \"Unrestricted\" there too.")).small().color(MUTED));
+                if ui.small_button(tr("Open app settings")).clicked() { platform::open_app_settings(); }
+            });
+        }
     }
 
     fn s_appearance(&mut self, ui: &mut egui::Ui) {
@@ -495,6 +544,10 @@ impl App {
         let mut changed = ui.checkbox(&mut check, tr("Check the cloud storages of server members")).on_hover_text(tr("Read the ping mailboxes other members keep in their clouds, so you see pings from while you were offline.")).changed();
         changed |= ui.checkbox(&mut share, tr("Share cloud storage to server members")).on_hover_text(tr("When you ping someone in a community who can't be reached, the ping waits in a small mailbox in your cloud, sealed so only they can open it.")).changed();
         if changed { node.set_member_cloud(check, share); }
+        let mut pi = node.ping_inbox_shared();
+        if ui.checkbox(&mut pi, tr("Receive server pings through my cloud")).on_hover_text(tr("Server members get the link to your cloud inbox (a small file in your Google Drive). When they ping you and can't reach you over Tor, they can leave the ping there as a comment, sealed so only you can read it. You get it the next time you open a server, or within a few minutes.")).changed() { node.set_ping_inbox_shared(pi); }
+        let mut pc = node.ping_comments();
+        if ui.checkbox(&mut pc, tr("Offer to leave pings on people's Google Drive when they can't be reached")).on_hover_text(tr("A ping in a thread goes straight to the person over Tor. If that fails (they're offline or not looking at the server), you're asked whether to leave it as a comment on their member file, so they see it when they're back. Google shows your Google account's name on that comment to the file's owner.")).changed() { node.set_ping_comments(pc); }
         ui.label(egui::RichText::new(tr("When on, all your friends are in your one outbox file (once a cloud account is linked), including new ones. A friend you switch off from their menu stays off.")).small().color(MUTED));
         let mut keep = self.settings.outbox_retention_days.unwrap_or(14);
         if ui.add(egui::Slider::new(&mut keep, 1..=60).text(tr("days to keep undelivered text in the cloud"))).changed() { self.settings.outbox_retention_days = Some(keep); }

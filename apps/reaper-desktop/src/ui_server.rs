@@ -33,6 +33,14 @@ impl App {
     pub fn is_group(&self, id: ServerId) -> bool { self.servers.iter().any(|s| s.id == id && s.is_group) }
 
     /// Header of a thread: back to the list, title, and whether I'm connected (max 30 people).
+    /// 📌: pin / unpin this channel or thread on my home screen (only for me and my devices).
+    pub fn pin_toggle(&mut self, ui: &mut egui::Ui, node: &Node, sid: ServerId, ch: reaper_core::server::ChannelId, thread: Option<[u8; 16]>, label: &str) {
+        let pinned = node.is_pinned(sid, ch);
+        let tip = if pinned { tr("Unpin from your home screen") } else { tr("Pin to your home screen (only you see it, on all your devices)") };
+        if ui.selectable_label(pinned, "📌").on_hover_text(tip).clicked() {
+            if pinned { node.unpin(sid, ch); } else { node.pin(sid, ch, thread, label); }
+        }
+    }
     fn thread_header(&mut self, ui: &mut egui::Ui, node: &Node, sid: ServerId, starter: &reaper_core::server::ServerMsg, live: &reaper_node::ThreadLive) {
         ui.horizontal(|ui| {
             if ui.button(format!("← {}", tr("Threads"))).clicked() { self.view = View::Server(sid, starter.channel); }
@@ -41,6 +49,9 @@ impl App {
             ui.label(egui::RichText::new(format!("🧵 {}", starter.body.lines().next().unwrap_or(""))).strong().size(16.0).color(BRIGHT));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.selectable_label(self.search_open, "🔍").on_hover_text(tr("Search messages (Ctrl+F)")).clicked() { self.search_open = !self.search_open; }
+                let tch = reaper_core::server::thread_channel(&starter.id);
+                let title = starter.body.lines().next().unwrap_or("").to_string();
+                self.pin_toggle(ui, node, sid, tch, Some(starter.id), &title);
                 let max = reaper_core::server::MAX_THREAD_LIVE;
                 match live {
                     reaper_node::ThreadLive::Live(n) => { ui.label(egui::RichText::new(trf("● Connected · {n} of {max} here", &[("n", &n.to_string()), ("max", &max.to_string())])).small().color(GREEN)); }
@@ -248,9 +259,12 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.menu_button("⏷", |ui| {
                         if ui.button(format!("➕ {}", tr("Invite people / export"))).clicked() { self.modal = Modal::ExportServer(sid); self.srv_export.clear(); self.srv_pass.clear(); ui.close_menu(); }
-                        let manage = owner || s.my_perms & (reaper_core::server::perm::MANAGE_CHANNELS | reaper_core::server::perm::MANAGE_ROLES | reaper_core::server::perm::BAN) != 0;
+                        // (Anarchy: nobody manages anything, the creator neither.)
+                        let manage = s.anarchy.is_none() && (owner || s.my_perms & (reaper_core::server::perm::MANAGE_CHANNELS | reaper_core::server::perm::MANAGE_ROLES | reaper_core::server::perm::BAN) != 0);
                         if manage && ui.button(format!("⚙ {}", tr("Server settings"))).clicked() { self.modal = Modal::ServerSettings(sid); self.srv_tab = if owner { 0 } else { 1 }; self.srv_name = s.name.clone(); self.srv_icon = s.icon.clone(); self.srv_msg.clear(); ui.close_menu(); }
-                        if s.my_perms & reaper_core::server::perm::MANAGE_CHANNELS != 0 {
+                        if s.anarchy.is_some() {
+                            if ui.button(format!("➕ {}", tr("Create channel"))).clicked() { self.new_channel.clear(); self.modal = Modal::NewChannel(sid, None); ui.close_menu(); }
+                        } else if s.my_perms & reaper_core::server::perm::MANAGE_CHANNELS != 0 {
                             if ui.button(format!("➕ {}", tr("Create channel"))).clicked() { self.new_channel.clear(); self.modal = Modal::NewChannel(sid, None); ui.close_menu(); }
                             if ui.button(format!("📁 {}", tr("Create category"))).clicked() { self.cat_name.clear(); self.modal = Modal::NewCategory(sid); ui.close_menu(); }
                         }
@@ -263,8 +277,13 @@ impl App {
                     });
                 });
             });
-            if s.is_community { ui.label(egui::RichText::new(trf("{n} members", &[("n", &s.members.len().to_string())])).small().color(DIM)); }
-            else { ui.label(egui::RichText::new(trf("{n} of {max} members", &[("n", &s.members.len().to_string()), ("max", &MAX_MEMBERS.to_string())])).small().color(DIM)); }
+            // Community, or an anarchy server with no member limit (0): just the count, no "of N".
+            if s.is_community || s.anarchy == Some(0) { ui.label(egui::RichText::new(trf("{n} members", &[("n", &s.members.len().to_string())])).small().color(DIM)); }
+            else {
+                // Anarchy servers carry their own limit in the id; everything else uses MAX_MEMBERS.
+                let max = s.anarchy.unwrap_or(MAX_MEMBERS as u32);
+                ui.label(egui::RichText::new(trf("{n} of {max} members", &[("n", &s.members.len().to_string()), ("max", &max.to_string())])).small().color(DIM));
+            }
             ui.separator();
             let news: Vec<reaper_node::InboxItem> = node.inbox().into_iter().filter(|x| x.server == sid && !x.read).collect();
             if !news.is_empty() {
@@ -352,6 +371,7 @@ impl App {
         };
         if starter.is_none() && chan.id != ch { self.view = View::Server(sid, chan.id); }
         if starter.is_none() && reaper_core::server::is_thread_channel(&chan.name) { return self.forum_view(ui, node, &s, &chan); }
+        if starter.is_none() && reaper_core::server::is_repo_channel(&chan.name) { return self.repo_view(ui, node, sid, &chan); }
         let can_post = node.may_post(sid, chan.id);
         let live = starter.as_ref().map(|m| node.thread_live(sid, m.id));
         if reaper_core::server::is_voice_channel(&chan.name) && !s.is_group { return self.voice_room(ui, node, sid, &chan); }
@@ -379,12 +399,17 @@ impl App {
             ui.label(egui::RichText::new(format!("#  {}", chan.name)).strong().size(16.0).color(BRIGHT));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.selectable_label(self.search_open, "🔍").on_hover_text(tr("Search messages (Ctrl+F)")).clicked() { self.search_open = !self.search_open; }
+                self.pin_toggle(ui, node, sid, chan.id, None, &chan.name);
             });
         });
         // On its own line (after a right-to-left area there's no room left: it would run off-screen).
-        let info = if s.is_community { tr("Announcements reach members through the host's cloud. The newest 100 per channel are kept.") } else { tr("Messages go straight to the other members over Tor. The newest 100 per channel are kept.") };
+        let info = if let Some(limit) = s.anarchy {
+            let cap = if limit == 0 { tr("no member limit").to_string() } else { trf("{n} members at most", &[("n", &limit.to_string())]) };
+            trf("Ⓐ Anarchy: no rules, no moderators, anyone makes channels ({cap}). Messages hop from member to member over Tor. The newest 100 per channel are kept.", &[("cap", &cap)])
+        } else if s.is_community { tr("Announcements reach members through the host's cloud. The newest 100 per channel are kept.").to_string() } else { tr("Messages go straight to the other members over Tor. The newest 100 per channel are kept.").to_string() };
         ui.add(egui::Label::new(egui::RichText::new(info).small().color(DIM)).truncate(true)); }
         self.notice_banner(ui, node, sid);
+        self.ping_retry_banner(ui, node, sid);
         ui.separator();
         let me = node.my_id();
         let blocked: Vec<reaper_core::identity::PublicId> = self.contacts.iter().filter(|c| c.blocked).map(|c| c.id).collect();
@@ -537,7 +562,8 @@ impl App {
         let me = node.my_id();
         if mid == me { self.member_roles_menu(ui, node, s, mid); return; }
         self.member_roles_menu(ui, node, s, mid);
-        let outranks = s.owner == me || (s.my_perms & reaper_core::server::perm::BAN != 0 && mid != s.owner && s.layout.top_rank(&me) < s.layout.top_rank(&mid));
+        // (Anarchy: nobody can ban anyone.)
+        let outranks = s.anarchy.is_none() && (s.owner == me || (s.my_perms & reaper_core::server::perm::BAN != 0 && mid != s.owner && s.layout.top_rank(&me) < s.layout.top_rank(&mid)));
         if !outranks { return; }
         ui.separator();
         let why = if s.is_community { tr("Bans them: it goes on the ban list in the server's cloud bulletin, everyone refuses them and their app removes the server. (No key change: that would need a key per member.)") } else { tr("Bans them and changes the server key, so their copy of the server file can't read new messages. Members who are offline get the new key from your cloud bulletin.") };
@@ -633,10 +659,22 @@ impl App {
                 }
             }
             ui.label(egui::RichText::new(tr("Google Drive is recommended for hosting: members can leave notices on your server's bulletin, so new threads and members are found without connecting to anyone. Dropbox works too (members then find each other through other members).")).small().color(DIM));
-            ui.checkbox(&mut self.srv_community, tr("Community (no member limit)"))
-                .on_hover_text(tr("Only you (and roles you allow) post in its channels; everyone else talks in threads. Each thread connects at most 30 people at a time and everything else goes through cloud storage, so it stays fast however big the community gets."));
-            if ui.add_enabled((can_host || !self.srv_community) && !self.srv_name.trim().is_empty(), egui::Button::new(egui::RichText::new(tr("Create")).color(Color32::WHITE)).fill(accent())).clicked() {
-                let made = if self.srv_community { node.create_community(&self.srv_name, self.srv_icon.take()) } else { node.create_server(&self.srv_name, self.srv_icon.take()) };
+            if ui.checkbox(&mut self.srv_community, tr("Community (no member limit)"))
+                .on_hover_text(tr("Only you (and roles you allow) post in its channels; everyone else talks in threads. Each thread connects at most 30 people at a time and everything else goes through cloud storage, so it stays fast however big the community gets.")).changed() && self.srv_community { self.srv_anarchy = false; }
+            if ui.checkbox(&mut self.srv_anarchy, tr("Ⓐ Anarchy (no rules, no moderators)"))
+                .on_hover_text(tr("Nobody has any permissions, you included: no roles, bans, kicks or mutes, and anyone can post and make channels. Members pass messages along to each other (each connects to at most 30 others), so it can grow without limit. The only setting is the member limit below, and it can never be changed.")).changed() && self.srv_anarchy { self.srv_community = false; }
+            // The member limit: 2 or more, or none. Fixed forever once the server is made.
+            let limit: Option<u32> = if self.srv_limit.trim().is_empty() { Some(0) } else { self.srv_limit.trim().parse::<u32>().ok().filter(|n| *n >= 2) };
+            if self.srv_anarchy {
+                ui.horizontal(|ui| {
+                    ui.label(tr("Member limit"));
+                    ui.add(egui::TextEdit::singleline(&mut self.srv_limit).hint_text(tr("no limit")).desired_width(90.0));
+                    ui.label(egui::RichText::new(match limit { Some(0) => tr("No limit (leave it empty)").to_string(), Some(n) => trf("{n} people, forever", &[("n", &n.to_string())]), None => tr("2 or more, or empty for no limit").to_string() }).small().color(if limit.is_some() { MUTED } else { DND }));
+                });
+            }
+            let ok_limit = !self.srv_anarchy || limit.is_some();
+            if ui.add_enabled((can_host || !self.srv_community) && ok_limit && !self.srv_name.trim().is_empty(), egui::Button::new(egui::RichText::new(tr("Create")).color(Color32::WHITE)).fill(accent())).clicked() {
+                let made = if self.srv_anarchy { node.create_anarchy(&self.srv_name, self.srv_icon.take(), limit.unwrap_or(0)) } else if self.srv_community { node.create_community(&self.srv_name, self.srv_icon.take()) } else { node.create_server(&self.srv_name, self.srv_icon.take()) };
                 match made {
                     Ok(id) => { let ch = node.servers().into_iter().find(|s| s.id == id).and_then(|s| s.channels.first().map(|c| c.0.id)).unwrap_or_default(); self.view = View::Server(id, ch); self.modal = Modal::None; self.srv_name.clear(); self.dirty = true; }
                     Err(e) => self.srv_msg = e.to_string(),
@@ -682,13 +720,63 @@ impl App {
         // Ask whether they want a different name / picture just for this server.
         self.open_server_profile(node, id);
     }
+    /// A ping in a thread couldn't reach someone: leave it on their Google Drive (a comment on their
+    /// member file) so they see it when they're back? Needs access to that file the first time
+    /// (Google's picker).
+    fn ping_retry_banner(&mut self, ui: &mut egui::Ui, node: &Node, sid: ServerId) {
+        let busy = self.ping_busy.lock().unwrap().clone();
+        let p = match &busy { Some((p, _, _)) if p.server == sid => p.clone(), _ => match node.undelivered_pings().into_iter().rev().find(|p| p.server == sid) { Some(p) => p, None => return } };
+        egui::Frame::none().fill(SIDEBAR).rounding(6.0).inner_margin(8.0).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(trf("Couldn't reach {name} (offline, or not looking at this server). Leave your ping as a comment on their Google Drive so they see it when they're back?", &[("name", &p.name)])).small());
+                match &busy {
+                    Some((_, msg, false)) => { ui.label(egui::RichText::new(msg).small().color(MUTED)); }
+                    Some((_, msg, true)) => {
+                        // Failed: probably no access to their file yet.
+                        ui.label(egui::RichText::new(msg).small().color(DND));
+                        if reaper_cloud::picker::available(&self.keys) && ui.button(tr("Allow access and try again")).clicked() { self.ping_comment(node, p.clone(), true); }
+                        if ui.small_button(tr("Don't")).clicked() { node.drop_undelivered(p.server, p.to, p.msg); *self.ping_busy.lock().unwrap() = None; }
+                    }
+                    None => {
+                        if ui.button(tr("Leave it on their Drive")).clicked() { self.ping_comment(node, p.clone(), false); }
+                        if ui.small_button(tr("Don't")).clicked() { node.drop_undelivered(p.server, p.to, p.msg); }
+                    }
+                }
+            });
+        });
+    }
+    fn ping_comment(&mut self, node: &Node, p: reaper_node::PingRetry, pick: bool) {
+        let (n, keys, busy, ctx, web) = (node.clone(), self.keys.clone(), self.ping_busy.clone(), self.ctx.clone(), self.web_cmd.clone());
+        *busy.lock().unwrap() = Some((p.clone(), tr(if pick { "Waiting for you in the browser…" } else { "Sending…" }).into(), false));
+        self.rt.spawn(async move {
+            if pick {
+                let res = async {
+                    let store = crate::STORE.lock().unwrap().clone().ok_or(reaper_node::backup::BackupError::NotLinked)?;
+                    let token = store.fresh_token().await?;
+                    let pp = reaper_cloud::picker::begin_pick(&keys, &token, &p.file).await?;
+                    if crate::vm_no_browser() { *web.lock().unwrap() = Some(Some(pp.url.clone())); ctx.request_repaint(); } else { crate::platform::open_sign_in(&ctx, &pp.url); }
+                    let r = pp.finish(std::time::Duration::from_secs(300)).await;
+                    crate::platform::close_sign_in();
+                    r
+                }.await;
+                if crate::vm_no_browser() { *web.lock().unwrap() = Some(None); }
+                if let Err(e) = res { *busy.lock().unwrap() = Some((p.clone(), format!("{}: {e}", tr("Didn't work")), true)); ctx.request_repaint(); return; }
+                n.remember_pick(&p.file);
+            }
+            match n.send_ping_comment(p.server, p.to, p.msg).await {
+                Ok(()) => { *busy.lock().unwrap() = None; }
+                Err(e) => { *busy.lock().unwrap() = Some((p.clone(), format!("{}: {e}", tr("Didn't work")), true)); }
+            }
+            ctx.request_repaint();
+        });
+    }
     /// Community on Google Drive: one click (Google's picker) so my app can leave "I'm here"
     /// notices on the host's file instead of connecting to people.
     fn notice_banner(&mut self, ui: &mut egui::Ui, node: &Node, sid: ServerId) {
         if self.notice_skip.contains(&sid) || !reaper_cloud::picker::available(&self.keys) { return; }
-        let Some(file) = node.notice_file(sid) else { return };
-        // Already picked once (any feature): reuse it, no need to ask again.
-        if node.picked(&file) { node.notice_granted(sid); return; }
+        // The host's file, and a few of its comment boards (notices are spread over them).
+        let files = node.notice_files(sid);
+        if files.is_empty() { return; }
         let status = self.notice_busy.lock().unwrap().clone();
         egui::Frame::none().fill(SIDEBAR).rounding(6.0).inner_margin(8.0).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -697,22 +785,26 @@ impl App {
                     Some(s) => { ui.label(egui::RichText::new(s).small().color(MUTED)); }
                     None => {
                         if ui.button(tr("Connect")).clicked() {
-                            let (n, keys, busy, ctx, web, file2) = (node.clone(), self.keys.clone(), self.notice_busy.clone(), ui.ctx().clone(), self.web_cmd.clone(), file.clone());
+                            let (n, keys, busy, ctx, web, files2) = (node.clone(), self.keys.clone(), self.notice_busy.clone(), ui.ctx().clone(), self.web_cmd.clone(), files.clone());
                             *busy.lock().unwrap() = Some(tr("Waiting for you in the browser…").into());
                             self.rt.spawn(async move {
                                 let res = async {
                                     let store = crate::STORE.lock().unwrap().clone().ok_or(reaper_node::backup::BackupError::NotLinked)?;
                                     let token = store.fresh_token().await?;
-                                    let p = reaper_cloud::picker::begin_pick(&keys, &token, &file).await?;
+                                    let p = reaper_cloud::picker::begin_pick_many(&keys, &token, &files2).await?;
                                     // No browser (the VM): Google's picker opens inside Anarchia.
-                                    if crate::vm_no_browser() { *web.lock().unwrap() = Some(Some(p.url.clone())); *busy.lock().unwrap() = Some(tr("Pick the file in the window…").into()); ctx.request_repaint(); }
+                                    if crate::vm_no_browser() { *web.lock().unwrap() = Some(Some(p.url.clone())); *busy.lock().unwrap() = Some(tr("Pick the files in the window…").into()); ctx.request_repaint(); }
                                     else { crate::platform::open_sign_in(&ctx, &p.url); }
-                                    let r = p.finish(std::time::Duration::from_secs(300)).await;
+                                    let r = p.finish_many(std::time::Duration::from_secs(300)).await;
                                     crate::platform::close_sign_in();
                                     r
                                 }.await;
                                 if crate::vm_no_browser() { *web.lock().unwrap() = Some(None); }
-                                match res { Ok(()) => { n.remember_pick(&file2); n.notice_granted(sid); *busy.lock().unwrap() = None; } Err(e) => { *busy.lock().unwrap() = Some(format!("{}: {e}", tr("Didn't work"))); } }
+                                match res {
+                                    Ok(got) if !got.is_empty() => { for f in &got { n.remember_pick(f); } n.notice_granted(sid); *busy.lock().unwrap() = None; }
+                                    Ok(_) => { *busy.lock().unwrap() = Some(format!("{}: {}", tr("Didn't work"), tr("nothing was selected"))); }
+                                    Err(e) => { *busy.lock().unwrap() = Some(format!("{}: {e}", tr("Didn't work"))); }
+                                }
                                 ctx.request_repaint();
                             });
                         }

@@ -86,6 +86,13 @@ enum SibMsg {
     InvitesAdd(Vec<PendingInvite>),
     /// Friend codes revoked or used up.
     InvitesGone(Vec<[u8; 32]>),
+    /// "I'm still here" (every few minutes): which of my devices are alive decides who writes the cloud.
+    Alive(u64),
+    /// My settings (the ones that aren't about this device: folders, audio devices, status stay).
+    /// (When it was changed: the newest change wins.)
+    Settings(Box<reaper_core::settings::Settings>, u64),
+    /// My pinned channels and threads (the whole list; when it changed: the newest wins).
+    Pins(Vec<crate::pins::Pin>, u64),
 }
 const GIF_PART: usize = 512 * 1024;
 /// Undelivered texts other devices left with me for the cloud outbox, per device.
@@ -102,6 +109,14 @@ struct SibSync {
     relay: HashMap<PublicId, [u8; 32]>,
     gifs: HashSet<[u8; 32]>,
     invites: HashSet<[u8; 32]>,
+}
+/// My settings without what's per device (folders, audio devices, status): what my devices share.
+pub(crate) fn settings_digest(s: &reaper_core::settings::Settings) -> [u8; 32] {
+    let mut c = s.clone();
+    c.data_dir = Default::default(); c.attachments_dir = Default::default();
+    c.voice.input_device = None; c.voice.output_device = None;
+    c.status = reaper_core::presence::Status::Online;
+    *blake3::hash(&postcard::to_allocvec(&c).unwrap_or_default()).as_bytes()
 }
 /// Everything about a server except its messages (changes when members, settings or the key do).
 fn server_digest(s: &ServerState, keys: Option<&ServerKeys>) -> [u8; 32] {
@@ -178,12 +193,17 @@ pub(crate) fn relayed_frames(st: &State, id: &PublicId) -> Vec<(u64, Vec<u8>, u6
 /// For now only the account's original device writes to the cloud (two devices writing the same
 /// outbox file would overwrite each other). Other devices read: friends' files, my GIFs, ...
 pub(crate) struct ReadOnlyStore(pub Arc<dyn BackupStore>);
-fn read_only() -> BackupError { BackupError::msg("only your first device writes to the cloud (for now)") }
+fn read_only() -> BackupError { BackupError::msg("another of your devices is online and writes to the cloud right now") }
+/// A device counts as alive this long after it last spoke over the device link.
+const ALIVE_SECS: u64 = 600;
+/// How often each device says it's alive.
+const ALIVE_EVERY_SECS: u64 = 180;
 #[async_trait]
 impl BackupStore for ReadOnlyStore {
     fn provider(&self) -> String { self.0.provider() }
     async fn put(&self, _: &str, _: &[u8]) -> Result<(), BackupError> { Err(read_only()) }
     async fn put_text(&self, _: &str, _: &[u8]) -> Result<(), BackupError> { Err(read_only()) }
+    async fn put_text_in(&self, _: &str, _: &str, _: &[u8]) -> Result<(), BackupError> { Err(read_only()) }
     async fn share(&self, _: &str) -> Result<Endpoint, BackupError> { Err(read_only()) }
     async fn remove(&self, _: &str) -> Result<(), BackupError> { Err(read_only()) }
     async fn get(&self, name: &str) -> Result<Option<Vec<u8>>, BackupError> { self.0.get(name).await }
@@ -363,18 +383,28 @@ impl Inner {
     pub(crate) fn cloud_for_this_device(&self, s: Arc<dyn BackupStore>) -> Arc<dyn BackupStore> {
         if self.is_cloud_writer() { s } else { Arc::new(ReadOnlyStore(s)) }
     }
-    /// Does this device write to the cloud? Device 0, or, once it's been unlinked, the lowest-numbered one.
+    /// Does this device write to the cloud? The lowest-numbered of my devices that is alive (this one,
+    /// or one heard from over the device link in the last 10 minutes). So the cloud always has a
+    /// writer: when the first device is off (or lost), the next one takes over by itself, and hands
+    /// back when it returns. Only one device writes at a time, so files are never written twice.
     pub(crate) fn is_cloud_writer(&self) -> bool {
         let me = my_dev(&self.st());
-        let l = self.my_devices();
-        let writer = if l.devs.iter().any(|d| d.dev == 0) { 0 } else { l.devs.iter().map(|d| d.dev).min().unwrap_or(me) };
-        writer == me
+        self.cloud_writer_with(me) == me
     }
     /// Which device writes the cloud (gets the others' undelivered texts).
-    fn cloud_writer(&self) -> u32 {
+    fn cloud_writer(&self) -> u32 { let me = my_dev(&self.st()); self.cloud_writer_with(me) }
+    fn cloud_writer_with(&self, me: u32) -> u32 {
         let l = self.my_devices();
-        if l.devs.iter().any(|d| d.dev == 0) { 0 } else { l.devs.iter().map(|d| d.dev).min().unwrap_or(0) }
+        let t = now();
+        let alive = self.sib_alive.lock().unwrap().clone();
+        let window = if self.fast() { 4 } else { ALIVE_SECS };
+        // Not heard from yet since I started: count it as alive for a while (so two devices don't
+        // both write the cloud right after starting; a device that's really gone drops out later).
+        let started = self.started_at;
+        l.devs.iter().map(|d| d.dev).filter(|d| *d == me || t.saturating_sub(alive.get(d).copied().unwrap_or(started)) < window).min().unwrap_or(me)
     }
+    /// One of my devices was heard from.
+    pub(crate) fn sib_heard(&self, dev: u32) { self.sib_alive.lock().unwrap().insert(dev, now()); }
     /// The device list changed: maybe this device writes the cloud now (or no longer).
     fn rewrap_store(&self) {
         let raw = self.raw_store.read().unwrap().clone();
@@ -384,6 +414,8 @@ impl Inner {
     // ---------------- keeping my devices in step ----------------
 
     fn sib_enqueue(&self, to: u32, m: &SibMsg) { self.sib_enqueue_with(to, m, false) }
+    /// Something to tell my other devices: on the next tick, not in a few minutes.
+    pub(crate) fn sib_kick(&self) { *self.sib_at.lock().unwrap() = 0; }
     /// To all my other devices, delivered right away (calls can't wait for the next round).
     fn sib_now(self: &Arc<Self>, m: SibMsg) {
         let me = my_dev(&self.st());
@@ -424,8 +456,34 @@ impl Inner {
             let _ = self.transport.enable_device_onion().await;
         }
         self.check_my_entry();
+        // Tell my other devices I'm alive now and then (decides who writes the cloud).
+        let due = { let mut a = self.sib_alive_sent.lock().unwrap(); let d = t.saturating_sub(*a) >= if self.fast() { 2 } else { ALIVE_EVERY_SECS }; if d { *a = t; } d };
+        if due {
+            let me = my_dev(&self.st());
+            let others: Vec<u32> = self.my_devices().devs.iter().map(|d| d.dev).filter(|d| *d != me).collect();
+            for d in others {
+                // (Only one waiting at a time.)
+                let queued = self.st().ext7.get::<Vec<SibQueued>>(SIB_Q).unwrap_or_default().iter().any(|x| x.to == d && postcard::from_bytes::<SibMsg>(&x.data).map_or(false, |m| matches!(m, SibMsg::Alive(_))));
+                if !queued { self.sib_enqueue(d, &SibMsg::Alive(t)); }
+            }
+        }
         self.sib_diff();
         self.sib_flush().await;
+        // Who writes the cloud may have changed (a device came or went): wrap the store again.
+        // (0 = not checked yet, 1 = wasn't the writer, 2 = was.)
+        let w = self.is_cloud_writer();
+        let prev = self.was_writer.swap(if w { 2 } else { 1 }, Ordering::SeqCst);
+        if prev != 0 && (prev == 2) != w {
+            self.rewrap_store();
+            // Took over (the device that wrote is off): back up for my friends from here now
+            // (the per-friend backup switches only lived on the old writer).
+            let several = self.my_devices().devs.len() > 1;
+            if w && several && self.st().ext.auto_backup() && self.st().settings.mailbox_enabled {
+                let ids: Vec<PublicId> = { let st = self.st(); st.contacts.values().filter(|c| c.accepted() && !c.blocked && !c.backup).map(|c| c.id).collect() };
+                let n = crate::node::Node { inner: self.clone() };
+                tokio::spawn(async move { for id in ids { let _ = n.set_backup(id, true).await; } });
+            }
+        }
         self.sib_busy.store(false, Ordering::SeqCst);
     }
 
@@ -448,6 +506,24 @@ impl Inner {
         let sibs: Vec<u32> = self.my_devices().devs.iter().map(|d| d.dev).filter(|d| *d != me).collect();
         // (Before taking the state lock: these take it themselves.)
         let (writer, i_write) = (self.cloud_writer(), self.is_cloud_writer());
+        for dev in sibs.iter().copied() {
+            // My settings, when they changed since that device last got them.
+            let out = {
+                let mut st = self.st();
+                let d = settings_digest(&st.settings);
+                let k = format!("sib_set:{dev}");
+                if st.ext7.get::<[u8; 32]>(&k) != Some(d) { st.ext7.set(&k, &d); Some(st.settings.clone()) } else { None }
+            };
+            if let Some(s) = out { let at = self.st().ext7.get::<u64>("settings_at").unwrap_or(0); self.sib_enqueue(dev, &SibMsg::Settings(Box::new(s), at)); }
+            // My pins, when they changed since that device last got them.
+            let pins = {
+                let mut st = self.st();
+                let (p, at) = crate::pins::pins_of(&st);
+                let k = format!("sib_pins:{dev}");
+                if at > 0 && st.ext7.get::<u64>(&k) != Some(at) { st.ext7.set(&k, &at); Some((p, at)) } else { None }
+            };
+            if let Some((p, at)) = pins { self.sib_enqueue(dev, &SibMsg::Pins(p, at)); }
+        }
         for dev in sibs {
             let msgs: Vec<SibMsg> = {
                 let mut st = self.st();
@@ -555,6 +631,7 @@ impl Inner {
             let k = if with_old { match old { Some(o) => o, None => key } } else { key };
             let acked = self.sib_send(&onion, &k, me, &items).await;
             if acked.is_empty() { continue; }
+            self.sib_heard(dev);
             let mut st = self.st();
             let mut now_q: Vec<SibQueued> = st.ext7.get(SIB_Q).unwrap_or_default();
             now_q.retain(|x| !acked.contains(&x.seq));
@@ -617,6 +694,7 @@ impl Inner {
     }
     pub(crate) async fn on_sib_frame(self: &Arc<Self>, dev: u32, seq: u64, data: Vec<u8>, conn: &Arc<Conn>) -> bool {
         let Some(plain) = self.sib_keys().iter().find_map(|k| Self::sib_open(k, seq, &data)) else { return false };
+        self.sib_heard(dev);
         match postcard::from_bytes::<SibMsg>(&plain) {
             Ok(SibMsg::GifPart { entry, index, total, data }) => {
                 if !self.gif_part(dev, entry, index, total, &data) { return true; } // more to come
@@ -652,6 +730,33 @@ impl Inner {
     fn apply_sib(self: &Arc<Self>, from: u32, m: SibMsg) {
         let key = sync_key(from);
         match m {
+            SibMsg::Alive(_) => {}
+            SibMsg::Pins(p, at) => {
+                let took = { let mut st = self.st(); let t = crate::pins::take_pins(&mut st, p, at); if t { st.ext7.set(&format!("sib_pins:{from}"), &at); } t };
+                if took { self.save(); self.emit(crate::node::Event::SettingsChanged); }
+            }
+            SibMsg::Settings(s, at) => {
+                let merged = {
+                    let mut st = self.st();
+                    // Only a newer change than mine.
+                    if at <= st.ext7.get::<u64>("settings_at").unwrap_or(0) { return; }
+                    st.ext7.set("settings_at", &at);
+                    let mut new = *s;
+                    // What stays per device.
+                    new.data_dir = st.settings.data_dir.clone();
+                    new.attachments_dir = st.settings.attachments_dir.clone();
+                    new.voice.input_device = st.settings.voice.input_device.clone();
+                    new.voice.output_device = st.settings.voice.output_device.clone();
+                    new.status = st.settings.status;
+                    st.settings = new;
+                    let d = settings_digest(&st.settings);
+                    st.ext7.set(&format!("sib_set:{from}"), &d); // (don't send it straight back)
+                    d
+                };
+                let _ = merged;
+                self.save();
+                self.emit(crate::node::Event::SettingsChanged);
+            }
             SibMsg::Devices(l) => {
                 let mine = self.my_devices();
                 if l.ver <= mine.ver {
@@ -922,6 +1027,14 @@ pub(crate) fn install_main_key(dir: &std::path::Path, st: &mut State) {
         let p = dir.join(&rel);
         if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
         let _ = std::fs::write(&p, &b);
+        // arti refuses key stores other users could read (Linux/macOS): private folders and file.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+            let mut d = p.parent();
+            while let Some(x) = d { if x == dir { break; } let _ = std::fs::set_permissions(x, std::fs::Permissions::from_mode(0o700)); d = x.parent(); }
+        }
     }
 }
 pub(crate) fn strip_device_local(st: &mut State) {

@@ -26,7 +26,9 @@ public class CheckJob extends JobService {
     /** Rust: one background check. Returns title, body, title, body, ... (empty = nothing new). */
     static native String[] nativeCheck(String dataDir);
 
-    static final String CHANNEL = "messages";
+    // v2: silent channel (no sound, no vibration). A channel's importance is fixed once Android
+    // creates it, so switching from the old noisy "messages" channel needs a new id.
+    static final String CHANNEL = "messages2";
     static final int JOB_ID = 1;
 
     @Override
@@ -49,7 +51,15 @@ public class CheckJob extends JobService {
 
     static void channel(Context c) {
         NotificationManager nm = c.getSystemService(NotificationManager.class);
-        if (nm != null) nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Messages", NotificationManager.IMPORTANCE_DEFAULT));
+        if (nm == null) return;
+        // Drop the old noisy channel so it stops appearing in the app's notification settings.
+        try { nm.deleteNotificationChannel("messages"); } catch (Throwable t) { }
+        // IMPORTANCE_LOW: shows in the shade and status bar but makes no sound and no heads-up.
+        NotificationChannel ch = new NotificationChannel(CHANNEL, "Messages", NotificationManager.IMPORTANCE_LOW);
+        ch.enableVibration(false);
+        ch.setVibrationPattern(null);
+        ch.setSound(null, null);
+        nm.createNotificationChannel(ch);
     }
 
     /** Show a notification (also used by the running app while it's in the background). */
@@ -68,6 +78,33 @@ public class CheckJob extends JobService {
                 .build();
         NotificationManager nm = c.getSystemService(NotificationManager.class);
         if (nm != null) nm.notify(title.hashCode(), n);
+    }
+
+    /** "Keep running in the background" on or off (see SyncService). */
+    public static void keepRunning(Context c, boolean on) { if (on) SyncService.start(c); else SyncService.stop(c); }
+
+    /** Is the app exempt from battery optimization (so Android doesn't cut it off while idle)? */
+    public static boolean batteryUnrestricted(Context c) {
+        android.os.PowerManager pm = c.getSystemService(android.os.PowerManager.class);
+        return pm != null && pm.isIgnoringBatteryOptimizations(c.getPackageName());
+    }
+
+    /** Ask Android (its own yes/no dialog) to exempt the app from battery optimization. */
+    public static void askBattery(Context c) {
+        try {
+            Intent i = new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, android.net.Uri.parse("package:" + c.getPackageName()));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            c.startActivity(i);
+        } catch (Exception e) { openAppSettings(c); }
+    }
+
+    /** The app's page in Android's settings (battery: "Unrestricted"; some phones have more there). */
+    public static void openAppSettings(Context c) {
+        try {
+            Intent i = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:" + c.getPackageName()));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            c.startActivity(i);
+        } catch (Exception e) { }
     }
 
     /** Called by the app at start: notification channel + permission, and the 15-minute job. */

@@ -60,15 +60,42 @@ impl App {
                 let (sep, _) = ui.allocate_exact_size(Vec2::new(32.0, 2.0), Sense::hover());
                 ui.painter().rect_filled(sep, 1.0, ACTIVE);
 
-                let servers: Vec<_> = self.servers.iter().filter(|s| !s.is_group).cloned().collect();
+                // Show servers in the saved rail order; any not in it fall to the end in natural order.
+                let order = node.server_order();
+                let mut servers: Vec<_> = self.servers.iter().filter(|s| !s.is_group).cloned().collect();
+                servers.sort_by_key(|s| order.iter().position(|x| x == &s.id).unwrap_or(usize::MAX));
+                let ids_now: Vec<reaper_core::server::ServerId> = servers.iter().map(|s| s.id).collect();
+                // A reorder requested this frame (drag-drop or the Move up/down menu), applied after the loop.
+                let mut reorder: Option<Vec<reaper_core::server::ServerId>> = None;
+                let dragging = egui::DragAndDrop::has_payload_of_type::<reaper_core::server::ServerId>(ui.ctx());
                 for s in servers {
                     ui.add_space(8.0);
                     let selected = matches!(self.view, View::Server(id, _) if id == s.id);
                     let tex = s.icon.as_ref().and_then(|b| self.server_tex(ui.ctx(), &s.id, b));
                     let resp = widgets::server_icon(ui, tex.as_ref(), &s.name, 48.0, selected);
+                    // Drag this icon to reorder the rail (the payload is the server id).
+                    resp.dnd_set_drag_payload(s.id);
                     if selected { pill(ui, resp.rect, 40.0); } else if !s.muted && s.unread > 0 { pill(ui, resp.rect, 8.0); }
                     if s.mentions > 0 { badge_at(ui.painter(), resp.rect.right_bottom() - Vec2::new(6.0, 6.0), s.mentions, RAIL); }
                     let resp = resp.on_hover_text(&s.name);
+                    // While something is being dragged, show where it would land and take the drop.
+                    if dragging {
+                        if resp.dnd_hover_payload::<reaper_core::server::ServerId>().is_some() {
+                            let y = resp.rect.top() - 4.0;
+                            ui.painter().hline(resp.rect.x_range(), y, egui::Stroke::new(2.0_f32, accent()));
+                        }
+                        if let Some(dragged) = resp.dnd_release_payload::<reaper_core::server::ServerId>() {
+                            if *dragged != s.id {
+                                let mut ids = ids_now.clone();
+                                if let Some(from) = ids.iter().position(|x| x == &*dragged) {
+                                    let d = ids.remove(from);
+                                    let to = ids.iter().position(|x| x == &s.id).unwrap_or(ids.len());
+                                    ids.insert(to, d);
+                                    reorder = Some(ids);
+                                }
+                            }
+                        }
+                    }
                     if resp.clicked() {
                         let ch = s.channels.first().map(|c| c.0.id).unwrap_or_default();
                         self.view = View::Server(s.id, ch);
@@ -104,16 +131,23 @@ impl App {
                         let tm = node.threads_muted(sid);
                         if ui.button(if tm { format!("🧵 {}", tr("Unmute threads")) } else { format!("🧵 {}", tr("Mute threads (pings still show up)")) }).clicked() { node.set_threads_muted(sid, !tm); ui.close_menu(); }
                         let owner = s.owner == node.my_id();
-                        let manage = owner || s.my_perms & (reaper_core::server::perm::MANAGE_CHANNELS | reaper_core::server::perm::MANAGE_ROLES | reaper_core::server::perm::BAN) != 0;
+                        let manage = s.anarchy.is_none() && (owner || s.my_perms & (reaper_core::server::perm::MANAGE_CHANNELS | reaper_core::server::perm::MANAGE_ROLES | reaper_core::server::perm::BAN) != 0);
                         if manage && ui.button(format!("⚙ {}", tr("Server settings"))).clicked() { self.modal = Modal::ServerSettings(sid); self.srv_tab = if owner { 0 } else { 1 }; self.srv_name = s.name.clone(); self.srv_icon = s.icon.clone(); self.srv_msg.clear(); ui.close_menu(); }
-                        if s.my_perms & reaper_core::server::perm::MANAGE_CHANNELS != 0 {
+                        if s.my_perms & reaper_core::server::perm::MANAGE_CHANNELS != 0 || s.anarchy.is_some() {
                             if ui.button(format!("➕ {}", tr("Create channel"))).clicked() { self.new_channel.clear(); self.modal = Modal::NewChannel(sid, None); ui.close_menu(); }
-                            if ui.button(format!("📁 {}", tr("Create category"))).clicked() { self.cat_name.clear(); self.modal = Modal::NewCategory(sid); ui.close_menu(); }
+                            if s.anarchy.is_none() && ui.button(format!("📁 {}", tr("Create category"))).clicked() { self.cat_name.clear(); self.modal = Modal::NewCategory(sid); ui.close_menu(); }
+                        }
+                        // Reorder the rail (also draggable). Keyboard/menu fallback for the drag.
+                        if let Some(p) = ids_now.iter().position(|x| x == &sid) {
+                            if (p > 0 || p + 1 < ids_now.len()) { ui.separator(); }
+                            if p > 0 && ui.button(format!("⬆ {}", tr("Move up"))).clicked() { let mut ids = ids_now.clone(); ids.swap(p, p - 1); reorder = Some(ids); ui.close_menu(); }
+                            if p + 1 < ids_now.len() && ui.button(format!("⬇ {}", tr("Move down"))).clicked() { let mut ids = ids_now.clone(); ids.swap(p, p + 1); reorder = Some(ids); ui.close_menu(); }
                         }
                         ui.separator();
                         if ui.button(egui::RichText::new(tr("Leave server")).color(DND)).clicked() { self.modal = Modal::LeaveServer(sid); ui.close_menu(); }
                     });
                 }
+                if let Some(ord) = reorder { node.set_server_order(ord); self.dirty = true; }
                 ui.add_space(8.0);
                 let (r, resp) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::click());
                 ui.painter().rect_filled(r, Rounding::same(if resp.hovered() { 16.0 } else { 24.0 }), if resp.hovered() { GREEN } else { ACTIVE });
@@ -168,6 +202,36 @@ impl App {
         });
     }
 
+    /// My pinned channels and threads (one click to open; right-click to move or unpin).
+    fn pinned_section(&mut self, ui: &mut egui::Ui, node: &Node, phone: bool) {
+        let pins = node.pins();
+        if pins.is_empty() { return; }
+        ui.label(egui::RichText::new(format!("📌 {}", tr("PINNED"))).small().strong().color(MUTED));
+        ui.add_space(2.0);
+        let n = pins.len();
+        for (i, p) in pins.into_iter().enumerate() {
+            let srv = self.servers.iter().find(|s| s.id == p.server);
+            let server = srv.map(|s| s.name.clone());
+            // Its current name (renamed since?), else the one it had when pinned.
+            let name = match p.thread {
+                Some(_) => p.label.clone(), // (a thread's title is its first line, which doesn't change)
+                None => srv.and_then(|s| s.channels.iter().find(|c| c.0.id == p.channel).map(|c| c.0.name.clone())).unwrap_or_else(|| p.label.clone()),
+            };
+            let icon = if p.thread.is_some() { "🧵" } else if reaper_core::server::is_voice_channel(&name) { "🔊" } else { "#" };
+            let gone = server.is_none();
+            let text = format!("{icon} {}  ·  {}", name.trim_start_matches(reaper_core::server::VOICE_PREFIX), server.unwrap_or_else(|| tr("server you left").to_string()));
+            let sel = !phone && self.view == View::Server(p.server, p.channel);
+            let r = ui.add_sized([ui.available_width(), 28.0], egui::SelectableLabel::new(sel, egui::RichText::new(text).color(if gone { DIM } else { TEXT })));
+            if r.clicked() && !gone { self.view = View::Server(p.server, p.channel); self.dirty = true; }
+            r.context_menu(|ui| {
+                if i > 0 && ui.button(format!("⬆ {}", tr("Move up"))).clicked() { node.move_pin(p.server, p.channel, -1); ui.close_menu(); }
+                if i + 1 < n && ui.button(format!("⬇ {}", tr("Move down"))).clicked() { node.move_pin(p.server, p.channel, 1); ui.close_menu(); }
+                if ui.button(format!("📌 {}", tr("Unpin"))).clicked() { node.unpin(p.server, p.channel); ui.close_menu(); }
+            });
+        }
+        ui.add_space(10.0);
+    }
+
     pub fn home_sidebar(&mut self, ui: &mut egui::Ui, node: &Node) {
         egui::Frame::none().inner_margin(egui::Margin::symmetric(8.0, 10.0)).show(ui, |ui| {
             ui.add(egui::TextEdit::singleline(&mut self.search).hint_text(tr("Find or start a conversation")).desired_width(f32::INFINITY));
@@ -179,7 +243,9 @@ impl App {
             let blocked = self.contacts.iter().filter(|c| c.blocked).count();
             if nav_item(ui, "🚫", tr("Blocked"), self.view == View::Blocked && !phone, 0) { self.view = View::Blocked; self.dirty = true; }
             if blocked > 0 { ui.label(egui::RichText::new(trf("{n} blocked", &[("n", &blocked.to_string())])).small().color(DIM)); }
+            if nav_item(ui, "☁", tr("Cloud"), self.view == View::Cloud && !phone, 0) { self.view = View::Cloud; self.dirty = true; }
             ui.add_space(12.0);
+            self.pinned_section(ui, node, phone);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(tr("DIRECT MESSAGES")).small().strong().color(MUTED));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -565,7 +631,7 @@ impl App {
                         let r = match n.add_friend(&s, pass).await {
                             Ok(id) => Ok(n.contacts().into_iter().find(|c| c.id == id).map(|c| c.name).unwrap_or_else(|| "friend".into())),
                             // They can't be reached right now: keep the request and keep trying.
-                            Err(reaper_node::NodeError::Transport(_)) if n.queue_friend_request(&s, pass).is_ok() =>
+                            Err(reaper_node::NodeError::Transport(_) | reaper_node::NodeError::NotReady) if n.queue_friend_request(&s, pass).is_ok() =>
                                 Err(tr("They're offline right now. Your request is saved: it's sent as soon as they're online, or left in their cloud (see Waiting requests below).").to_string()),
                             Err(e) => Err(e.to_string()),
                         };
