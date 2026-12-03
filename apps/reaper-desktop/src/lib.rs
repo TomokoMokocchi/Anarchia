@@ -131,9 +131,12 @@ pub struct App {
     pub wifi: LiveWifi,
     /// Live USB only: cached system audio sinks for the output picker, and whether it's loaded.
     pub audio_sinks: Vec<(String, String, bool)>, pub audio_loaded: bool,
-    /// Media browser tab: the web view (built on demand), its placement rect, the address-bar text,
-    /// the cookie/JS toggles, and the port of the Tor SOCKS bridge (set once Tor is ready).
-    pub browser: Option<browser::MediaBrowser>, pub browser_rect: Option<egui::Rect>,
+    /// Media browser tab: one web view per tab (built on demand), the active tab, pending open/close
+    /// requests, the placement rect, the address-bar text, the cookie/JS toggles, and the port of the
+    /// Tor SOCKS bridge (set once Tor is ready).
+    pub browser_tabs: Vec<browser::MediaBrowser>, pub browser_active: usize,
+    pub browser_open_tab: Option<String>, pub browser_close_tab: Option<usize>,
+    pub browser_rect: Option<egui::Rect>,
     pub browser_url: String, pub browser_cookies: bool, pub browser_js: bool,
     pub browser_proxy: Arc<Mutex<Option<u16>>>,
     pub show_tor_log: bool, pub log_all: bool,
@@ -508,7 +511,8 @@ impl App {
             live_base: if live { Some(dir) } else { None }, id_name: String::new(),
             disp_modes: vec![], disp_saved: None, disp_loaded: false, wifi: LiveWifi::default(),
             audio_sinks: vec![], audio_loaded: false,
-            browser: None, browser_rect: None, browser_url: String::new(), browser_cookies: true, browser_js: true,
+            browser_tabs: Vec::new(), browser_active: 0, browser_open_tab: None, browser_close_tab: None,
+            browser_rect: None, browser_url: String::new(), browser_cookies: true, browser_js: true,
             browser_proxy: Arc::new(Mutex::new(None)),
             show_tor_log: false, log_all: false, incoming: Incoming::default(), be: None,
             view: View::Friends, tab: Tab::Online, search: String::new(), input: String::new(),
@@ -1126,35 +1130,58 @@ impl App {
         if self.web_player.is_some() { ctx.request_repaint_after(Duration::from_millis(100)); }
     }
 
-    /// The media browser tab's toolbar (address bar, bookmarks, cookie/JS toggles). The web view
-    /// itself is a native child window placed over the area this leaves empty (see `place_browser`).
+    /// The active browser tab, if any.
+    fn browser_active(&self) -> Option<&browser::MediaBrowser> { self.browser_tabs.get(self.browser_active) }
+
+    /// The media browser tab's toolbar (tabs, address bar, bookmarks, cookie/JS toggles). The web
+    /// views themselves are native child windows placed over the area this leaves empty (see
+    /// `place_browser`); only the active tab shows, the others play on off-screen.
     fn browser_view(&mut self, ui: &mut egui::Ui) {
         let have_proxy = self.browser_proxy.lock().unwrap().is_some();
-        // Address shown = whatever the live view last navigated to (falls back to the typed text).
-        if let Some(b) = &self.browser { if let Some(u) = b.current() { if !ui.memory(|m| m.has_focus(egui::Id::new("browser-addr"))) { self.browser_url = u; } } }
+        // Address shown = whatever the active view last navigated to (falls back to the typed text).
+        if let Some(b) = self.browser_active() { if let Some(u) = b.current() { if !ui.memory(|m| m.has_focus(egui::Id::new("browser-addr"))) { self.browser_url = u; } } }
+        // Tab strip: one chip per tab (host label + ✕), then a "+" to open a new one.
+        if !self.browser_tabs.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                let active = self.browser_active;
+                for i in 0..self.browser_tabs.len() {
+                    let label = browser::tab_label(self.browser_tabs[i].current().as_deref());
+                    let chip = ui.selectable_label(i == active, egui::RichText::new(label).small());
+                    if chip.clicked() { self.browser_active = i; }
+                    if self.browser_tabs.len() > 1 && ui.add(egui::Button::new(egui::RichText::new("✕").small()).frame(false)).on_hover_text(tr("Close tab")).clicked() {
+                        self.browser_close_tab = Some(i);
+                    }
+                    ui.separator();
+                }
+                if ui.add(egui::Button::new("➕").frame(false)).on_hover_text(tr("New tab")).clicked() {
+                    self.browser_open_tab = Some(browser::HOME_URL.to_string());
+                }
+            });
+        }
         ui.horizontal(|ui| {
-            if ui.add(egui::Button::new("⬅").frame(false)).on_hover_text(tr("Back")).clicked() { if let Some(b) = &self.browser { b.back(); } }
-            if ui.add(egui::Button::new("➡").frame(false)).on_hover_text(tr("Forward")).clicked() { if let Some(b) = &self.browser { b.forward(); } }
-            if ui.add(egui::Button::new("⟳").frame(false)).on_hover_text(tr("Reload")).clicked() { if let Some(b) = &self.browser { b.reload(); } }
+            if ui.add(egui::Button::new("⬅").frame(false)).on_hover_text(tr("Back")).clicked() { if let Some(b) = self.browser_active() { b.back(); } }
+            if ui.add(egui::Button::new("➡").frame(false)).on_hover_text(tr("Forward")).clicked() { if let Some(b) = self.browser_active() { b.forward(); } }
+            if ui.add(egui::Button::new("⟳").frame(false)).on_hover_text(tr("Reload")).clicked() { if let Some(b) = self.browser_active() { b.reload(); } }
             let go = ui.button(tr("Go")).clicked();
             let r = ui.add(egui::TextEdit::singleline(&mut self.browser_url).id(egui::Id::new("browser-addr")).desired_width(ui.available_width() - 4.0).hint_text(tr("Search DuckDuckGo or type a web / .onion address")));
             if (go || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))) && !self.browser_url.trim().is_empty() {
                 let q = self.browser_url.trim().to_string();
                 let url = browser::normalize_browser_input(&q);
-                if let Some(b) = &self.browser { b.load(&url); } else { self.browser_url = url; }
+                if let Some(b) = self.browser_active() { b.load(&url); } else { self.browser_open_tab = Some(url); }
             }
         });
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(tr("Bookmarks:")).small().color(theme::DIM));
-            if ui.button("🦆 DuckDuckGo").clicked() { if let Some(b) = &self.browser { b.load(browser::DUCKDUCKGO_URL); } }
-            if ui.button("🔦 Torch (onion)").on_hover_text(tr("An onion search engine, reachable only over Tor.")).clicked() { if let Some(b) = &self.browser { b.load(browser::TORCH_URL); } }
+            if ui.button("🦆 DuckDuckGo").clicked() { if let Some(b) = self.browser_active() { b.load(browser::DUCKDUCKGO_URL); } }
+            if ui.button("🔦 Torch (onion)").on_hover_text(tr("An onion search engine, reachable only over Tor.")).clicked() { if let Some(b) = self.browser_active() { b.load(browser::TORCH_URL); } }
             ui.separator();
-            if ui.checkbox(&mut self.browser_cookies, tr("Cookies")).changed() { if let Some(b) = &self.browser { b.set_cookies(self.browser_cookies); } }
-            if ui.checkbox(&mut self.browser_js, tr("JavaScript")).changed() { if let Some(b) = &self.browser { b.set_js(self.browser_js); } }
+            if ui.checkbox(&mut self.browser_cookies, tr("Cookies")).changed() { for b in &self.browser_tabs { b.set_cookies(self.browser_cookies); } }
+            if ui.checkbox(&mut self.browser_js, tr("JavaScript")).changed() { for b in &self.browser_tabs { b.set_js(self.browser_js); } }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(egui::RichText::new(format!("🧅 {}", tr("Everything here goes through Tor"))).small().color(theme::GREEN));
             });
         });
+        ui.label(egui::RichText::new(tr("Right-click an image to save it to your Downloads, then set it as your profile picture.")).small().color(theme::DIM));
         ui.add_space(4.0);
         // The rest of the panel is where the native web view sits. Reserve it and remember the rect.
         let rect = ui.available_rect_before_wrap();
@@ -1162,32 +1189,53 @@ impl App {
         self.browser_rect = Some(rect);
         if !have_proxy {
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, tr("Connecting to Tor… the browser opens once Tor is ready."), egui::FontId::proportional(15.0), theme::DIM);
-        } else if self.browser.is_none() {
+        } else if self.browser_tabs.is_empty() {
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, tr("Starting the browser…"), egui::FontId::proportional(15.0), theme::DIM);
         }
     }
 
-    /// Build / move / hide the media-browser web view to match its tab. Native window on top, so it
-    /// hides whenever the tab isn't shown or an overlay could be above it.
+    /// Build / move the media-browser web views to match the tabs. The active tab sits over the
+    /// reserved rect; every other tab (and all of them when the browser isn't the current view, or an
+    /// overlay is up) is parked off-screen but kept playing, so audio/video continue in the background.
     fn place_browser(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let on_tab = self.view == View::Browser && self.be.is_some();
         let port = *self.browser_proxy.lock().unwrap();
-        // Build it the first time the tab is shown and Tor's proxy is ready.
-        if on_tab && self.browser.is_none() {
-            if let Some(_p) = port {
-                let start = if self.browser_url.trim().is_empty() { browser::HOME_URL.to_string() } else { browser::normalize_browser_input(self.browser_url.trim()) };
-                match browser::MediaBrowser::new(frame, port, &start, &self.data_dir, self.browser_cookies, self.browser_js, ctx.clone()) {
-                    Ok(b) => self.browser = Some(b),
-                    Err(e) => self.toast(e),
-                }
+        // Open the first tab the first time the browser is shown and Tor's proxy is ready.
+        if on_tab && self.browser_tabs.is_empty() && self.browser_open_tab.is_none() && port.is_some() {
+            let start = if self.browser_url.trim().is_empty() { browser::HOME_URL.to_string() } else { browser::normalize_browser_input(self.browser_url.trim()) };
+            self.browser_open_tab = Some(start);
+        }
+        // New-tab requests: the + button / address bar (browser_open_tab) and links the active tab
+        // asked to open in a new window.
+        let mut to_open: Vec<String> = self.browser_open_tab.take().into_iter().collect();
+        if let Some(b) = self.browser_active() { to_open.extend(b.take_new_tabs()); }
+        for url in to_open {
+            if port.is_none() { break; }
+            match browser::MediaBrowser::new(frame, port, &url, &self.data_dir, self.browser_cookies, self.browser_js, ctx.clone()) {
+                Ok(b) => { self.browser_tabs.push(b); self.browser_active = self.browser_tabs.len() - 1; }
+                Err(e) => self.toast(e),
             }
         }
-        if let Some(b) = &self.browser { b.pump(); }
+        // Close-tab request.
+        if let Some(i) = self.browser_close_tab.take() {
+            if i < self.browser_tabs.len() && self.browser_tabs.len() > 1 {
+                self.browser_tabs.remove(i);
+                if self.browser_active >= self.browser_tabs.len() { self.browser_active = self.browser_tabs.len() - 1; }
+                else if i < self.browser_active { self.browser_active -= 1; }
+            }
+        }
         let overlay = self.modal != Modal::None || self.pop.is_some() || self.show_settings || self.fullscreen.is_some()
             || self.confirm_delete.is_some() || self.safety_for.is_some() || self.backup_confirm.is_some() || self.show_tor_log
             || ctx.memory(|m| m.any_popup_open());
-        let rect = self.browser_rect.filter(|_| on_tab && !overlay);
-        if let Some(b) = self.browser.as_mut() { b.place(rect, ctx.pixels_per_point()); }
+        let show = self.browser_rect.filter(|_| on_tab && !overlay);
+        let active = self.browser_active;
+        let ppp = ctx.pixels_per_point();
+        for (i, b) in self.browser_tabs.iter_mut().enumerate() {
+            match (show, i == active) {
+                (Some(rect), true) => b.place(rect, ppp),
+                _ => b.park(),
+            }
+        }
         if on_tab { ctx.request_repaint_after(Duration::from_millis(150)); }
     }
 

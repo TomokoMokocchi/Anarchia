@@ -28,6 +28,20 @@ pub fn normalize_browser_input(q: &str) -> String {
     format!("https://duckduckgo.com/?q={enc}")
 }
 
+/// A short label for a tab: the host of its current URL (`duckduckgo.com`, a shortened `.onion`),
+/// or "New tab" when there's nothing yet.
+pub fn tab_label(url: Option<&str>) -> String {
+    let Some(u) = url else { return "New tab".into() };
+    let after = u.split("://").nth(1).unwrap_or(u);
+    let host = after.split('/').next().unwrap_or(after);
+    if host.is_empty() { return "New tab".into(); }
+    if host.ends_with(".onion") {
+        let stem = host.strip_suffix(".onion").unwrap_or(host);
+        if stem.len() > 10 { return format!("{}….onion", &stem[..8]); }
+    }
+    host.to_string()
+}
+
 /// Where downloads go: the user's ~/Downloads (created if missing), so the pfp/GIF file picker,
 /// which opens there, finds them. Falls back to the data dir.
 pub fn downloads_dir(data_dir: &std::path::Path) -> std::path::PathBuf {
@@ -51,8 +65,9 @@ mod phone {
         pub fn back(&self) {} pub fn forward(&self) {} pub fn reload(&self) {}
         pub fn set_cookies(&self, _on: bool) {} pub fn set_js(&self, _on: bool) {}
         pub fn current(&self) -> Option<String> { None }
-        pub fn pump(&self) {}
-        pub fn place(&mut self, _rect: Option<egui::Rect>, _ppp: f32) {}
+        pub fn take_new_tabs(&self) -> Vec<String> { Vec::new() }
+        pub fn place(&mut self, _rect: egui::Rect, _ppp: f32) {}
+        pub fn park(&mut self) {}
     }
 }
 
@@ -69,8 +84,9 @@ mod desktop {
         _ctx: Box<wry::WebContext>,
         /// Last URL the view navigated to (drives the address bar).
         current: Arc<Mutex<Option<String>>>,
-        /// A link that asked to open in a new window; applied into this same view next frame.
-        pending: Arc<Mutex<Option<String>>>,
+        /// Links that asked to open in a new window/tab; the app drains these and opens real tabs.
+        new_tabs: Arc<Mutex<Vec<String>>>,
+        /// Visible (on-screen or parked off-screen) vs. hidden.
         shown: bool,
     }
 
@@ -85,22 +101,29 @@ mod desktop {
             ctx: egui::Context,
         ) -> Result<MediaBrowser, String> {
             let current: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(Some(start_url.to_string())));
-            let pending: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let new_tabs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
             let dl = downloads_dir(data_dir);
 
             // Cookies persist (when enabled) so a sign-in sticks; its own dir, away from the app's.
             let mut web_ctx = Box::new(wry::WebContext::new(Some(data_dir.join("media-browser"))));
             let (cur_nav, ctx_nav) = (current.clone(), ctx.clone());
-            let (pend_new, ctx_new) = (pending.clone(), ctx.clone());
+            let (tabs_new, ctx_new) = (new_tabs.clone(), ctx.clone());
 
             let mut builder = wry::WebViewBuilder::new_with_web_context(&mut web_ctx)
                 .with_url(start_url)
                 .with_bounds(wry::Rect { position: wry::dpi::LogicalPosition::new(0, 0).into(), size: wry::dpi::LogicalSize::new(1, 1).into() })
                 .with_visible(false)
                 .with_download_started_handler(move |_url, path| {
-                    // Keep the suggested filename but force it into the Downloads folder.
-                    let name = path.file_name().map(|n| n.to_os_string()).unwrap_or_else(|| "download".into());
-                    *path = dl.join(name);
+                    // Save straight into Downloads (no dialog — kiosk-friendly), with a unique name so a
+                    // second "Save image" never clobbers the first. This is how right-click > Save Image
+                    // lands a pfp/GIF where the app's picture picker can find it.
+                    let _ = std::fs::create_dir_all(&dl);
+                    let raw = path.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty()).unwrap_or_else(|| "download".into());
+                    let (stem, ext) = match raw.rsplit_once('.') { Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")), _ => (raw.clone(), String::new()) };
+                    let mut dest = dl.join(&raw);
+                    let mut n = 1;
+                    while dest.exists() { dest = dl.join(format!("{stem} ({n}){ext}")); n += 1; }
+                    *path = dest;
                     true
                 })
                 .with_navigation_handler(move |url| {
@@ -109,8 +132,8 @@ mod desktop {
                     true
                 })
                 .with_new_window_req_handler(move |url, _| {
-                    // No tabs: follow "open in new window" in this same view.
-                    *pend_new.lock().unwrap() = Some(url);
+                    // "Open in new window/tab" → queue it so the app opens a real new tab.
+                    tabs_new.lock().unwrap().push(url);
                     ctx_new.request_repaint();
                     wry::NewWindowResponse::Deny
                 });
@@ -121,7 +144,7 @@ mod desktop {
                 }));
             }
             let view = builder.build_as_child(window).map_err(|e| format!("couldn't open the browser: {e}"))?;
-            let b = MediaBrowser { view, _ctx: web_ctx, current, pending, shown: false };
+            let b = MediaBrowser { view, _ctx: web_ctx, current, new_tabs, shown: false };
             b.set_cookies(cookies);
             b.set_js(js);
             Ok(b)
@@ -163,22 +186,27 @@ mod desktop {
         /// The URL now in the address bar.
         pub fn current(&self) -> Option<String> { self.current.lock().unwrap().clone() }
 
-        /// Apply a deferred "open in new window" into this view (call once per frame).
-        pub fn pump(&self) {
-            if let Some(url) = self.pending.lock().unwrap().take() { self.load(&url); }
+        /// Drain any "open in new window/tab" links this view asked for (call once per frame on the
+        /// active tab). The app turns each into a real new tab.
+        pub fn take_new_tabs(&self) -> Vec<String> { std::mem::take(&mut *self.new_tabs.lock().unwrap()) }
+
+        /// Put the browser over `rect` (egui points) and show it.
+        pub fn place(&mut self, rect: egui::Rect, ppp: f32) {
+            let pos = wry::dpi::PhysicalPosition::new((rect.min.x * ppp).round() as i32, (rect.min.y * ppp).round() as i32);
+            let size = wry::dpi::PhysicalSize::new((rect.width() * ppp).round().max(1.0) as u32, (rect.height() * ppp).round().max(1.0) as u32);
+            let _ = self.view.set_bounds(wry::Rect { position: pos.into(), size: size.into() });
+            if !self.shown { let _ = self.view.set_visible(true); self.shown = true; }
         }
 
-        /// Put the browser over `rect` (egui points), or hide it (None).
-        pub fn place(&mut self, rect: Option<egui::Rect>, ppp: f32) {
-            match rect {
-                Some(r) => {
-                    let pos = wry::dpi::PhysicalPosition::new((r.min.x * ppp).round() as i32, (r.min.y * ppp).round() as i32);
-                    let size = wry::dpi::PhysicalSize::new((r.width() * ppp).round().max(1.0) as u32, (r.height() * ppp).round().max(1.0) as u32);
-                    let _ = self.view.set_bounds(wry::Rect { position: pos.into(), size: size.into() });
-                    if !self.shown { let _ = self.view.set_visible(true); self.shown = true; }
-                }
-                None => { if self.shown { let _ = self.view.set_visible(false); self.shown = false; } }
-            }
+        /// Move the view off-screen but keep it VISIBLE and alive, so a background tab (or the whole
+        /// browser when the user switches to another part of the app) keeps playing its audio/video.
+        /// Parked at a large negative offset, it's clipped away by the parent window.
+        pub fn park(&mut self) {
+            let _ = self.view.set_bounds(wry::Rect {
+                position: wry::dpi::PhysicalPosition::new(-20000, -20000).into(),
+                size: wry::dpi::PhysicalSize::new(1, 1).into(),
+            });
+            if !self.shown { let _ = self.view.set_visible(true); self.shown = true; }
         }
     }
 }
