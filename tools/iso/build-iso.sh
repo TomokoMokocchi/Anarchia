@@ -10,11 +10,13 @@
 #
 # PERSISTENCE (save data to the stick): the kernel boots with "persistence", so live-boot looks for
 #   a volume labelled "persistence" that holds a file "persistence.conf" containing "/ union".
-#   - Ventoy: use Ventoy's Persistence plugin (create a persistence .dat and list it in ventoy.json).
-#   - Plain USB: add a 2nd partition, ext4, label "persistence", with a one-line persistence.conf.
 #   See docs/iso.md. Without a persistence volume it still boots fine (changes live in RAM).
 #
-# Run as root inside WSL/Linux (needs chroot + loop/squashfs tooling):
+# BOOTLOADER: the standard live layout — ISOLINUX for BIOS, GRUB for UEFI, assembled with xorriso
+#   into an isohybrid image. This boots directly (dd'd USB) and plays nicely with Ventoy, and
+#   auto-boots into Anarchia after ~2 s.
+#
+# Run as root inside WSL/Linux (needs chroot + squashfs/xorriso tooling):
 #   sudo tools/iso/build-iso.sh dist/anarchia_<version>_amd64.deb
 # Output: dist/Anarchia.iso
 set -euo pipefail
@@ -27,7 +29,7 @@ SUITE=${SUITE:-trixie}
 MIRROR=${MIRROR:-http://deb.debian.org/debian}
 WORK=$(mktemp -d /var/tmp/anarchia-iso.XXXXXX)
 RFS=$WORK/rootfs          # the live filesystem (becomes the SquashFS)
-ISO=$WORK/iso             # the ISO tree (kernel, initrd, squashfs, grub)
+ISO=$WORK/iso             # the ISO tree (kernel, initrd, squashfs, bootloaders)
 
 cleanup() {
   set +e
@@ -36,22 +38,25 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Host-side tools the ISO build needs (mmdebstrap + keyring come from the .deb/VM builds already).
+# Host-side tools the ISO build needs.
 echo "== host tools"
 need=""
-for b in mksquashfs xorriso grub-mkrescue mmdebstrap; do command -v "$b" >/dev/null || need=1; done
+for b in mksquashfs xorriso mmdebstrap grub-mkstandalone mcopy; do command -v "$b" >/dev/null || need=1; done
+[ -f /usr/lib/ISOLINUX/isolinux.bin ] || need=1
 if [ -n "$need" ]; then
   apt-get update -qq
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-    mmdebstrap squashfs-tools xorriso grub-pc-bin grub-efi-amd64-bin mtools dosfstools debian-archive-keyring >/dev/null
+    mmdebstrap squashfs-tools xorriso isolinux syslinux-common \
+    grub-pc-bin grub-efi-amd64-bin mtools dosfstools debian-archive-keyring >/dev/null
 fi
 
-# Everything the live image installs. Mirrors the VM's kiosk stack, plus live-boot, NetworkManager
-# and WiFi firmware/drivers for real hardware.
+# Everything the live image installs. Kiosk X stack + live-boot + NetworkManager + WiFi/GPU firmware.
 PKGS=(
   linux-image-amd64 live-boot systemd-sysv systemd-resolved dbus libpam-systemd locales ca-certificates zstd
   network-manager wpasupplicant iw wireless-regdb
-  firmware-linux-free firmware-iwlwifi firmware-realtek firmware-atheros firmware-brcm80211 firmware-misc-nonfree
+  # WiFi + GPU firmware (non-free-firmware): without GPU firmware, KMS fails and X finds no screen.
+  firmware-linux-free firmware-misc-nonfree firmware-linux-nonfree firmware-amd-graphics
+  firmware-iwlwifi firmware-realtek firmware-atheros firmware-brcm80211
   xserver-xorg-core xserver-xorg-legacy xserver-xorg-video-all xserver-xorg-input-libinput
   xinit x11-xserver-utils matchbox-window-manager zenity
   libgl1-mesa-dri libegl1 libgles2 libglx-mesa0
@@ -63,8 +68,8 @@ PKGS=(
 echo "== debian ($SUITE) rootfs"
 KEYRING=/usr/share/keyrings/debian-archive-keyring.gpg
 [ -f "$KEYRING" ] || { echo "install debian-archive-keyring first"; exit 1; }
-mkdir -p "$OUT" "$RFS" "$ISO/live" "$ISO/boot/grub"
-# Small: no recommends, no docs/man/info, only English locale.
+mkdir -p "$OUT" "$RFS" "$ISO/live" "$ISO/isolinux" "$ISO/boot/grub" "$ISO/EFI/boot"
+# Small: no recommends, no docs/man/info, only English locale. (Firmware is explicit above.)
 SLIM=(--aptopt='APT::Install-Recommends "false"'
   --dpkgopt='path-exclude=/usr/share/doc/*' --dpkgopt='path-include=/usr/share/doc/*/copyright'
   --dpkgopt='path-exclude=/usr/share/man/*' --dpkgopt='path-exclude=/usr/share/info/*'
@@ -78,82 +83,56 @@ echo "== system setup"
 echo "anarchia" > "$RFS/etc/hostname"
 printf '127.0.0.1 localhost\n127.0.1.1 anarchia\n' > "$RFS/etc/hosts"
 echo "en_US.UTF-8 UTF-8" > "$RFS/etc/locale.gen"
-# Let a non-root user start X on a VT (xserver-xorg-legacy).
+# Let a non-root user start X on a VT, and run the server with root rights (avoids logind/seat DRM
+# issues in a live session).
 mkdir -p "$RFS/etc/X11"
 printf 'allowed_users=anybody\nneeds_root_rights=yes\n' > "$RFS/etc/X11/Xwrapper.config"
+# Last-resort Xorg config used by anarchia-boot's 3rd attempt.
+cat > "$RFS/etc/X11/anarchia-fbdev.conf" <<'EOF'
+Section "Device"
+    Identifier "anarchia-fb"
+    Driver "fbdev"
+EndSection
+EOF
 
-# Anarchia itself.
+# Anarchia itself + the kiosk/WiFi scripts.
 rm -f "$RFS/etc/resolv.conf"; cp -L /etc/resolv.conf "$RFS/etc/resolv.conf"
 cp "$PKG" "$RFS/tmp/anarchia.deb"
 [ -d "$ROOT/dist/models" ] && cp -r "$ROOT/dist/models" "$RFS/opt/anarchia-models"
+install -Dm755 "$HERE/wifi-picker.sh"   "$RFS/usr/local/bin/anarchia-wifi"
+install -Dm755 "$HERE/xsession.sh"      "$RFS/usr/local/bin/anarchia-xsession"
+install -Dm755 "$HERE/boot-session.sh"  "$RFS/usr/local/bin/anarchia-boot"
 
-# The WiFi picker.
-install -Dm755 "$HERE/wifi-picker.sh" "$RFS/usr/local/bin/anarchia-wifi"
-
-# Auto-login on tty1, then X with the WiFi picker followed by Anarchia (restarted if it exits).
+# Auto-login on tty1, then the X kiosk.
 mkdir -p "$RFS/etc/systemd/system/getty@tty1.service.d"
 printf '[Service]\nExecStart=\nExecStart=-/sbin/agetty --autologin anarchia --noclear %%I $TERM\n' \
   > "$RFS/etc/systemd/system/getty@tty1.service.d/autologin.conf"
-
-cat > "$RFS/home-anarchia-xinitrc" <<'EOF'
-#!/bin/sh
-xset s off -dpms 2>/dev/null
-# Match the screen's preferred mode, and keep matching if the display changes.
-out() { xrandr | awk '/ connected/{print $1; exit}'; }
-xrandr --output "$(out)" --auto 2>/dev/null
-(while sleep 3; do xrandr --output "$(out)" --auto >/dev/null 2>&1; done) &
-# Kiosk WM: Anarchia stays full screen and keeps keyboard focus.
-matchbox-window-manager -use_titlebar no -use_cursor yes &
-sleep 1
-# Get online first (skipped if already connected).
-anarchia-wifi || true
-# "anarchia.softgl=1" on the kernel cmdline (the "safe graphics" menu entry) forces software GL.
-SOFT=""; grep -qw 'anarchia.softgl=1' /proc/cmdline 2>/dev/null && SOFT=1
-export ANARCHIA_KIOSK=1 ANARCHIA_NO_BROWSER=1 WEBKIT_DISABLE_DMABUF_RENDERER=1
-fails=0
-while true; do
-  [ -n "$SOFT" ] && export LIBGL_ALWAYS_SOFTWARE=1 || unset LIBGL_ALWAYS_SOFTWARE
-  start=$(date +%s)
-  /opt/anarchia/anarchia >>/tmp/anarchia.log 2>&1
-  end=$(date +%s)
-  # If it died almost immediately, the GPU driver is likely the problem: fall back to software GL.
-  if [ $((end - start)) -lt 6 ]; then fails=$((fails+1)); [ "$fails" -ge 1 ] && SOFT=1; fi
-  sleep 2
-done
-EOF
-
 cat > "$RFS/home-anarchia-profile" <<'EOF'
-# Start X (and thus Anarchia) on the first console only.
+# Start the X kiosk on the first console only.
 if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
-  startx >/tmp/startx.log 2>&1
-  echo "X stopped:"; tail -20 /tmp/startx.log
+  anarchia-boot
 fi
 EOF
 
 for d in dev dev/pts proc sys run; do mkdir -p "$RFS/$d"; mount --bind "/$d" "$RFS/$d"; done
 chroot "$RFS" /bin/bash -e <<'CHROOT'
 locale-gen >/dev/null
-# Anarchia (apt resolves its library deps from the .deb's Depends).
 apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends /tmp/anarchia.deb >/dev/null
 rm -f /tmp/anarchia.deb
 [ -d /opt/anarchia-models ] && mv /opt/anarchia-models /opt/anarchia/models || true
 apt-get clean; rm -rf /var/lib/apt/lists/* /var/cache/apt/*.bin
 
-# The auto-login kiosk user.
 useradd -m -s /bin/bash -G audio,video,dialout,tty,input,netdev anarchia
 passwd -d anarchia >/dev/null
-install -m755 -o anarchia -g anarchia /home-anarchia-xinitrc /home/anarchia/.xinitrc
 install -m644 -o anarchia -g anarchia /home-anarchia-profile /home/anarchia/.bash_profile
-rm -f /home-anarchia-xinitrc /home-anarchia-profile
+rm -f /home-anarchia-profile
 
-# NetworkManager handles wired + WiFi (nmcli, used by the picker). resolved does DNS.
 systemctl enable NetworkManager systemd-resolved >/dev/null 2>&1
 ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
 CHROOT
 
 echo "== kernel + initrd"
-# live-boot regenerated the initrd on install; copy the newest kernel/initrd out to the ISO tree.
 cp "$(ls -1 "$RFS"/boot/vmlinuz-* | sort -V | tail -1)" "$ISO/live/vmlinuz"
 cp "$(ls -1 "$RFS"/boot/initrd.img-* | sort -V | tail -1)" "$ISO/live/initrd.img"
 
@@ -164,23 +143,72 @@ rm -f "$ISO/live/filesystem.squashfs"
 mksquashfs "$RFS" "$ISO/live/filesystem.squashfs" -comp zstd -Xcompression-level 19 -noappend -quiet \
   -e boot/vmlinuz-* -e boot/initrd.img-*
 
-echo "== grub"
-cat > "$ISO/boot/grub/grub.cfg" <<'EOF'
+# Shared kernel command line.
+CMDLINE="boot=live components persistence persistence-encryption=none console=tty0 console=ttyS0,115200"
+SAFE="$CMDLINE nomodeset anarchia.softgl=1"
+
+echo "== isolinux (BIOS)"
+cp /usr/lib/ISOLINUX/isolinux.bin "$ISO/isolinux/"
+for m in ldlinux.c32 menu.c32 libutil.c32 libcom32.c32; do
+  cp "/usr/lib/syslinux/modules/bios/$m" "$ISO/isolinux/"
+done
+cat > "$ISO/isolinux/isolinux.cfg" <<EOF
+UI menu.c32
+PROMPT 0
+TIMEOUT 20
+DEFAULT anarchia
+MENU TITLE Anarchia
+LABEL anarchia
+    MENU LABEL Anarchia
+    LINUX /live/vmlinuz
+    INITRD /live/initrd.img
+    APPEND $CMDLINE
+LABEL safe
+    MENU LABEL Anarchia (safe graphics)
+    LINUX /live/vmlinuz
+    INITRD /live/initrd.img
+    APPEND $SAFE
+EOF
+
+echo "== grub (UEFI)"
+cat > "$ISO/boot/grub/grub.cfg" <<EOF
 set default=0
-set timeout=5
+set timeout=2
 insmod all_video
 menuentry "Anarchia" {
-    linux /live/vmlinuz boot=live components quiet splash persistence persistence-encryption=none
+    linux /live/vmlinuz $CMDLINE
     initrd /live/initrd.img
 }
 menuentry "Anarchia (safe graphics)" {
-    linux /live/vmlinuz boot=live components quiet persistence persistence-encryption=none nomodeset anarchia.softgl=1
+    linux /live/vmlinuz $SAFE
     initrd /live/initrd.img
 }
 EOF
+# A standalone GRUB EFI binary whose embedded config finds and loads the real grub.cfg above.
+# Search for a file that exists ONLY on the ISO (not in grub's own memdisk) to avoid configfile
+# re-loading this embedded config forever ("maximum recursion depth exceeded").
+cat > "$WORK/efi-prefix.cfg" <<'EOF'
+search --no-floppy --set=root --file /live/filesystem.squashfs
+configfile ($root)/boot/grub/grub.cfg
+EOF
+grub-mkstandalone --format=x86_64-efi --output="$WORK/bootx64.efi" \
+  --modules="part_gpt part_msdos fat iso9660 normal linux echo all_video test true search search_label search_fs_uuid search_fs_file gfxterm configfile" \
+  --locales="" --fonts="" "boot/grub/grub.cfg=$WORK/efi-prefix.cfg"
+# FAT image that the ISO's UEFI El Torito entry boots, and a readable copy for firmware that browses the FS.
+dd if=/dev/zero of="$ISO/EFI/boot/efiboot.img" bs=1M count=8 status=none
+mkfs.vfat -n ANARCHIA "$ISO/EFI/boot/efiboot.img" >/dev/null
+mmd   -i "$ISO/EFI/boot/efiboot.img" ::/EFI ::/EFI/BOOT
+mcopy -i "$ISO/EFI/boot/efiboot.img" "$WORK/bootx64.efi" ::/EFI/BOOT/BOOTX64.EFI
+install -Dm644 "$WORK/bootx64.efi" "$ISO/EFI/BOOT/BOOTX64.EFI"
 
 echo "== iso"
-# Hybrid BIOS+UEFI, isohybrid (dd-able and Ventoy-friendly).
-grub-mkrescue -o "$OUT/Anarchia.iso" "$ISO" \
-  -- -volid ANARCHIA >/dev/null 2>&1
+xorriso -as mkisofs \
+  -iso-level 3 -full-iso9660-filenames -volid ANARCHIA \
+  -isohybrid-mbr /usr/lib/ISOLINUX/isohdpfx.bin \
+  -eltorito-boot isolinux/isolinux.bin \
+    -no-emul-boot -boot-load-size 4 -boot-info-table \
+    -eltorito-catalog isolinux/boot.cat \
+  -eltorito-alt-boot \
+    -e EFI/boot/efiboot.img -no-emul-boot -isohybrid-gpt-basdat \
+  -output "$OUT/Anarchia.iso" "$ISO"
 echo "done: $OUT/Anarchia.iso ($(du -h "$OUT/Anarchia.iso" | cut -f1))"
