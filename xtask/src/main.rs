@@ -5,6 +5,7 @@
 //!   cargo xtask models    put translation models into dist\models (downloads them once)
 //!   cargo xtask deb       Linux .deb into dist\ (built in WSL, see tools/linux/build-deb.sh)
 //!   cargo xtask vm        VirtualBox .ova into dist (needs the .deb; see tools/vm/build-vm.sh)
+//!   cargo xtask iso       bootable live-USB .iso into dist (needs the .deb; see tools/iso/build-iso.sh)
 //!
 //! dist\ gets anarchia.exe and, when WSL is installed, anarchia_<version>_amd64.deb. The C
 //! runtime is linked statically, so dist\ runs on a clean Windows PC. Copy the whole folder.
@@ -67,6 +68,17 @@ fn vm() {
     let cmd = format!("OUT='{}' bash '{}' '{}'", wsl_path(&r.join("dist")), wsl_path(&r.join("tools").join("vm").join("build-vm.sh")), wsl_path(&deb));
     if !wsl_root(&cmd) { fail("the VM build failed (see the output above)"); }
     println!("Done: dist\\Anarchia.ova (double-click it to import into VirtualBox)");
+}
+
+/// The bootable live OS (hybrid BIOS+UEFI .iso), from the .deb in dist\. Portable: dd it to a USB
+/// stick or drop it on Ventoy; it runs fully from the stick and (with a persistence volume) saves
+/// to it. See tools/iso/build-iso.sh and docs/iso.md.
+fn iso() {
+    let r = root();
+    let deb = std::fs::read_dir(r.join("dist")).ok().and_then(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().map_or(false, |x| x == "deb")).max()).unwrap_or_else(|| fail("build the .deb first: cargo xtask deb"));
+    let cmd = format!("OUT='{}' bash '{}' '{}'", wsl_path(&r.join("dist")), wsl_path(&r.join("tools").join("iso").join("build-iso.sh")), wsl_path(&deb));
+    if !wsl_root(&cmd) { fail("the ISO build failed (see the output above)"); }
+    println!("Done: dist\\Anarchia.iso (dd it to a USB stick, or copy it onto a Ventoy stick)");
 }
 
 /// Android: distnarchia.apk (phones: arm64; `--x86_64` adds the emulator's ABI). Needs the Android
@@ -159,7 +171,8 @@ fn main() {
         Some("models") => models(),
         Some("deb") => deb(true),
         Some("vm") => vm(),
+        Some("iso") => iso(),
         Some("apk") => apk(std::env::args().nth(2).as_deref() == Some("--x86_64")),
-        Some(x) => fail(&format!("unknown command {x}: use test | dist | debug | models | deb | vm | apk")),
+        Some(x) => fail(&format!("unknown command {x}: use test | dist | debug | models | deb | vm | iso | apk")),
     }
 }

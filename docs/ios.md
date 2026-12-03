@@ -1,8 +1,10 @@
 # iOS
 
-Status: **in progress.** The platform split, the iOS stubs/glue and the Codemagic scaffolding are in
-the tree; the first real compile happens on a Mac (Codemagic), since nothing here can be built or
-tested from Windows — iOS builds need Xcode on a Mac (Codemagic's Mac machines, see `codemagic.yaml`).
+Status: **builds green on Codemagic** (2026-12-03). The `ios-app` workflow compiles the Rust static
+library and the Objective-C glue, links, and produces a device `.ipa` plus an arm64 simulator
+`.app.zip`. Nothing here can be built from Windows — iOS builds need Xcode on a Mac (Codemagic's Mac
+machines, see `codemagic.yaml`). Not yet exercised on a real device/simulator beyond compiling; the
+`.ipa` is unsigned (sideload with AltStore/TrollStore/Sideloadly, or set `SIGN=1`).
 
 ## Done so far
 
@@ -38,6 +40,12 @@ tested from Windows — iOS builds need Xcode on a Mac (Codemagic's Mac machines
   `simctl`/Simulator testing). The `sysinfo` crate pulled in by arti didn't compile for iOS; a
   vendored copy under `third_party/sysinfo-0.38.4` gates the one offending method off (see the root
   `Cargo.toml` `[patch]`).
+- **Green build (2026-12-03).** Walls cleared to get `ios-app` passing: eframe uses the **wgpu**
+  (Metal) renderer on iOS (glow/glutin don't build there); a vendored `eframe-0.27.2` fixes its
+  iOS `run.rs`; `App::on_exit` is cfg-split (glow takes `Option<&glow::Context>`, wgpu takes
+  nothing); the Xcode deployment target is **15.0** (Xcode 27 drops 13/14); `AnarchiaGlue.m` got a
+  forward declaration and an ARC `__bridge` cast; and `build-ios.sh` pins `ARCHS=arm64` so xcodebuild
+  doesn't try to link an x86_64 slice the arm64 Rust lib can't satisfy.
 
 ## Still stubbed
 
@@ -48,13 +56,11 @@ tested from Windows — iOS builds need Xcode on a Mac (Codemagic's Mac machines
 
 ## Next (on a Mac, via Codemagic)
 
-1. Run the `ios-app` workflow; fix the first round of compile/link errors (the exact system
-   frameworks eframe/winit/glow/cpal need, and any eframe-iOS entry quirks). Adjust
-   `tools/ios/project.yml`'s `OTHER_LDFLAGS` from the linker output. The Objective-C glue is
-   first-cut native code and will need the same shake-out against a real build/device.
+1. Run the `.ipa`/simulator build on a real device/simulator and shake out the Objective-C glue
+   (first-cut native code) against actual runtime behaviour.
 2. Add background refresh, then screen share (ReplayKit).
 3. A signed device `.ipa`: add an Apple Developer account's certificate + provisioning profile to
-   Codemagic and build with `TARGET=aarch64-apple-ios` / `-sdk iphoneos`.
+   Codemagic and build with `SIGN=1` (exports via `tools/ios/ExportOptions.plist`).
 
 ## What carries over unchanged
 

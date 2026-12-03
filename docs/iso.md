@@ -1,0 +1,99 @@
+# Anarchia live OS (bootable USB)
+
+A whole little operating system that boots straight into Anarchia — no install, no desktop, no
+accounts to set up. It's a **live system**: it runs from the USB stick (or from RAM), shows a
+**WiFi picker** so you can get online for Tor, then launches Anarchia full screen.
+
+- Debian 13 (trixie), minimal, SquashFS live image.
+- Auto-logs in as the `anarchia` user and starts X11 with Anarchia as the only app (kiosk).
+- WiFi picker (NetworkManager + zenity) runs first; skipped if you're already online (e.g. wired).
+- Portable: nothing is installed to the computer's disk. With a **persistence** volume it saves your
+  Anarchia data (account, messages, settings) and remembered WiFi back to the stick.
+
+## Build it
+
+Needs WSL (or Linux) with the same toolchain the `.deb`/VM builds use. From the repo root on Windows:
+
+```powershell
+cargo xtask dist   # builds the .deb that the ISO installs (if you don't already have one)
+cargo xtask iso    # builds dist\Anarchia.iso
+```
+
+`cargo xtask iso` runs [`tools/iso/build-iso.sh`](../tools/iso/build-iso.sh) as root in WSL. It
+bootstraps the rootfs with `mmdebstrap`, installs the Anarchia `.deb` plus the kiosk/WiFi stack,
+packs it into a SquashFS, and wraps it in a hybrid BIOS+UEFI ISO with `grub-mkrescue`. First run
+installs a few host tools (`squashfs-tools xorriso grub-*-bin mtools`) automatically.
+
+Output: `dist/Anarchia.iso`.
+
+## Put it on a USB stick
+
+The ISO is **isohybrid**, so any of these work:
+
+- **Ventoy** (recommended, keeps the stick reusable): copy `Anarchia.iso` onto the Ventoy partition
+  and pick it from Ventoy's menu at boot. Use Ventoy's **Normal** boot mode.
+- **dd** (Linux/macOS): `sudo dd if=dist/Anarchia.iso of=/dev/sdX bs=4M status=progress && sync`
+  (replace `/dev/sdX` with the stick — this erases it).
+- **Rufus / balenaEtcher** (Windows): write the ISO in **DD / image mode**.
+
+Then boot the target PC from the USB stick (BIOS/UEFI both supported; disable Secure Boot, or the
+GRUB bootloader may be blocked — the image is not signed).
+
+## Saving data to the stick (persistence)
+
+By default the live OS runs read-only and forgets everything on shutdown. To **keep your account and
+messages on the stick**, give it a persistence volume. The ISO already boots with the `persistence`
+kernel option, so live-boot looks for a volume labelled `persistence` that contains a file
+`persistence.conf` whose contents are:
+
+```
+/ union
+```
+
+That one line persists the whole system overlay — your Anarchia data **and** saved WiFi networks.
+
+### With Ventoy
+Use Ventoy's **Persistence plugin**:
+1. Create a persistence image with Ventoy's tool (`CreatePersistentImg.sh` / VentoyPlugson), size as
+   you like (e.g. 4–16 GB), filesystem **ext4**, label **persistence**.
+2. List it for `Anarchia.iso` in `ventoy/ventoy.json` under the `persistence` plugin.
+3. Boot the ISO as normal — Ventoy supplies the persistence image automatically.
+
+### With a plain dd'd stick
+After writing the ISO, add a second partition on the stick and seed it:
+
+```bash
+# (the ISO used the first part of the stick; add a 2nd partition in the free space, then:)
+sudo mkfs.ext4 -L persistence /dev/sdX2
+sudo mount /dev/sdX2 /mnt
+echo "/ union" | sudo tee /mnt/persistence.conf
+sudo umount /mnt
+```
+
+Boot again and your changes now land on `/dev/sdX2` and survive reboots.
+
+## Boot menu
+
+- **Anarchia** — normal boot (hardware graphics).
+- **Anarchia (safe graphics)** — `nomodeset` + forced software OpenGL, for PCs where the normal
+  entry shows a black screen or Anarchia won't start. The kiosk also falls back to software GL on its
+  own if Anarchia keeps crashing immediately.
+
+## Troubleshooting
+
+- **Black screen / Anarchia won't open:** use the *safe graphics* menu entry.
+- **No WiFi networks listed:** some adapters need firmware the image may not carry; try wired, or a
+  USB WiFi adapter. The picker has a **Rescan** row.
+- **Logs:** switch to a text console with `Ctrl+Alt+F2`, log in as `anarchia` (no password), and read
+  `/tmp/anarchia.log`, `/tmp/startx.log`, `/tmp/wifi.err`.
+
+## How it fits together
+
+| Piece | File |
+|---|---|
+| Build script | [`tools/iso/build-iso.sh`](../tools/iso/build-iso.sh) |
+| WiFi picker | [`tools/iso/wifi-picker.sh`](../tools/iso/wifi-picker.sh) (installed as `/usr/local/bin/anarchia-wifi`) |
+| xtask command | `cargo xtask iso` → [`xtask/src/main.rs`](../xtask/src/main.rs) |
+
+The ISO reuses the same Anarchia `.deb` as the Linux desktop and VM builds, so it's always in step
+with the normal Linux app.

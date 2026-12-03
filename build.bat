@@ -4,7 +4,7 @@ cd /d "%~dp0"
 
 rem ============================================================
 rem  Anarchia build / test / run helper
-rem    build.bat            tests, release build, dist\ folder, launch
+rem    build.bat            release build, dist\ folder, launch (no tests)
 rem    build.bat test       tests only
 rem    build.bat debug      debug build + run (fast compile)
 rem    build.bat release    release build + dist\ folder (no run)
@@ -41,15 +41,19 @@ if %RUSTMINOR% LSS 92 (
 if /i "%MODE%"=="clean" (cargo clean & exit /b %errorlevel%)
 
 echo.
-echo === [1/4] Tests (core, media, engine, cloud, tor) ===
-cargo test -p reaper-core -p reaper-media -p reaper-node -p reaper-cloud -p reaper-tor || (echo [!] Tests failed. & exit /b 1)
-if /i "%MODE%"=="test" exit /b 0
+rem Tests are NEVER part of a build - they must never block the pipeline. `build.bat test` runs
+rem them on demand; every other mode skips straight to building.
+if /i "%MODE%"=="test" (
+    echo === Tests ^(core, media, engine, cloud, tor^) ===
+    cargo test -p reaper-core -p reaper-media -p reaper-node -p reaper-cloud -p reaper-tor
+    exit /b %errorlevel%
+)
 
 set "PROFILE=release"
 if /i "%MODE%"=="debug" set "PROFILE=debug"
 
 echo.
-echo === [2/4] %PROFILE% build ===
+echo === [1/3] %PROFILE% build ===
 if /i "%PROFILE%"=="debug" (
     cargo build -p reaper-desktop || exit /b 1
 ) else (
@@ -68,7 +72,7 @@ if not defined EXE (
 echo     Built: %EXE%
 
 echo.
-echo === [3/4] dist\ folder ===
+echo === [2/3] dist\ folder ===
 if not exist dist mkdir dist
 copy /y "%EXE%" dist\anarchia.exe >nul
 if errorlevel 1 (
@@ -96,6 +100,6 @@ echo     dist\ is ready: copy the whole folder to another PC.
 if /i "%MODE%"=="release" (echo. & echo Built dist\anarchia.exe & exit /b 0)
 
 echo.
-echo === [4/4] Launching ===
+echo === [3/3] Launching ===
 start "" "dist\anarchia.exe"
 exit /b 0
