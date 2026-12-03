@@ -18,7 +18,9 @@ reaper-tor = { path = "../../crates/reaper-tor" }
 reaper-cloud = { path = "../../crates/reaper-cloud" }
 reaper-media = { path = "../../crates/reaper-media" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
-eframe = { version = "0.27", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+# eframe is declared per-target below: the glow (OpenGL) renderer on desktop and Android, but the
+# wgpu (Metal) renderer on iOS — iOS can't use glow because glutin doesn't compile for it (on iOS its
+# GL `Surface` enum has no variants, so glutin's own match arms are non-exhaustive).
 image = { version = "0.25", default-features = false, features = ["gif", "png", "jpeg", "webp"] }
 cpal = "0.18"
 serde = { version = "1", features = ["derive"] }
@@ -40,6 +42,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["r
 # programs (game activity), the embedded browser, cameras. iOS, like Android, gets native twins
 # (or stubs for now), so it is excluded from these crates too.
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+eframe = { version = "0.27", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 xcap = "0.9"
 rfd = "0.18"
 arboard = { version = "3", default-features = false, features = ["image-data"] }
@@ -47,12 +50,14 @@ sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 wry = "0.58"
 nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
 
-# iOS: eframe/winit come from [dependencies] above (winit runs UIApplicationMain on iOS with no extra
-# feature). We add the same single TLS backend as Android, libc for the C strings handed to the
+# iOS: eframe is declared here with the wgpu (Metal) renderer (winit still runs UIApplicationMain on
+# iOS with no extra feature). We add the same single TLS backend as Android, libc for the C strings handed to the
 # Objective-C glue (tools/ios/AnarchiaGlue.m, which mirrors Android's Java bridge: it calls the
 # `anarchia_ios_*` lifecycle hooks and provides `anarchia_ios_notify`), and the Keychain-backed
 # keyring (apple-native covers iOS as well as macOS) so "remember my passphrase" works.
 [target.'cfg(target_os = "ios")'.dependencies]
+# wgpu (Metal) renderer — glutin/glow don't build for iOS. winit still runs UIApplicationMain.
+eframe = { version = "0.27", default-features = false, features = ["wgpu", "default_fonts"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 libc = "0.2"
 keyring = { version = "3", features = ["apple-native"] }

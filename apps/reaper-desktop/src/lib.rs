@@ -1184,6 +1184,26 @@ impl App {
         if self.pane_view != Some(self.view) { if self.pane_view.is_some() { self.pane = Pane::Chat; } self.pane_view = Some(self.view); }
         // Android's back button (and Esc): one screen back.
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.pane != Pane::Nav && self.modal == Modal::None { self.pane = if self.pane == Pane::Members { Pane::Chat } else { Pane::Nav }; }
+        // Side-swipes move between the phone panes, like Discord mobile: swipe right opens the nav
+        // (or goes back from members), swipe left opens the chat / the member list. Only a clear,
+        // mostly-horizontal drag of a decent length counts, so vertical scrolls and taps are ignored;
+        // never while a modal/overlay is up.
+        if self.modal == Modal::None {
+            let swipe: i8 = ctx.input(|i| {
+                if !i.pointer.any_released() { return 0; }
+                let (Some(o), Some(e)) = (i.pointer.press_origin(), i.pointer.latest_pos()) else { return 0 };
+                let d = e - o;
+                if d.x.abs() >= 70.0 && d.x.abs() >= d.y.abs() * 2.0 { if d.x > 0.0 { 1 } else { -1 } } else { 0 }
+            });
+            let server = matches!(self.view, View::Server(..));
+            match (self.pane, swipe) {
+                (Pane::Chat, 1) => self.pane = Pane::Nav,
+                (Pane::Chat, -1) if server => self.pane = Pane::Members,
+                (Pane::Nav, -1) => self.pane = Pane::Chat,
+                (Pane::Members, 1) => self.pane = Pane::Chat,
+                _ => {}
+            }
+        }
         match self.pane {
             Pane::Nav => {
                 egui::SidePanel::left("rail").exact_width(72.0).resizable(false).frame(egui::Frame::none().fill(RAIL)).show(ctx, |ui| self.rail(ui, node));
@@ -1798,7 +1818,8 @@ pub fn ios_main() {
     applog::install();
     let rt = Arc::new(tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build().expect("tokio runtime"));
     let _rt_guard = rt.enter();
-    let opts = eframe::NativeOptions::default();
+    // iOS renders through wgpu (Metal); glow/glutin don't build for iOS.
+    let opts = eframe::NativeOptions { renderer: eframe::Renderer::Wgpu, ..Default::default() };
     if let Err(e) = eframe::run_native("Anarchia", opts, Box::new(move |cc| Box::new(App::new(cc, rt)))) { let _ = append_log(&dir, &format!("eframe: {e}\n")); }
 }
 
