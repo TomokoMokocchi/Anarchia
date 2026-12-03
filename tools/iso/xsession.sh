@@ -19,11 +19,29 @@ native_mode() {
     o && $1 ~ /^[0-9]+x[0-9]+$/ { split($1,d,"x"); a=d[1]*d[2]; if(a>best){best=a; m=$1} }
     END{ print m }'
 }
+# Force a "WxH" mode onto $o with cvt when the driver doesn't list it (simpledrm/vesa fallback often
+# reports only 800x600). Prints the X mode name to use, or empty on failure.
+force_mode() {
+  o="$1"; want="$2"
+  w=${want%x*}; h=${want#*x}
+  [ -n "$w" ] && [ -n "$h" ] || return 1
+  line=$(cvt "$w" "$h" 2>/dev/null | grep -i Modeline) || return 1
+  name=$(printf '%s\n' "$line" | sed -n 's/.*Modeline *"\([^"]*\)".*/\1/p')
+  params=$(printf '%s\n' "$line" | sed -n 's/.*Modeline *"[^"]*" *//p')
+  [ -n "$name" ] && [ -n "$params" ] || return 1
+  xrandr --newmode "$name" $params 2>/dev/null || true
+  xrandr --addmode "$o" "$name" 2>/dev/null || true
+  printf '%s' "$name"
+}
 apply_res() {
   o=$(out); [ -n "$o" ] || return
   want=""; [ -f "$DISPLAY_CONF" ] && want=$(cat "$DISPLAY_CONF" 2>/dev/null)
-  if [ -n "$want" ] && xrandr 2>/dev/null | grep -qw "$want"; then
-    xrandr --output "$o" --mode "$want" 2>/dev/null && return
+  if [ -n "$want" ]; then
+    if xrandr 2>/dev/null | grep -qw "$want"; then
+      xrandr --output "$o" --mode "$want" 2>/dev/null && return
+    fi
+    name=$(force_mode "$o" "$want")
+    if [ -n "$name" ]; then xrandr --output "$o" --mode "$name" 2>/dev/null && return; fi
   fi
   m=$(native_mode)
   if [ -n "$m" ]; then xrandr --output "$o" --mode "$m" 2>/dev/null || xrandr --output "$o" --auto 2>/dev/null || true
@@ -31,6 +49,16 @@ apply_res() {
 }
 apply_res
 (while sleep 3; do apply_res >/dev/null 2>&1; done) &
+
+# Sound server: PipeWire + WirePlumber, so Anarchia AND the WebKit embeds share one output sink
+# (otherwise embeds are silent / the app hogs ALSA). WirePlumber auto-routes to the active output.
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+mkdir -p "$XDG_RUNTIME_DIR" 2>/dev/null || true
+chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
+pgrep -x pipewire >/dev/null || pipewire &
+sleep 1
+pgrep -x wireplumber >/dev/null || wireplumber &
+pgrep -f pipewire-pulse >/dev/null || /usr/bin/pipewire-pulse &
 
 # Kiosk WM: Anarchia stays full screen and keeps keyboard focus.
 matchbox-window-manager -use_titlebar no -use_cursor yes &

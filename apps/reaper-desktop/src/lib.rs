@@ -128,6 +128,8 @@ pub struct App {
     pub disp_modes: Vec<(String, bool)>, pub disp_saved: Option<String>, pub disp_loaded: bool,
     /// Live USB only: in-app WiFi (so connecting never depends on the pre-boot zenity dialog).
     pub wifi: LiveWifi,
+    /// Live USB only: cached system audio sinks for the output picker, and whether it's loaded.
+    pub audio_sinks: Vec<(String, String, bool)>, pub audio_loaded: bool,
     pub show_tor_log: bool, pub log_all: bool,
     pub incoming: Incoming,
     pub be: Option<Backend>,
@@ -241,7 +243,19 @@ fn display_output() -> Option<String> {
     String::from_utf8_lossy(&out.stdout).lines().find(|l| l.contains(" connected"))
         .and_then(|l| l.split_whitespace().next()).map(String::from)
 }
-/// Available modes ("WxH", is_current) for the connected output, largest first, de-duplicated.
+/// Standard modes we always offer, even when the driver reports only a low fallback (simpledrm /
+/// vesa / fbdev often expose just 800x600). Picking one the output doesn't list is force-added with
+/// `cvt` + `xrandr --newmode/--addmode`, which works on most virtual/modesetting drivers.
+const STD_MODES: &[(u32, u32)] = &[
+    (1920, 1080), (1680, 1050), (1600, 900), (1440, 900), (1366, 768),
+    (1280, 1024), (1280, 800), (1280, 720), (1024, 768), (800, 600),
+];
+fn mode_area(m: &str) -> u64 {
+    let mut it = m.split('x');
+    it.next().unwrap_or("0").parse::<u64>().unwrap_or(0) * it.next().unwrap_or("0").parse::<u64>().unwrap_or(0)
+}
+/// Available modes ("WxH", is_current) for the connected output, largest first, de-duplicated. Always
+/// includes the standard list so the user isn't stuck at whatever low mode the driver happened to report.
 pub fn display_modes() -> Vec<(String, bool)> {
     let Some(out) = std::process::Command::new("xrandr").output().ok() else { return vec![] };
     let s = String::from_utf8_lossy(&out.stdout);
@@ -253,26 +267,63 @@ pub fn display_modes() -> Vec<(String, bool)> {
         if !in_out { continue; }
         let t = l.trim();
         if let Some(mode) = t.split_whitespace().next() {
-            if mode.contains('x') && mode.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            // Reported modes may be "1920x1080" or cvt-added "1920x1080_60.00" — normalise to WxH.
+            let base = mode.split('_').next().unwrap_or(mode);
+            if base.contains('x') && base.chars().next().is_some_and(|c| c.is_ascii_digit())
+                && base.split('x').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
                 let cur = t.contains('*');
-                if let Some(e) = v.iter_mut().find(|(m, _)| m == mode) { e.1 |= cur; } else { v.push((mode.to_string(), cur)); }
+                if let Some(e) = v.iter_mut().find(|(m, _)| m == base) { e.1 |= cur; } else { v.push((base.to_string(), cur)); }
             }
         }
     }
-    let area = |m: &str| { let mut it = m.split('x'); (it.next().unwrap_or("0").parse::<u64>().unwrap_or(0)) * (it.next().unwrap_or("0").parse::<u64>().unwrap_or(0)) };
-    v.sort_by(|a, b| area(&b.0).cmp(&area(&a.0)));
+    for (w, h) in STD_MODES {
+        let m = format!("{w}x{h}");
+        if !v.iter().any(|(e, _)| e == &m) { v.push((m, false)); }
+    }
+    v.sort_by(|a, b| mode_area(&b.0).cmp(&mode_area(&a.0)));
+    v.dedup_by(|a, b| a.0 == b.0);
     v
 }
 /// The resolution the user pinned in Settings, if any (else native/automatic).
 pub fn display_saved() -> Option<String> {
     display_conf_path().and_then(|p| std::fs::read_to_string(p).ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
+/// Make sure "WxH" `mode` exists on output `o`, force-adding it with `cvt` + `xrandr --newmode/
+/// --addmode` when the driver doesn't list it. Returns the X mode name to pass to `--mode`.
+fn ensure_mode(o: &str, mode: &str) -> String {
+    // Already present on this output? (match WxH or the cvt form WxH_rate).
+    if let Ok(out) = std::process::Command::new("xrandr").output() {
+        let s = String::from_utf8_lossy(&out.stdout);
+        if let Some(line) = s.lines().find(|l| {
+            let t = l.trim();
+            t.starts_with(mode) && t[mode.len()..].chars().next().map(|c| c == ' ' || c == '_').unwrap_or(true)
+        }) {
+            if let Some(name) = line.trim().split_whitespace().next() { return name.to_string(); }
+        }
+    }
+    let mut it = mode.split('x');
+    let (w, h) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+    if w.is_empty() || h.is_empty() { return mode.to_string(); }
+    let Ok(cvt) = std::process::Command::new("cvt").args([w, h]).output() else { return mode.to_string() };
+    let s = String::from_utf8_lossy(&cvt.stdout);
+    let Some(ml) = s.lines().find(|l| l.trim_start().starts_with("Modeline")) else { return mode.to_string() };
+    let rest = ml.trim().strip_prefix("Modeline").unwrap_or("").trim(); // `"NAME"  pclk  h... v... flags`
+    let name = rest.split('"').nth(1).unwrap_or("").to_string();
+    let params: Vec<String> = rest.rsplit('"').next().unwrap_or("").split_whitespace().map(String::from).collect();
+    if name.is_empty() || params.is_empty() { return mode.to_string(); }
+    let mut nm = vec!["--newmode".to_string(), name.clone()];
+    nm.extend(params);
+    let _ = std::process::Command::new("xrandr").args(&nm).status(); // harmless if it already exists
+    let _ = std::process::Command::new("xrandr").args(["--addmode", o, &name]).status();
+    name
+}
 /// Apply a mode now and remember it (None = native/automatic, which clears the pin).
 pub fn set_display_mode(mode: Option<&str>) {
     let Some(o) = display_output() else { return };
     match mode {
         Some(m) => {
-            let _ = std::process::Command::new("xrandr").args(["--output", &o, "--mode", m]).status();
+            let xname = ensure_mode(&o, m);
+            let _ = std::process::Command::new("xrandr").args(["--output", &o, "--mode", &xname]).status();
             if let Some(c) = display_conf_path() { let _ = std::fs::write(c, m); }
         }
         None => {
@@ -306,6 +357,43 @@ fn nmcli_fields(line: &str) -> Vec<String> {
 fn wifi_online() -> bool {
     std::process::Command::new("nmcli").args(["-t", "-f", "STATE", "general"]).output().ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).contains("connected")).unwrap_or(false)
+}
+
+/// Live USB system audio outputs (PipeWire/Pulse sinks) via pactl: (sink name, friendly label,
+/// is_default). This is the SYSTEM output every app uses — including the WebKit video/embed sound —
+/// not just Anarchia's own cpal device. Empty off Linux / when pactl isn't there.
+pub fn audio_sinks() -> Vec<(String, String, bool)> {
+    let default = std::process::Command::new("pactl").arg("get-default-sink").output().ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    // Friendly descriptions: parse `pactl list sinks` for Name:/Description: pairs.
+    let mut desc: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    if let Ok(o) = std::process::Command::new("pactl").args(["list", "sinks"]).output() {
+        let s = String::from_utf8_lossy(&o.stdout);
+        let mut name = String::new();
+        for l in s.lines() {
+            let t = l.trim();
+            if let Some(n) = t.strip_prefix("Name: ") { name = n.to_string(); }
+            else if let Some(d) = t.strip_prefix("Description: ") { if !name.is_empty() { desc.insert(name.clone(), d.to_string()); } }
+        }
+    }
+    let Ok(o) = std::process::Command::new("pactl").args(["list", "short", "sinks"]).output() else { return vec![] };
+    String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| {
+        let name = l.split('\t').nth(1)?.to_string();
+        let label = desc.get(&name).cloned().unwrap_or_else(|| name.clone());
+        let is_def = name == default;
+        Some((name, label, is_def))
+    }).collect()
+}
+/// Set the system default output and move any playing streams onto it (so embeds follow immediately).
+pub fn set_audio_sink(name: &str) {
+    let _ = std::process::Command::new("pactl").args(["set-default-sink", name]).status();
+    if let Ok(o) = std::process::Command::new("pactl").args(["list", "short", "sink-inputs"]).output() {
+        for l in String::from_utf8_lossy(&o.stdout).lines() {
+            if let Some(id) = l.split('\t').next().filter(|s| !s.is_empty()) {
+                let _ = std::process::Command::new("pactl").args(["move-sink-input", id, name]).status();
+            }
+        }
+    }
 }
 
 /// Turn an identity label the user typed into a safe folder name, unique within `base/identities`.
@@ -413,6 +501,7 @@ impl App {
             u_name: String::new(), u_pass: String::new(), u_pass2: String::new(), u_err: String::new(), u_sync: String::new(), u_auto_backup: true,
             live_base: if live { Some(dir) } else { None }, id_name: String::new(),
             disp_modes: vec![], disp_saved: None, disp_loaded: false, wifi: LiveWifi::default(),
+            audio_sinks: vec![], audio_loaded: false,
             show_tor_log: false, log_all: false, incoming: Incoming::default(), be: None,
             view: View::Friends, tab: Tab::Online, search: String::new(), input: String::new(),
             contacts: vec![], servers: vec![], chat: vec![], dirty: true, last_refresh: Instant::now(),

@@ -280,6 +280,27 @@ impl App {
         ui.add(egui::Slider::new(&mut v.input_gain, 0.0..=4.0).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)).text(tr("Input volume (boosts your mic before it's sent)")));
         ui.add(egui::Slider::new(&mut v.output_gain, 0.0..=4.0).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)).text(tr("Output volume (everything you hear)")));
         ui.add(egui::Slider::new(&mut v.noise_gate, 0.0..=0.2).custom_formatter(|x, _| format!("{:.1}%", x * 100.0)).text(tr("Input sensitivity (quieter than this isn't sent)")));
+        // Live USB only: the app and the WebKit embeds share ONE PipeWire output. Picking the system
+        // output here routes everything (app audio AND embeds/videos) to that device, not just the app.
+        if crate::is_live() {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(tr("SYSTEM AUDIO OUTPUT (affects embeds & videos)")).small().strong().color(MUTED));
+            if !self.audio_loaded { self.audio_sinks = crate::audio_sinks(); self.audio_loaded = true; }
+            let cur = self.audio_sinks.iter().find(|(_, _, d)| *d).map(|(_, l, _)| l.clone())
+                .unwrap_or_else(|| tr("Default").into());
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_source("sys-sink").width(360.0).selected_text(cur).show_ui(ui, |ui| {
+                    let sinks = self.audio_sinks.clone();
+                    for (name, label, _is_def) in sinks {
+                        if ui.selectable_label(false, label).clicked() {
+                            crate::set_audio_sink(&name);
+                            self.audio_sinks = crate::audio_sinks();
+                        }
+                    }
+                });
+                if ui.button(tr("Rescan")).clicked() { self.audio_sinks = crate::audio_sinks(); self.audio_loaded = true; }
+            });
+        }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             if self.mic_test.is_none() {
