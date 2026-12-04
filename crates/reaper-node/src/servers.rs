@@ -338,6 +338,19 @@ impl Node {
         let name = name.trim().trim_start_matches('#').trim().to_string();
         if name.is_empty() || name.chars().count() > 48 { return Err(NodeError::other("channel names are 1-48 characters")); }
         let me = self.my_id();
+        // Anarchy: only the person who made a channel can rename it (a signed "rename channel" post;
+        // the channel keeps its id, only the displayed name changes). edit_layout would reject anarchy.
+        if server::anarchy_limit(&id).is_some() {
+            let made = { let st = self.inner.st(); st.servers.iter().find(|s| s.file.id() == id).and_then(|s| s.file.anarchy_channel_creator(&ch)) };
+            match made {
+                Some((by, _)) if by == me => {
+                    let mid = self.post(id, server::anarchy_channels_channel(&id), &server::anarchy_channel_rename_body(ch, &name))?;
+                    self.inner.clone().anarchy_channel_notice(id, mid);
+                    return Ok(());
+                }
+                _ => return Err(NodeError::other("only the person who made a channel can rename it")),
+            }
+        }
         let in_meta = { let st = self.inner.st(); st.servers.iter().find(|s| s.file.id() == id).map_or(false, |s| s.file.meta.channels.iter().any(|c| c.id == ch) && s.file.meta.owner == me) };
         if in_meta { let n = name.clone(); return self.edit_server(id, |m| if let Some(c) = m.channels.iter_mut().find(|c| c.id == ch) { c.name = n; }); }
         self.edit_layout(id, |l| if let Some(c) = l.channels.iter_mut().find(|c| c.id == ch) { c.name = name; })

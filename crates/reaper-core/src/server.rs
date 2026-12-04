@@ -394,6 +394,7 @@ pub fn anarchy_channel_id(msg: &[u8; 16]) -> ChannelId {
 const ANARCHY_CHANNEL_TAG: &str = "\u{1}channel\u{1}";
 const ANARCHY_CATEGORY_TAG: &str = "\u{1}category\u{1}";
 const ANARCHY_RENAME_TAG: &str = "\u{1}rename\u{1}";
+const ANARCHY_CHRENAME_TAG: &str = "\u{1}chrename\u{1}";
 fn hex8(b: &[u8; 8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
 fn unhex8(s: &str) -> Option<[u8; 8]> {
     if s.len() != 16 { return None; }
@@ -416,6 +417,13 @@ pub fn anarchy_channel_def(body: &str) -> Option<(Option<[u8; 8]>, &str)> {
 }
 /// The channel name in a "new channel" post.
 pub fn anarchy_channel_name(body: &str) -> Option<&str> { anarchy_channel_def(body).map(|x| x.1) }
+/// The body of a "rename channel" post (only its creator's count, newest wins). The channel keeps its
+/// id (which comes from the original "new channel" post), so only the displayed name changes.
+pub fn anarchy_channel_rename_body(ch: ChannelId, name: &str) -> String { format!("{ANARCHY_CHRENAME_TAG}{}\u{1}{}", hex8(&ch), clean_name(name)) }
+pub fn anarchy_channel_rename_def(body: &str) -> Option<(ChannelId, &str)> {
+    let (c, n) = body.strip_prefix(ANARCHY_CHRENAME_TAG)?.split_once('\u{1}')?;
+    Some((unhex8(c)?, ok_name(n)?))
+}
 /// The body of a "new category" post.
 pub fn anarchy_category_body(name: &str) -> String { format!("{ANARCHY_CATEGORY_TAG}{}", clean_name(name)) }
 pub fn anarchy_category_name(body: &str) -> Option<&str> { body.strip_prefix(ANARCHY_CATEGORY_TAG).and_then(ok_name) }
@@ -813,10 +821,17 @@ impl ServerFile {
             let sys = anarchy_channels_channel(&self.id());
             let mut defs: Vec<&ServerMsg> = self.messages.iter().filter(|m| m.channel == sys).collect();
             defs.sort_by(|a, b| a.sent_at.cmp(&b.sent_at).then(a.id.cmp(&b.id)));
-            for m in defs {
+            let mut creator: std::collections::HashMap<ChannelId, PublicId> = std::collections::HashMap::new();
+            for m in &defs {
                 if v.len() >= ANARCHY_MAX_CHANNELS { break; }
                 let id = anarchy_channel_id(&m.id);
-                if let Some((_, n)) = anarchy_channel_def(&m.body) { if !v.iter().any(|c| c.id == id) { v.push(Channel { id, name: n.to_string() }); } }
+                if let Some((_, n)) = anarchy_channel_def(&m.body) { if !v.iter().any(|c| c.id == id) { v.push(Channel { id, name: n.to_string() }); creator.insert(id, m.author); } }
+            }
+            // A channel's own creator can rename it (newest rename wins); nobody else's rename counts.
+            for m in &defs {
+                if let Some((ch, n)) = anarchy_channel_rename_def(&m.body) {
+                    if creator.get(&ch) == Some(&m.author) { if let Some(c) = v.iter_mut().find(|c| c.id == ch) { c.name = n.to_string(); } }
+                }
             }
             return v;
         }

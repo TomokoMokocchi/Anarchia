@@ -262,9 +262,7 @@ impl App {
                         // (Anarchy: nobody manages anything, the creator neither.)
                         let manage = s.anarchy.is_none() && (owner || s.my_perms & (reaper_core::server::perm::MANAGE_CHANNELS | reaper_core::server::perm::MANAGE_ROLES | reaper_core::server::perm::BAN) != 0);
                         if manage && ui.button(format!("⚙ {}", tr("Server settings"))).clicked() { self.modal = Modal::ServerSettings(sid); self.srv_tab = if owner { 0 } else { 1 }; self.srv_name = s.name.clone(); self.srv_icon = s.icon.clone(); self.srv_msg.clear(); ui.close_menu(); }
-                        if s.anarchy.is_some() {
-                            if ui.button(format!("➕ {}", tr("Create channel"))).clicked() { self.new_channel.clear(); self.modal = Modal::NewChannel(sid, None); ui.close_menu(); }
-                        } else if s.my_perms & reaper_core::server::perm::MANAGE_CHANNELS != 0 {
+                        if s.anarchy.is_some() || s.my_perms & reaper_core::server::perm::MANAGE_CHANNELS != 0 {
                             if ui.button(format!("➕ {}", tr("Create channel"))).clicked() { self.new_channel.clear(); self.modal = Modal::NewChannel(sid, None); ui.close_menu(); }
                             if ui.button(format!("📁 {}", tr("Create category"))).clicked() { self.cat_name.clear(); self.modal = Modal::NewCategory(sid); ui.close_menu(); }
                         }

@@ -6,7 +6,7 @@ use crate::widgets;
 use crate::{App, Modal, View};
 use eframe::egui::{self, Color32, Sense, Vec2};
 use reaper_core::identity::PublicId;
-use reaper_core::server::{perm, Category, Channel, ChannelId, Layout, Role, RoleId, ServerAtt, ServerId};
+use reaper_core::server::{perm, Channel, ChannelId, Layout, Role, RoleId, ServerAtt, ServerId};
 use reaper_node::{Node, ServerView};
 
 fn rand8() -> [u8; 8] { let mut b = [0u8; 8]; for x in b.iter_mut() { *x = rand_byte(); } b }
@@ -40,7 +40,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(tr("CHANNELS")).small().strong().color(MUTED));
             if can_add { ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if can && ui.small_button("📁+").on_hover_text(tr("Create category")).clicked() { self.cat_name.clear(); self.modal = Modal::NewCategory(sid); }
+                if (can || s.anarchy.is_some()) && ui.small_button("📁+").on_hover_text(tr("Create category")).clicked() { self.cat_name.clear(); self.modal = Modal::NewCategory(sid); }
                 if ui.small_button("+").on_hover_text(tr("Create channel")).clicked() { self.new_channel.clear(); self.modal = Modal::NewChannel(sid, None); }
             }); }
         });
@@ -51,25 +51,31 @@ impl App {
             let r = ui.horizontal(|ui| {
                 let h = ui.add(egui::Label::new(egui::RichText::new(format!("{} {}", cat.name, if collapsed { "›" } else { "⌄" })).small().strong().color(MUTED)).sense(Sense::click()));
                 if h.clicked() { if collapsed { self.collapsed_cats.remove(&cat.id); } else { self.collapsed_cats.insert(cat.id); } }
-                if can { ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if can || s.anarchy.is_some() { ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("+").on_hover_text(trf("Create channel in {category}", &[("category", &cat.name)])).clicked() { self.new_channel.clear(); self.modal = Modal::NewChannel(sid, Some(cat.id)); }
                 }); }
                 h
             }).inner;
-            if can {
+            // Host: full category management. Anarchy: the person who MADE the category may rename it
+            // (categories are never deleted or reordered there).
+            let cat_mine = s.anarchy.is_some() && node.category_creator(sid, cat.id) == Some(node.my_id());
+            if can || cat_mine {
                 let cid = cat.id;
+                let host = can;
                 r.context_menu(|ui| {
                     ui.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(&mut self.cat_name).hint_text(&cat.name).desired_width(140.0));
                         if ui.button(tr("Rename")).clicked() && !self.cat_name.trim().is_empty() {
                             let n = self.cat_name.trim().to_string();
-                            if let Err(e) = node.edit_layout(sid, |l| if let Some(c) = l.categories.iter_mut().find(|c| c.id == cid) { c.name = n; }) { self.toast(e.to_string()); }
+                            if let Err(e) = node.rename_category(sid, cid, &n) { self.toast(e.to_string()); }
                             self.cat_name.clear(); ui.close_menu();
                         }
                     });
-                    if ui.button(tr("Move up")).clicked() { let _ = node.edit_layout(sid, |l| if let Some(i) = l.categories.iter().position(|c| c.id == cid) { if i > 0 { l.categories.swap(i, i - 1); } }); ui.close_menu(); }
-                    if ui.button(tr("Move down")).clicked() { let _ = node.edit_layout(sid, |l| if let Some(i) = l.categories.iter().position(|c| c.id == cid) { if i + 1 < l.categories.len() { l.categories.swap(i, i + 1); } }); ui.close_menu(); }
-                    if ui.button(egui::RichText::new(tr("Delete category (keeps its channels)")).color(DND)).clicked() { if let Err(e) = node.edit_layout(sid, |l| l.categories.retain(|c| c.id != cid)) { self.toast(e.to_string()); } ui.close_menu(); }
+                    if host {
+                        if ui.button(tr("Move up")).clicked() { let _ = node.edit_layout(sid, |l| if let Some(i) = l.categories.iter().position(|c| c.id == cid) { if i > 0 { l.categories.swap(i, i - 1); } }); ui.close_menu(); }
+                        if ui.button(tr("Move down")).clicked() { let _ = node.edit_layout(sid, |l| if let Some(i) = l.categories.iter().position(|c| c.id == cid) { if i + 1 < l.categories.len() { l.categories.swap(i, i + 1); } }); ui.close_menu(); }
+                        if ui.button(egui::RichText::new(tr("Delete category (keeps its channels)")).color(DND)).clicked() { if let Err(e) = node.edit_layout(sid, |l| l.categories.retain(|c| c.id != cid)) { self.toast(e.to_string()); } ui.close_menu(); }
+                    }
                 });
             }
             if collapsed { continue; }
@@ -140,7 +146,11 @@ impl App {
                 ui.close_menu();
             }
         };
-        if s.my_perms & perm::MANAGE_CHANNELS == 0 { resp.context_menu(|ui| pin_item(ui)); return; }
+        // Host servers gate every management action behind "Manage channels". Anarchy has no perms:
+        // instead, the person who MADE a channel may rename or delete it (and nobody else).
+        let can = s.my_perms & perm::MANAGE_CHANNELS != 0;
+        let mine = s.anarchy.is_some() && node.channel_creator(sid, cid) == Some(node.my_id());
+        if !can && !mine { resp.context_menu(|ui| pin_item(ui)); return; }
         resp.context_menu(|ui| {
             pin_item(ui);
             ui.separator();
@@ -152,6 +162,7 @@ impl App {
                     self.cat_name.clear(); ui.close_menu();
                 }
             });
+            if can {
             ui.menu_button(tr("Move to category"), |ui| {
                 if ui.button(tr("(no category)")).clicked() { let _ = node.edit_layout(sid, |l| for c in l.categories.iter_mut() { c.channels.retain(|x| *x != cid); }); ui.close_menu(); }
                 for cat in &s.layout.categories {
@@ -206,6 +217,7 @@ impl App {
                 if pos > 0 && ui.button(format!("⬆ {}", tr("Move up"))).clicked() { do_swap(pos - 1, self); ui.close_menu(); }
                 if pos + 1 < ord.len() && ui.button(format!("⬇ {}", tr("Move down"))).clicked() { do_swap(pos + 1, self); ui.close_menu(); }
             }
+            } // end host-only (Move to category / Who can post / reorder)
             if s.channels.len() > 1 && ui.button(egui::RichText::new(tr("Delete channel (and its messages)")).color(DND)).clicked() {
                 if let Err(e) = node.delete_channel(sid, cid) { self.toast(e.to_string()); }
                 ui.close_menu();
@@ -239,8 +251,8 @@ impl App {
             ui.add(egui::TextEdit::singleline(&mut self.cat_name).hint_text(tr("Main channels")).desired_width(260.0));
             if ui.add_enabled(!self.cat_name.trim().is_empty(), egui::Button::new(egui::RichText::new(tr("Create category")).color(Color32::WHITE)).fill(accent())).clicked() {
                 let name: String = self.cat_name.trim().chars().take(48).collect();
-                match node.edit_layout(sid, |l| l.categories.push(Category { id: rand8(), name, channels: vec![] })) {
-                    Ok(()) => { self.cat_name.clear(); self.modal = Modal::None; }
+                match node.create_category(sid, &name) {
+                    Ok(_) => { self.cat_name.clear(); self.modal = Modal::None; }
                     Err(e) => self.toast(e.to_string()),
                 }
             }

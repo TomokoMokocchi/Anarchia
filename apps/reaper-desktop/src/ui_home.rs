@@ -135,7 +135,7 @@ impl App {
                         if manage && ui.button(format!("⚙ {}", tr("Server settings"))).clicked() { self.modal = Modal::ServerSettings(sid); self.srv_tab = if owner { 0 } else { 1 }; self.srv_name = s.name.clone(); self.srv_icon = s.icon.clone(); self.srv_msg.clear(); ui.close_menu(); }
                         if s.my_perms & reaper_core::server::perm::MANAGE_CHANNELS != 0 || s.anarchy.is_some() {
                             if ui.button(format!("➕ {}", tr("Create channel"))).clicked() { self.new_channel.clear(); self.modal = Modal::NewChannel(sid, None); ui.close_menu(); }
-                            if s.anarchy.is_none() && ui.button(format!("📁 {}", tr("Create category"))).clicked() { self.cat_name.clear(); self.modal = Modal::NewCategory(sid); ui.close_menu(); }
+                            if ui.button(format!("📁 {}", tr("Create category"))).clicked() { self.cat_name.clear(); self.modal = Modal::NewCategory(sid); ui.close_menu(); }
                         }
                         // Reorder the rail (also draggable). Keyboard/menu fallback for the drag.
                         if let Some(p) = ids_now.iter().position(|x| x == &sid) {
