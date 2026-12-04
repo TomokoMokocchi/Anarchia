@@ -1415,6 +1415,9 @@ impl App {
         let needs_space = self.browser_panel != BrowserPanel::None
             || self.modal != Modal::None || self.pop.is_some() || self.show_settings || self.fullscreen.is_some()
             || self.confirm_delete.is_some() || self.safety_for.is_some() || self.backup_confirm.is_some() || self.show_tor_log;
+        // If the user clicked the page itself, drop the address bar's focus so we stop pulling keyboard
+        // focus off the page every frame (clicking off the URL bar releases it, like a real browser).
+        if let Some(b) = self.browser_active() { if b.take_focus_request() { ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("browser-addr"))); } }
         // The view also grabs OS keyboard focus; while the address bar is focused, take focus back each
         // frame WITHOUT hiding the page, so typing / Ctrl+A go to the bar and the page stays visible.
         let addr_focused = ctx.memory(|m| m.has_focus(egui::Id::new("browser-addr")));

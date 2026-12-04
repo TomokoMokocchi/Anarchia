@@ -175,6 +175,7 @@ mod phone {
         pub fn take_new_tabs(&self) -> Vec<String> { Vec::new() }
         pub fn is_loading(&self) -> bool { false }
         pub fn title(&self) -> Option<String> { None }
+        pub fn take_focus_request(&self) -> bool { false }
         pub fn take_downloads(&self) -> Vec<(String, String)> { Vec::new() }
         pub fn release_focus(&self) {}
         pub fn place(&mut self, _rect: egui::Rect, _ppp: f32) {}
@@ -204,6 +205,9 @@ mod desktop {
         loading: Arc<Mutex<bool>>,
         /// The page's <title> (reported from the page), used for the tab label instead of the bare host.
         title: Arc<Mutex<Option<String>>>,
+        /// Set true when the page reports a click/focus of its own, so the app can drop the address
+        /// bar's keyboard focus (otherwise we'd keep yanking focus off the page every frame).
+        wants_focus: Arc<Mutex<bool>>,
         /// Visible (on-screen or parked off-screen) vs. hidden.
         shown: bool,
     }
@@ -223,6 +227,7 @@ mod desktop {
             let got_downloads: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
             let loading: Arc<Mutex<bool>> = Arc::new(Mutex::new(true));
             let title: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let wants_focus: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
             let dl = downloads_dir(data_dir);
 
             // Cookies persist (when enabled) so a sign-in sticks; its own dir, away from the app's.
@@ -230,7 +235,7 @@ mod desktop {
             let (cur_nav, ctx_nav, load_nav) = (current.clone(), ctx.clone(), loading.clone());
             let (tabs_new, ctx_new) = (new_tabs.clone(), ctx.clone());
             let (got_dl, ctx_dl) = (got_downloads.clone(), ctx.clone());
-            let (load_ipc, title_ipc, ctx_ipc) = (loading.clone(), title.clone(), ctx.clone());
+            let (load_ipc, title_ipc, focus_ipc, ctx_ipc) = (loading.clone(), title.clone(), wants_focus.clone(), ctx.clone());
 
             let mut builder = wry::WebViewBuilder::new_with_web_context(&mut web_ctx)
                 .with_url(start_url)
@@ -238,10 +243,11 @@ mod desktop {
                 .with_visible(false)
                 // Report load-finished (stops the loading animation) and the page <title> (tab label),
                 // watching for later title changes too (single-page apps swap the title without a reload).
-                .with_initialization_script("(function(){function t(){try{window.ipc.postMessage('title:'+(document.title||''))}catch(e){}}window.addEventListener('load',function(){try{window.ipc.postMessage('loaded')}catch(e){}});t();try{var h=document.querySelector('head')||document.documentElement;new MutationObserver(t).observe(h,{subtree:true,childList:true,characterData:true});}catch(e){}})();")
+                .with_initialization_script("(function(){function t(){try{window.ipc.postMessage('title:'+(document.title||''))}catch(e){}}function f(){try{window.ipc.postMessage('focus')}catch(e){}}window.addEventListener('load',function(){try{window.ipc.postMessage('loaded')}catch(e){}t();});document.addEventListener('DOMContentLoaded',t);document.addEventListener('mousedown',f,true);window.addEventListener('focus',f,true);t();try{var h=document.querySelector('head')||document.documentElement;new MutationObserver(t).observe(h,{subtree:true,childList:true,characterData:true});}catch(e){}})();")
                 .with_ipc_handler(move |req| {
                     let body = req.body();
                     if body == "loaded" { *load_ipc.lock().unwrap() = false; ctx_ipc.request_repaint(); }
+                    else if body == "focus" { *focus_ipc.lock().unwrap() = true; ctx_ipc.request_repaint(); }
                     else if let Some(t) = body.strip_prefix("title:") {
                         let t = t.trim();
                         *title_ipc.lock().unwrap() = (!t.is_empty()).then(|| t.chars().take(200).collect());
@@ -284,7 +290,7 @@ mod desktop {
                 }));
             }
             let view = builder.build_as_child(window).map_err(|e| format!("couldn't open the browser: {e}"))?;
-            let b = MediaBrowser { view, _ctx: web_ctx, current, new_tabs, got_downloads, loading, title, shown: false };
+            let b = MediaBrowser { view, _ctx: web_ctx, current, new_tabs, got_downloads, loading, title, wants_focus, shown: false };
             b.set_cookies(cookies);
             b.set_js(js);
             Ok(b)
@@ -300,6 +306,9 @@ mod desktop {
         pub fn is_loading(&self) -> bool { *self.loading.lock().unwrap() }
         /// The page's <title>, if it has reported one (used for the tab label).
         pub fn title(&self) -> Option<String> { self.title.lock().unwrap().clone() }
+        /// Whether the page reported a click/focus of its own since last asked (true once, then clears).
+        /// The app uses this to drop the address bar's keyboard focus when the user clicks the page.
+        pub fn take_focus_request(&self) -> bool { std::mem::replace(&mut *self.wants_focus.lock().unwrap(), false) }
         /// Drain files this view downloaded (name, saved path), so the app can log them.
         pub fn take_downloads(&self) -> Vec<(String, String)> { std::mem::take(&mut *self.got_downloads.lock().unwrap()) }
         pub fn back(&self) { let _ = self.view.evaluate_script("history.back()"); }
