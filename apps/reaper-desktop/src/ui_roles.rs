@@ -10,6 +10,12 @@ use reaper_core::server::{perm, Category, Channel, ChannelId, Layout, Role, Role
 use reaper_node::{Node, ServerView};
 
 fn rand8() -> [u8; 8] { let mut b = [0u8; 8]; for x in b.iter_mut() { *x = rand_byte(); } b }
+
+/// Is this a still/animated image we can queue in the composer tray?
+pub(crate) fn is_image_file(p: &std::path::Path) -> bool {
+    matches!(p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"))
+}
 fn rand_byte() -> u8 { (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0) as u64).wrapping_mul(0x9E3779B97F4A7C15).rotate_left(rand_ctr()) as u8 }
 fn rand_ctr() -> u32 { use std::sync::atomic::{AtomicU32, Ordering}; static C: AtomicU32 = AtomicU32::new(7); C.fetch_add(13, Ordering::Relaxed) % 64 }
 
@@ -324,10 +330,17 @@ impl App {
 
     // ---------------- files in servers ----------------
     pub fn pick_server_file(&mut self, _node: &Node, sid: ServerId, ch: ChannelId) {
-        if let Some(p) = crate::platform::FileDialog::new().set_title(tr("Attach a file")).pick_file() {
-            self.srv_file = Some((sid, ch, p));
-            self.srv_file_cloud = true;
-            self.modal = Modal::PostFile;
+        let Some(files) = crate::platform::FileDialog::new().set_title(tr("Attach files")).pick_files() else { return };
+        for p in files {
+            // Images/GIFs queue in the composer tray (send up to 5 together with a message); any other
+            // file keeps the single-file dialog.
+            if is_image_file(&p) && self.srv_tray.len() < reaper_core::server::SERVER_CLOUD_ATTS {
+                self.srv_tray.push(p);
+            } else {
+                self.srv_file = Some((sid, ch, p));
+                self.srv_file_cloud = true;
+                self.modal = Modal::PostFile;
+            }
         }
     }
     pub fn post_file_modal(&mut self, ctx: &egui::Context, node: &Node) {
@@ -359,7 +372,11 @@ impl App {
                 let cloud = can_cloud && self.srv_file_cloud;
                 let (n, flash, caption) = (node.clone(), self.flash.clone(), std::mem::take(&mut self.srv_caption));
                 let p = path.clone();
-                self.rt.spawn(async move { if let Err(e) = n.post_server_file(sid, ch, &p, &caption, cloud).await { *flash.lock().unwrap() = format!("{}: {e}", p.display()); } });
+                self.rt.spawn(async move { match n.post_server_file(sid, ch, &p, &caption, cloud).await {
+                    Err(e) => *flash.lock().unwrap() = format!("{}: {e}", p.display()),
+                    Ok(true) => *flash.lock().unwrap() = tr("Couldn't reach your cloud — sent over Tor instead").to_string(),
+                    Ok(false) => {}
+                } });
                 self.srv_file = None; self.modal = Modal::None;
             }
         });
@@ -391,11 +408,18 @@ impl App {
         // Posted straight into the poster's cloud (the host's "store in cloud" choice, up to 5
         // images/GIFs): everyone, the poster included, fetches it from there even while they're offline.
         let in_cloud = a.cloud.is_some();
-        let from_bulletin = !in_cloud && author != node.my_id() && self.server(sid).map_or(false, |s| s.is_community && s.owner == author) && image && a.size <= reaper_core::server::BULLETIN_IMAGE_MAX;
-        if path.is_none() && in_cloud && image && a.size <= 8 * 1024 * 1024 && !node.is_downloading(&a.id) && self.auto_fetched.insert(a.id) { node.download_server_att(sid, author, a.clone()); self.tag_ephemeral_here(node, a.id); }
-        // Waiting for the host's bulletin: if it hasn't brought it within 20 s, fetch it from the host.
-        let waited = self.att_seen.entry(a.id).or_insert_with(std::time::Instant::now).elapsed() > std::time::Duration::from_secs(20);
-        let from_bulletin = from_bulletin && !waited;
+        // A community host's small image rides the host's cloud bulletin for free: give the bulletin a
+        // few seconds to deliver it before fetching it ourselves (cloud/P2P). Everything else (cloud
+        // files, and any file on a peer's device) we fetch straight away.
+        let bulletin_candidate = !in_cloud && author != node.my_id() && self.server(sid).map_or(false, |s| s.is_community && s.owner == author) && image && a.size <= reaper_core::server::BULLETIN_IMAGE_MAX;
+        let grace = bulletin_candidate && self.att_seen.entry(a.id).or_insert_with(std::time::Instant::now).elapsed() < std::time::Duration::from_secs(6);
+        let from_bulletin = bulletin_candidate && grace;
+        // Auto-download anything (any type) that's under the user's per-type auto-download limit, the
+        // moment its channel is on screen - no 20 s wait, and not images-only any more.
+        if path.is_none() && !grace && node.auto_download_ok(&a.mime, a.size) && !node.is_downloading(&a.id) && self.auto_fetched.insert(a.id) {
+            node.download_server_att(sid, author, a.clone());
+            self.tag_ephemeral_here(node, a.id);
+        }
         if path.is_none() && image && !from_bulletin && a.size <= 8 * 1024 * 1024 && !node.is_downloading(&a.id) && self.auto_fetched.insert(a.id) { node.download_server_att(sid, author, a.clone()); self.tag_ephemeral_here(node, a.id); }
         if let (true, Some(p)) = (image, path.as_ref()) {
             if let Some(img) = self.images.get(&ctx, p) {

@@ -7,13 +7,14 @@
 //! speed limits (`ratelimit`).
 use crate::files::unique_path;
 use crate::node::{now, Event, Inner, Node, NodeError, Conn, DIAL_TIMEOUT, IO_TIMEOUT};
-use crate::transport::read_wire;
+use crate::transport::{read_wire, BoxIo};
 use reaper_core::identity::PublicId;
 use reaper_core::protocol::Wire;
 use reaper_core::server::{ChannelId, Packet, ServerAtt, ServerId};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::io::ReadHalf;
 use tokio::time::timeout;
 
 const PIECE: usize = 64 * 1024;
@@ -22,28 +23,65 @@ impl Node {
     /// Post a file in a server channel/thread. Files stay on this device and go P2P to whoever
     /// downloads them; the one exception is the host's images / small GIFs in a community's normal
     /// channels, which also ride in the host's cloud bulletin (the newest few).
-    pub async fn post_server_file(&self, id: ServerId, ch: ChannelId, path: &Path, caption: &str, cloud: bool) -> Result<(), NodeError> {
+    /// Returns `true` if a cloud upload was asked for but had to fall back to P2P (so the UI can say
+    /// so instead of the file silently ending up P2P-only).
+    pub async fn post_server_file(&self, id: ServerId, ch: ChannelId, path: &Path, caption: &str, cloud: bool) -> Result<bool, NodeError> {
+        let (a, fell_back) = self.build_server_att(id, ch, path, cloud).await?;
+        let body = if caption.trim().is_empty() { a.line() } else { format!("{}\n{}", caption.trim(), a.line()) };
+        self.post(id, ch, &body).map(|_| fell_back)
+    }
+
+    /// Post up to `SERVER_CLOUD_ATTS` (5) images/GIFs in ONE message, with an optional clear-text
+    /// caption. Each eligible image/GIF is cloud-stored when `cloud` is set (within the host's 5-slot
+    /// cap); the rest go P2P. The whole set rides a single message (the body carries one line per
+    /// attachment, which members render in order under the text).
+    /// Returns `true` if any requested cloud upload fell back to P2P (so the UI can say so).
+    pub async fn post_server_files(&self, id: ServerId, ch: ChannelId, paths: Vec<PathBuf>, caption: &str, cloud: bool) -> Result<bool, NodeError> {
+        let mut lines = vec![];
+        let mut fell_back = false;
+        for p in paths.iter().take(reaper_core::server::SERVER_CLOUD_ATTS) {
+            let (a, fb) = self.build_server_att(id, ch, p, cloud).await?;
+            fell_back |= fb;
+            lines.push(a.line());
+        }
+        let mut body = String::new();
+        if !caption.trim().is_empty() { body.push_str(caption.trim()); }
+        for l in lines { if !body.is_empty() { body.push('\n'); } body.push_str(&l); }
+        if body.is_empty() { return Ok(false); }
+        self.post(id, ch, &body).map(|_| fell_back)
+    }
+
+    /// Build one server attachment from a file: content-address it (id + key from the bytes, streamed
+    /// so a big file isn't held in memory), remember it locally, and - when `cloud` is set and it's an
+    /// eligible image/GIF the host may cloud-store - upload it (falling back to P2P if that fails or
+    /// the cap is reached). Content-addressing means the SAME file posted again, by anyone, over P2P or
+    /// cloud, gets the same id, so peers reuse their copy and cloud uploads are deduplicated.
+    async fn build_server_att(&self, id: ServerId, ch: ChannelId, path: &Path, cloud: bool) -> Result<(ServerAtt, bool), NodeError> {
         let i = &self.inner;
         let md = std::fs::metadata(path)?;
         if !md.is_file() { return Err(NodeError::other("that's not a file")); }
-        let mut key = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut key);
+        let digest = {
+            let mut f = std::fs::File::open(path)?;
+            let mut hasher = blake3::Hasher::new();
+            let mut buf = vec![0u8; 256 * 1024];
+            loop { let n = std::io::Read::read(&mut f, &mut buf)?; if n == 0 { break; } hasher.update(&buf[..n]); }
+            hasher.finalize()
+        };
+        let att_id: [u8; 16] = digest.as_bytes()[..16].try_into().unwrap();
+        let key: [u8; 32] = blake3::derive_key("reaper-server-att-key-v1", digest.as_bytes());
         let name: String = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into()).chars().take(120).collect();
-        let mut a = ServerAtt { id: crate::node::rand_id(), name, size: md.len(), mime: crate::files::mime_for(path).into(), key, cloud: None };
-        // Host chose "store in my cloud" for an image/GIF in a community: upload the whole file
-        // (encrypted) so members fetch it from there even while I'm offline. Falls back to P2P if the
-        // upload fails or the cap is reached, so the post always goes out.
+        let mut a = ServerAtt { id: att_id, name, size: md.len(), mime: crate::files::mime_for(path).into(), key, cloud: None };
+        let mut fell_back = false;
         if cloud && i.cloud_att_allowed(id, ch, path) {
             match i.upload_server_att(id, &a, path).await {
                 Ok(Some(ep)) => a.cloud = Some(ep),
                 Ok(None) => {}
-                Err(e) => tracing::warn!("cloud upload for {}: {e} (keeping it P2P)", a.name),
+                Err(e) => { tracing::warn!("cloud upload for {}: {e} (keeping it P2P)", a.name); fell_back = true; }
             }
         }
         i.st().ext6.local_atts.insert(a.id, (id, path.to_path_buf(), a.clone()));
         i.save();
-        let body = if caption.trim().is_empty() { a.line() } else { format!("{}\n{}", caption.trim(), a.line()) };
-        self.post(id, ch, &body).map(|_| ())
+        Ok((a, fell_back))
     }
     /// Would this file go in the server's cloud bulletin (instead of only P2P)?
     pub fn goes_in_bulletin(&self, id: ServerId, ch: ChannelId, path: &Path) -> bool {
@@ -82,6 +120,13 @@ impl Node {
             }
             i.emit(Event::Server(id));
         });
+    }
+
+    /// Should a file of this type and size download automatically (under the user's per-type
+    /// auto-download limit)? The UI calls this for every attachment on screen, so a file under the
+    /// limit starts downloading the moment its channel is opened.
+    pub fn auto_download_ok(&self, mime: &str, size: u64) -> bool {
+        self.inner.st().settings.auto_download.decide(mime, size) == reaper_core::settings::DownloadDecision::Auto
     }
 
     /// Leave "my member file is here" notices as comments on community bulletins (Google Drive).
@@ -176,6 +221,13 @@ impl Inner {
     }
 
     async fn fetch_server_att(self: &Arc<Self>, id: ServerId, author: PublicId, a: &ServerAtt) -> Result<(), NodeError> {
+        // Server attachments are content-addressed (id = hash of the bytes), so the same file posted
+        // again - by anyone, in any channel - has the same id. If we already have those exact bytes on
+        // disk (an earlier post of ours, or a previous CLOUD or P2P download), reuse that copy instead
+        // of fetching it over again.
+        if let Some(p) = { let st = self.st(); st.ext6.got_atts.get(&a.id).cloned().or_else(|| st.ext6.local_atts.get(&a.id).map(|x| x.1.clone())) } {
+            if p.exists() { self.st().ext6.got_atts.insert(a.id, p); self.save(); self.files.progress.lock().unwrap().remove(&a.id); return Ok(()); }
+        }
         let dir = self.st().settings.attachments_dir.clone();
         std::fs::create_dir_all(&dir)?;
         let safe: String = a.name.chars().map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() { '_' } else { c }).collect();
@@ -196,19 +248,14 @@ impl Inner {
             let me = self.identity.public();
             let proof = { let st = self.st(); st.servers.iter().find(|s| s.file.id() == id).map(|s| s.file.proof(&me)) }.ok_or(NodeError::other("no such server"))?;
             let req = { let st = self.st(); st.servers.iter().find(|s| s.file.id() == id).map(|s| s.file.seal(&Packet::FileReq { att: a.id, start: 0 })) }.ok_or(NodeError::other("no such server"))?;
-            // Their entry lists all their devices; the file is on the one that posted it: try each.
-            let mut picked = None;
-            for onion in member.onion.split_whitespace() {
-                let Ok(Ok(io)) = timeout(DIAL_TIMEOUT, self.transport.connect(onion)).await else { continue };
-                let (conn, mut rd) = self.new_conn(io);
-                if !self.send_wire(&conn, &Wire::ServerHi { server: id, from: me, proof }).await || !self.send_wire(&conn, &Wire::ServerFrame(req.clone())).await { continue; }
-                let Ok(Ok(Some(Wire::ServerFrame(f)))) = timeout(IO_TIMEOUT * 2, read_wire(&mut rd)).await else { continue };
-                let gone = { let st = self.st(); st.servers.iter().find(|s| s.file.id() == id).and_then(|s| s.file.open(&f).ok()) };
-                if matches!(gone, Some(Packet::FileGone { .. })) { continue; }
-                picked = Some((conn, rd, f));
-                break;
-            }
-            let Some((_conn, mut rd, first)) = picked else { return Err(NodeError::other("the poster is offline, or none of their devices has the file")) };
+            // Their entry lists all their devices; the file is on whichever posted it. Dial them ALL AT
+            // ONCE and take the first that connects and actually has the file - a fresh Tor circuit can
+            // take tens of seconds, so trying them one-by-one (up to DIAL_TIMEOUT each) was the
+            // "download stuck at 0%" on an otherwise-connected peer.
+            let onions: Vec<String> = member.onion.split_whitespace().map(String::from).collect();
+            let Some((_conn, mut rd, first)) = self.race_file_source(id, onions, me, proof, req).await else {
+                return Err(NodeError::other("the poster is offline, or none of their devices has the file"));
+            };
             let mut first = Some(first);
             let part = PathBuf::from(format!("{}.part", target.display()));
             let mut out = std::fs::File::create(&part)?;
@@ -236,6 +283,33 @@ impl Inner {
         self.st().ext6.got_atts.insert(a.id, target);
         self.save();
         Ok(())
+    }
+
+    /// Dial every one of the poster's device addresses AT ONCE, ask each for the file, and return the
+    /// first that connects and actually has it (connection, its read half, and the first frame). A
+    /// fresh Tor circuit can take tens of seconds to build, so dialling the addresses one-by-one (up
+    /// to `DIAL_TIMEOUT` each) made a download sit at 0% for ages even when a working address was in
+    /// the list. Racing them means the first live device wins immediately.
+    async fn race_file_source(self: &Arc<Self>, id: ServerId, onions: Vec<String>, me: PublicId, proof: [u8; 32], req: Vec<u8>) -> Option<(Arc<Conn>, ReadHalf<BoxIo>, Vec<u8>)> {
+        let mut set = tokio::task::JoinSet::new();
+        for onion in onions {
+            let me2 = self.clone();
+            let req = req.clone();
+            set.spawn(async move {
+                let Ok(Ok(io)) = timeout(DIAL_TIMEOUT, me2.transport.connect(&onion)).await else { return None };
+                let (conn, mut rd) = me2.new_conn(io);
+                if !me2.send_wire(&conn, &Wire::ServerHi { server: id, from: me, proof }).await { return None; }
+                if !me2.send_wire(&conn, &Wire::ServerFrame(req)).await { return None; }
+                let Ok(Ok(Some(Wire::ServerFrame(f)))) = timeout(IO_TIMEOUT * 2, read_wire(&mut rd)).await else { return None };
+                let gone = { let st = me2.st(); st.servers.iter().find(|s| s.file.id() == id).and_then(|s| s.file.open(&f).ok()) };
+                if matches!(gone, Some(Packet::FileGone { .. })) { return None; }
+                Some((conn, rd, f))
+            });
+        }
+        while let Some(r) = set.join_next().await {
+            if let Ok(Some(hit)) = r { set.abort_all(); return Some(hit); }
+        }
+        None
     }
 
     /// A member asked for a file I posted (kept on this device).

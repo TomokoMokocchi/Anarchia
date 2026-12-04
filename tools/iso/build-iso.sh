@@ -61,7 +61,7 @@ PKGS=(
   firmware-iwlwifi firmware-realtek firmware-atheros firmware-brcm80211
   firmware-ti-connectivity firmware-libertas firmware-zd1211 firmware-mediatek
   xserver-xorg-core xserver-xorg-legacy xserver-xorg-video-all xserver-xorg-input-libinput
-  xinit x11-xserver-utils matchbox-window-manager zenity
+  xinit x11-xserver-utils matchbox-window-manager zenity pcmanfm
   libgl1-mesa-dri libegl1 libgles2 libglx-mesa0
   libgtk-3-0t64 libwebkit2gtk-4.1-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-alsa
   libasound2t64 alsa-utils libv4l-0t64 libxdo3 libdbus-1-3 libxkbcommon0 libxkbcommon-x11-0
@@ -136,6 +136,11 @@ useradd -m -s /bin/bash -G audio,video,dialout,tty,input,netdev anarchia
 passwd -d anarchia >/dev/null
 install -m644 -o anarchia -g anarchia /home-anarchia-profile /home/anarchia/.bash_profile
 rm -f /home-anarchia-profile
+# "Open folder" / "Show in folder" use xdg-open; in this minimal kiosk there's no desktop to guess a
+# handler, so point directories at pcmanfm explicitly (otherwise those buttons did nothing).
+mkdir -p /home/anarchia/.config
+printf '[Default Applications]\ninode/directory=pcmanfm.desktop\n' > /home/anarchia/.config/mimeapps.list
+chown -R anarchia:anarchia /home/anarchia/.config
 
 systemctl enable NetworkManager systemd-resolved >/dev/null 2>&1
 ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf

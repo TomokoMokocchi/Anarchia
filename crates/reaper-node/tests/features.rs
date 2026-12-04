@@ -682,6 +682,39 @@ async fn host_cloud_image_downloads_while_host_offline() {
     mem.shutdown();
 }
 
+/// Server attachments are content-addressed: the SAME file posted twice gets the SAME id, so a member
+/// that already has it doesn't download it again (and the cloud copy is deduplicated to one file).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identical_server_files_are_reused_not_redownloaded() {
+    use reaper_core::server::is_thread_channel;
+    let net = MemNet::new();
+    let cloud = MemCloud::new();
+    let hdir = tempfile::tempdir().unwrap();
+    let mdir = tempfile::tempdir().unwrap();
+    let (host, _he) = start_cloud(&net, &cloud, hdir.path(), "Host", "host2.onion");
+    let (mem, _me) = start_cloud(&net, &cloud, mdir.path(), "Mem", "mem2.onion");
+    host.transport_ready(); mem.transport_ready();
+    host.set_backup_store(Some(cloud.store("Host")));
+    let sid = host.create_community("Pics2", None).unwrap();
+    wait_until("bulletin", || host.server_has_bulletin(sid)).await;
+    mem.import_server_string(&host.export_server_string(sid, None, false).unwrap(), None).unwrap();
+    let ann = host.servers().into_iter().find(|x| x.id == sid).unwrap().channels.iter().find(|c| !is_thread_channel(&c.0.name)).unwrap().0.id;
+
+    let img_dir = tempfile::tempdir().unwrap();
+    let p = img_dir.path().join("same.png");
+    std::fs::write(&p, vec![9u8; 1500]).unwrap();
+    // Post the identical file twice (two separate messages).
+    host.post_server_file(sid, ann, &p, "first", true).await.unwrap();
+    host.post_server_file(sid, ann, &p, "second", true).await.unwrap();
+
+    let atts = || -> Vec<reaper_core::server::ServerAtt> { mem.server_messages(sid, ann).iter().flat_map(|m| reaper_core::server::ServerAtt::split(&m.body).1).collect() };
+    wait_until("member sees both messages' attachment", || atts().len() >= 2).await;
+    let a = atts();
+    // Content-addressed: identical bytes => identical id (so both messages point at the one file).
+    assert!(a.iter().all(|x| x.id == a[0].id), "the same file must get the same content-addressed id");
+    mem.shutdown(); host.shutdown();
+}
+
 /// Per-server name and picture, message edits and replies in a small server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn server_profiles_edits_and_replies() {

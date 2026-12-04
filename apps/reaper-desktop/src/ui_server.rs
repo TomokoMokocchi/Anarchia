@@ -418,18 +418,57 @@ impl App {
             if !can_post { ui.label(egui::RichText::new(if s.is_community { tr("Only the host and people with the right role post in this channel. Talk in the threads.") } else { tr("Only some roles can post in this channel.") }).color(MUTED)); return; }
             if thread_full { ui.label(egui::RichText::new(trf("This thread is full ({n} people). You can read it; you'll be able to join when someone leaves.", &[("n", &reaper_core::server::MAX_THREAD_LIVE.to_string())])).color(IDLE)); return; }
             self.compose_bar(ui);
+            // Images/GIFs queued to send with the next message (up to 5), shown as removable thumbnails.
+            if !self.srv_tray.is_empty() {
+                egui::Frame::none().fill(ACTIVE).rounding(8.0).inner_margin(egui::Margin::symmetric(8.0, 6.0)).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let mut remove = None;
+                        for (idx, p) in self.srv_tray.clone().iter().enumerate() {
+                            let r = match self.images.get(ui.ctx(), p) {
+                                Some(m) => { let tex = m.texture(ui.ctx(), false); let s = tex.size_vec2(); let k = (56.0 / s.x).min(56.0 / s.y).min(1.0); ui.add(egui::Image::new((tex.id(), s * k)).rounding(4.0).sense(egui::Sense::click())) }
+                                None => ui.add_sized(egui::Vec2::splat(56.0), egui::Label::new(egui::RichText::new(p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).small())),
+                            };
+                            if r.on_hover_text(tr("Click to remove")).clicked() { remove = Some(idx); }
+                        }
+                        if let Some(i) = remove { self.srv_tray.remove(i); }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.checkbox(&mut self.srv_file_cloud, tr("Store in cloud")).on_hover_text(tr("Members get them from your cloud even while you're offline."));
+                            ui.label(egui::RichText::new(trf("{n}/5", &[("n", &self.srv_tray.len().to_string())])).small().color(DIM));
+                        });
+                    });
+                });
+            }
             egui::Frame::none().fill(ACTIVE).rounding(8.0).inner_margin(egui::Margin::symmetric(10.0, 8.0)).show(ui, |ui| { ui.horizontal(|ui| {
                 if ui.button("📎").on_hover_text(tr("Attach a file")).clicked() { self.pick_server_file(node, sid, chan.id); }
-                if let Some(p) = self.gif_button(ui, node, "srv-gif") { self.srv_file = Some((sid, chan.id, p)); self.srv_file_cloud = true; self.modal = crate::Modal::PostFile; }
+                if let Some(p) = self.gif_button(ui, node, "srv-gif") {
+                    if self.srv_tray.len() < reaper_core::server::SERVER_CLOUD_ATTS { self.srv_tray.push(p); }
+                    else { self.srv_file = Some((sid, chan.id, p)); self.srv_file_cloud = true; self.modal = crate::Modal::PostFile; }
+                }
                 // Enter sends, Shift+Enter starts a new line (taken before the box sees it).
                 let send = ui.ctx().memory(|m| m.has_focus(egui::Id::new("srv-input"))) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-                let r = ui.add(egui::TextEdit::multiline(&mut self.input).id(egui::Id::new("srv-input")).desired_rows(1).hint_text(if group { trf("Message {group}", &[("group", &crate::ui_home::group_title(&s.name))]) } else { trf("Message #{channel}", &[("channel", &chan.name)]) }).frame(false).desired_width(f32::INFINITY));
-                if send && !self.input.trim().is_empty() {
+                let hint = if !self.srv_tray.is_empty() { tr("Add a message (optional)…").to_string() }
+                    else if group { trf("Message {group}", &[("group", &crate::ui_home::group_title(&s.name))]) } else { trf("Message #{channel}", &[("channel", &chan.name)]) };
+                let r = ui.add(egui::TextEdit::multiline(&mut self.input).id(egui::Id::new("srv-input")).desired_rows(1).hint_text(hint).frame(false).desired_width(f32::INFINITY));
+                let has_tray = !self.srv_tray.is_empty();
+                if send && (!self.input.trim().is_empty() || has_tray) {
                     let text = std::mem::take(&mut self.input);
-                    let res = if let Some(e) = self.editing.take() { node.edit_server_message(sid, e, &text) }
-                        else if let Some((to, _, _)) = self.reply_to.take() { node.reply_server_message(sid, chan.id, to, &text) }
-                        else { node.send_server_message(sid, chan.id, &text) };
-                    if let Err(e) = res { self.toast(e.to_string()); }
+                    if has_tray {
+                        // Send the queued images/GIFs together with the typed text in one message.
+                        let paths = std::mem::take(&mut self.srv_tray);
+                        let cloud = self.srv_file_cloud;
+                        let (n, flash) = (node.clone(), self.flash.clone());
+                        let ch_id = chan.id;
+                        self.rt.spawn(async move { match n.post_server_files(sid, ch_id, paths, &text, cloud).await {
+                            Err(e) => *flash.lock().unwrap() = e.to_string(),
+                            Ok(true) => *flash.lock().unwrap() = tr("Some files couldn't reach your cloud — sent over Tor instead").to_string(),
+                            Ok(false) => {}
+                        } });
+                    } else {
+                        let res = if let Some(e) = self.editing.take() { node.edit_server_message(sid, e, &text) }
+                            else if let Some((to, _, _)) = self.reply_to.take() { node.reply_server_message(sid, chan.id, to, &text) }
+                            else { node.send_server_message(sid, chan.id, &text) };
+                        if let Err(e) = res { self.toast(e.to_string()); }
+                    }
                     r.request_focus();
                 }
             }); });
@@ -439,7 +478,7 @@ impl App {
         let pinged = node.server_mentions(sid);
         let edited = node.edited_server_messages(sid, chan.id);
         let by_id: std::collections::HashMap<[u8; 16], (String, String)> = msgs.iter().map(|m| (m.id, (m.author_name.clone(), reaper_core::server::split_reply(&m.body).1))).collect();
-        if self.last_channel != Some((sid, chan.id)) { self.last_channel = Some((sid, chan.id)); self.msg_window = crate::MSG_PAGE; self.scroll_fix = None; self.pending_offset = None; }
+        if self.last_channel != Some((sid, chan.id)) { self.last_channel = Some((sid, chan.id)); self.msg_window = crate::MSG_PAGE; self.scroll_fix = None; self.pending_offset = None; self.srv_tray.clear(); }
         let runs = widgets::runs(msgs.len(), |a, b| msgs[a].author == msgs[b].author && msgs[a].body == msgs[b].body);
         let (start, scroll) = self.visible_from(runs.len(), runs.iter().position(|r| self.jump_to.map_or(false, |j| (r.0..r.0 + r.1).any(|k| msgs[k].id == j))));
         let out = scroll.id_source(("srv-scroll", sid, chan.id)).show(ui, |ui| {
