@@ -19,7 +19,14 @@ param(
   [switch]$Watch,
   # Download the finished build's artifacts into this folder (implies -Watch). Pulls .dmg/.ipa/.app.zip
   # straight into our dist/ so a release has every platform's file. Empty = don't download.
-  [string]$Download = ""
+  [string]$Download = "",
+  # By default we cancel this app's queued/running builds before starting a new one (so they don't pile
+  # up). Pass this to keep them and build concurrently.
+  [switch]$NoCancelPrevious,
+  # Just cancel this app's queued/running builds and exit (don't trigger anything). Use this ONCE before
+  # launching several workflows in parallel, then pass -NoCancelPrevious to each so they don't cancel
+  # each other (the list API doesn't expose the workflow, so a cancel can't be scoped per-workflow).
+  [switch]$CancelOnly
 )
 $ErrorActionPreference = "Stop"
 if ($Download) { $Watch = $true }
@@ -35,6 +42,37 @@ if (-not $token) { Write-Error "No Codemagic API token. Set `$env:CODEMAGIC_API_
 
 $headers = @{ "x-auth-token" = $token; "Content-Type" = "application/json" }
 $body = @{ appId = $appId; workflowId = $Workflow; branch = $Branch } | ConvertTo-Json
+
+# Cancel any builds for THIS app that are still queued or running before starting a new one. Stopping
+# the local watcher never stops the remote build, so without this, repeated runs pile up on Codemagic
+# (and outdated queued builds get auto-cancelled, sometimes taking the new one with them). Opt out with
+# -NoCancelPrevious / $env:CODEMAGIC_NO_CANCEL=1 if you ever want concurrent builds.
+$noCancel = ($NoCancelPrevious -or ($env:CODEMAGIC_NO_CANCEL -eq "1")) -and -not $CancelOnly
+if (-not $noCancel) {
+  Write-Host "Cancelling any queued/running builds for this app first..."
+  try {
+    $list = Invoke-RestMethod -Method Get -Uri "https://api.codemagic.io/builds?appId=$appId" -Headers $headers
+    $active = @("queued", "preparing", "fetching", "building", "testing", "publishing", "running")
+    $cancelled = 0
+    foreach ($prev in $list.builds) {
+      if ($prev.appId -and $prev.appId -ne $appId) { continue }
+      # Only cancel the SAME workflow's builds, so a parallel mac + ios run doesn't cancel each other.
+      if ($prev.workflowId -and $prev.workflowId -ne $Workflow) { continue }
+      if (-not ($active -contains $prev.status)) { continue }
+      $bid = if ($prev._id) { $prev._id } elseif ($prev.buildId) { $prev.buildId } else { $null }
+      if (-not $bid) { continue }
+      try {
+        Invoke-RestMethod -Method Post -Uri "https://api.codemagic.io/builds/$bid/cancel" -Headers $headers | Out-Null
+        Write-Host "  cancelled $bid ($($prev.status))"
+        $cancelled++
+      } catch { Write-Host "  (couldn't cancel $bid): $($_.Exception.Message)" }
+    }
+    if ($cancelled -gt 0) { Start-Sleep -Seconds 5 } # let Codemagic settle so the new build isn't swept up as 'outdated'
+    else { Write-Host "  none were active." }
+  } catch { Write-Host "  (couldn't list builds to cancel, continuing): $($_.Exception.Message)" }
+}
+
+if ($CancelOnly) { Write-Host "Cancel-only: done."; exit 0 }
 
 Write-Host "Starting Codemagic build: workflow=$Workflow branch=$Branch"
 try {
