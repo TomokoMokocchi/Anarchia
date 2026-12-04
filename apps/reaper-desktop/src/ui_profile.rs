@@ -279,19 +279,12 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(label);
                         if ui.button(tr("Choose…")).clicked() {
-                            if let Some(p) = crate::platform::FileDialog::new().add_filter(tr("Images"), &["png", "jpg", "jpeg", "webp", "gif"]).pick_file() {
-                                match prepare_picture(&p, banner) {
-                                    Ok(b) => match node.set_picture(banner, Some(b)) {
-                                        Ok(()) => {
-                                            self.refresh_my_pics(node);
-                                            self.profile_msg = tr("Saved and sent to your friends.").into();
-                                            // Small device: offer to free the source image if it's in downloads.
-                                            if node.is_small_device() && in_downloads(node, &p) { ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("erase-pic"), p.clone())); }
-                                        }
-                                        Err(e) => self.profile_msg = e.to_string(),
-                                    },
-                                    Err(e) => self.profile_msg = e,
-                                }
+                            // Desktop answers right away; phones open their own picker and the result
+                            // arrives later via poll_picks (PickFor::Avatar / Banner).
+                            match crate::platform::start_pick(crate::platform::PickKind::Image, &tr("Choose an image")) {
+                                Some(Some(p)) => self.apply_profile_pic(node, banner, &p),
+                                Some(None) => {}
+                                None => self.picking = Some(if banner { crate::account_ui::PickFor::Banner } else { crate::account_ui::PickFor::Avatar }),
                             }
                         }
                         let has = if banner { self.my_banner_key.is_some() } else { self.my_avatar_key.is_some() };
@@ -344,6 +337,23 @@ impl App {
         self.my_avatar_key = node.picture(me, false).map(|b| reaper_node::image_key(&b));
         self.my_banner_key = node.picture(me, true).map(|b| reaper_node::image_key(&b));
         self.pics.retain(|(id, _), _| *id != me);
+    }
+
+    /// A chosen profile picture/banner (from the desktop dialog or a phone's picker): shrink it, set
+    /// it, and offer to free the source on small devices. Shared by the button and the phone poll.
+    pub(crate) fn apply_profile_pic(&mut self, node: &Node, banner: bool, p: &std::path::Path) {
+        match prepare_picture(p, banner) {
+            Ok(b) => match node.set_picture(banner, Some(b)) {
+                Ok(()) => {
+                    self.refresh_my_pics(node);
+                    self.profile_msg = tr("Saved and sent to your friends.").into();
+                    // Small device: offer to free the source image if it's in downloads.
+                    if node.is_small_device() && in_downloads(node, p) { self.ctx.data_mut(|d| d.insert_temp(egui::Id::new("erase-pic"), p.to_path_buf())); }
+                }
+                Err(e) => self.profile_msg = e.to_string(),
+            },
+            Err(e) => self.profile_msg = e,
+        }
     }
 }
 

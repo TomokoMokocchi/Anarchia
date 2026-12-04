@@ -146,6 +146,41 @@ async fn profile_catches_up_from_the_cloud() {
     a2b.shutdown();
 }
 
+fn fake_png() -> Vec<u8> {
+    let mut v = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    v.extend(std::iter::repeat(0x7u8).take(96));
+    v
+}
+
+// A friend's avatar, set while my phone is already linked and both my devices are online, must reach
+// my phone too (not only the device that received it over Tor).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_friends_avatar_reaches_my_other_device() {
+    let (net, cloud) = (MemNet::new(), MemCloud::new());
+    let (da, dpc, dph) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ccfg = || NodeConfig { tick: Some(Duration::from_millis(200)), backup_reader: Some(cloud.clone()), backup_grace_secs: Some(0), ..Default::default() };
+    let open = |dir: &Path, name: &str, onion: &str| {
+        let (tr, incoming) = net.host(onion);
+        let (n, e) = Node::open(dir, "passphrase1", name, tr, incoming, ccfg()).unwrap();
+        n.set_backup_store(Some(cloud.store(name)));
+        n.transport_ready();
+        (n, e)
+    };
+    let (a, _ea) = open(da.path(), "Ann", "ann.onion");
+    let (b, _eb) = open(dpc.path(), "Bob", "bpc.onion");
+    friends(&a, &b).await;
+    let aid = a.my_id();
+    // Link Bob's phone (a sibling); keep it running. Both of Bob's devices are now online.
+    let (b2, _e2) = link_with(&net, &b, dph.path(), "bphone.onion", ccfg()).await;
+    b2.set_backup_store(Some(cloud.store("Bob")));
+    wait_until("phone has the account", || b2.contacts().iter().any(|c| c.id == aid)).await;
+    // Ann sets an avatar AFTER Bob's phone was linked.
+    let png = fake_png();
+    a.set_picture(false, Some(png.clone())).unwrap();
+    wait_until("PC got Ann's avatar", || b.picture(aid, false).as_deref() == Some(png.as_slice())).await;
+    wait_until("phone got Ann's avatar", || b2.picture(aid, false).as_deref() == Some(png.as_slice())).await;
+}
+
 fn srv_has(n: &Node, sid: reaper_core::server::ServerId, body: &str) -> bool {
     n.servers().into_iter().find(|s| s.id == sid).map_or(false, |s| s.channels.iter().any(|(c, _)| n.server_messages(sid, c.id).iter().any(|m| m.body == body)))
 }

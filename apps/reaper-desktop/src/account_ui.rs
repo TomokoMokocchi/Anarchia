@@ -16,7 +16,7 @@ use std::time::Duration;
 
 /// What a pending phone file pick is for.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum PickFor { ImportFile, QrImage, Gif, SyncQr }
+pub enum PickFor { ImportFile, QrImage, Gif, SyncQr, Avatar, Banner }
 
 #[derive(Default)]
 pub struct ExportState {
@@ -66,6 +66,8 @@ impl App {
             PickFor::QrImage => if let Some(n) = node { self.use_qr_image(n, &p) },
             PickFor::Gif => if let Some(n) = node { self.import_gif_file(n, &p) },
             PickFor::SyncQr => self.use_sync_qr(&p),
+            PickFor::Avatar => if let Some(n) = node { self.apply_profile_pic(n, false, &p) },
+            PickFor::Banner => if let Some(n) = node { self.apply_profile_pic(n, true, &p) },
         }
     }
 
