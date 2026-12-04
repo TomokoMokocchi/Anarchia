@@ -1235,6 +1235,14 @@ impl App {
             let go = ui.button(tr("Go")).clicked();
             let addr_id = egui::Id::new("browser-addr");
             let r = ui.add(egui::TextEdit::singleline(&mut self.browser_url).id(addr_id).desired_width(ui.available_width() - 4.0).hint_text(tr("Search or type a web / .onion address")));
+            // Click to focus → select all the text, like a normal browser address bar.
+            if r.gained_focus() {
+                if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), addr_id) {
+                    let end = self.browser_url.chars().count();
+                    st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
+                    st.store(ui.ctx(), addr_id);
+                }
+            }
             if (go || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))) && !self.browser_url.trim().is_empty() {
                 let q = self.browser_url.trim().to_string();
                 let url = browser::normalize_browser_input(&q, &self.browser_store.search);
@@ -1386,24 +1394,23 @@ impl App {
                 else if i < self.browser_active { self.browser_active -= 1; }
             }
         }
-        // The native web view paints ON TOP of egui and grabs OS keyboard focus, so whenever the app
-        // needs to type or draw over the view's area we HIDE the active view (that returns focus to the
-        // app and lets the address bar be typed into and menus/lists draw on top). This covers a focused
-        // text field (the address bar), an open bookmarks/history/downloads/search list, any popup, and
-        // the app's modals/overlays.
-        let needs_egui = ctx.wants_keyboard_input()
-            || self.browser_panel != BrowserPanel::None
+        // The native web view paints on top of egui over its own area, so hide the active view only
+        // when the app draws THERE: an open bookmarks/history/downloads/search list, or a modal/overlay.
+        // The toolbar (tabs, address bar, buttons) sits ABOVE the view's area, so it's never covered.
+        let needs_space = self.browser_panel != BrowserPanel::None
             || self.modal != Modal::None || self.pop.is_some() || self.show_settings || self.fullscreen.is_some()
-            || self.confirm_delete.is_some() || self.safety_for.is_some() || self.backup_confirm.is_some() || self.show_tor_log
-            || ctx.memory(|m| m.any_popup_open());
+            || self.confirm_delete.is_some() || self.safety_for.is_some() || self.backup_confirm.is_some() || self.show_tor_log;
+        // The view also grabs OS keyboard focus; while the address bar is focused, take focus back each
+        // frame WITHOUT hiding the page, so typing / Ctrl+A go to the bar and the page stays visible.
+        let addr_focused = ctx.memory(|m| m.has_focus(egui::Id::new("browser-addr")));
         let rect = self.browser_rect;
         let active = self.browser_active;
         let ppp = ctx.pixels_per_point();
         for (i, b) in self.browser_tabs.iter_mut().enumerate() {
             if on_tab && i == active {
                 match rect {
-                    Some(r) if !needs_egui => b.place(r, ppp),
-                    _ => b.hide(), // the app needs the keyboard / the space: get the view out of the way
+                    Some(r) if !needs_space => { b.place(r, ppp); if addr_focused { b.release_focus(); } }
+                    _ => b.hide(), // a list/modal is using the view's area
                 }
             } else {
                 b.park(); // inactive tab, or the browser isn't the current view: keep it alive (audio)

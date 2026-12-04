@@ -160,6 +160,7 @@ mod phone {
         pub fn take_new_tabs(&self) -> Vec<String> { Vec::new() }
         pub fn is_loading(&self) -> bool { false }
         pub fn take_downloads(&self) -> Vec<(String, String)> { Vec::new() }
+        pub fn release_focus(&self) {}
         pub fn place(&mut self, _rect: egui::Rect, _ppp: f32) {}
         pub fn hide(&mut self) {}
         pub fn park(&mut self) {}
@@ -299,6 +300,22 @@ mod desktop {
             }
             #[cfg(not(target_os = "linux"))]
             let _ = on;
+        }
+
+        /// Take keyboard focus away from the web view (without hiding or moving it), so the app's own
+        /// address bar receives typing, Ctrl+A, etc. while the page stays visible. Called each frame the
+        /// address bar is focused. Linux: clear the GTK window's focus widget.
+        pub fn release_focus(&self) {
+            #[cfg(target_os = "linux")]
+            {
+                use gtk::prelude::*;
+                use wry::WebViewExtUnix;
+                if let Some(top) = self.view.webview().toplevel() {
+                    if let Ok(win) = top.downcast::<gtk::Window>() {
+                        win.set_focus(gtk::Widget::NONE);
+                    }
+                }
+            }
         }
 
         /// The URL now in the address bar.
