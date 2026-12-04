@@ -184,6 +184,11 @@ cat > "$ISO/boot/grub/grub.cfg" <<EOF
 set default=0
 set timeout=2
 insmod all_video
+# Ask firmware for the monitor's best (native) mode and HAND THAT framebuffer to the kernel, so
+# efifb/simpledrm come up at native resolution instead of a tiny 800x600 default that xrandr can
+# never resize afterward (the "locked to 800x600 even though more resolutions are listed" bug).
+set gfxmode=auto
+set gfxpayload=keep
 menuentry "Anarchia" {
     linux /live/vmlinuz $CMDLINE
     initrd /live/initrd.img
