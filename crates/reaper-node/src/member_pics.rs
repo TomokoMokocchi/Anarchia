@@ -42,6 +42,7 @@ impl Node {
         self.inner.save();
         for id in ids { let _ = self.inner.send_pronouns(id); }
         self.inner.clone().pic_changed();
+        { let i = self.inner.clone(); tokio::spawn(async move { i.publish_sib_profile().await; }); }
     }
     /// A server member's About Me (people who aren't friends).
     pub fn member_bio(&self, id: PublicId) -> Option<String> { self.inner.read_card_pub(&id).map(|c| c.bio).filter(|b| !b.trim().is_empty()) }

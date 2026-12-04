@@ -115,6 +115,37 @@ async fn one_account_on_two_devices() {
     a.shutdown(); a2.shutdown(); b.shutdown(); c.shutdown();
 }
 
+// A device that's been offline catches its profile up from the cloud, with no other device online to
+// sync with over Tor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn profile_catches_up_from_the_cloud() {
+    let (net, cloud) = (MemNet::new(), MemCloud::new());
+    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ccfg = || NodeConfig { tick: Some(Duration::from_millis(200)), backup_reader: Some(cloud.clone()), backup_grace_secs: Some(0), ..Default::default() };
+    let (tr, incoming) = net.host("pc1.onion");
+    let (a, _ea) = Node::open(d1.path(), "passphrase1", "Ann", tr, incoming, ccfg()).unwrap();
+    a.set_backup_store(Some(cloud.store("Ann")));
+    a.transport_ready();
+    // Link a second device (so both share the sibling key), then take it offline.
+    let (a2, _e2) = link_with(&net, &a, d2.path(), "pc2.onion", ccfg()).await;
+    a2.set_backup_store(Some(cloud.store("Ann")));
+    wait_until("device 2 has the account", || a2.my_profile().username == a.my_profile().username).await;
+    a2.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Device 1 changes the profile (publishing it to the cloud), then goes offline too.
+    a.update_profile("CloudCaught", "only reachable via the cloud").unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await; // let the cloud publish land
+    a.shutdown();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Device 2 comes back alone: it can't reach device 1 over Tor, so it must pull from the cloud.
+    let (tr2, inc2) = net.host("pc2b.onion");
+    let (a2b, _e2b) = Node::open(d2.path(), "second device pass", "Ann", tr2, inc2, ccfg()).unwrap();
+    a2b.set_backup_store(Some(cloud.store("Ann")));
+    a2b.transport_ready();
+    wait_until("device 2 caught up from the cloud", || a2b.my_profile().username == "CloudCaught").await;
+    a2b.shutdown();
+}
+
 fn srv_has(n: &Node, sid: reaper_core::server::ServerId, body: &str) -> bool {
     n.servers().into_iter().find(|s| s.id == sid).map_or(false, |s| s.channels.iter().any(|(c, _)| n.server_messages(sid, c.id).iter().any(|m| m.body == body)))
 }

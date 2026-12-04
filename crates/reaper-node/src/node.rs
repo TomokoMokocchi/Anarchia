@@ -704,6 +704,7 @@ impl Node {
         for id in ids { let _ = i.send_parts(id, true, false, false); }
         // Server members who aren't friends get it with server data.
         i.clone().pic_changed();
+        { let i = i.clone(); tokio::spawn(async move { i.publish_sib_profile().await; }); }
     }
     /// Set (or remove) my profile picture (`banner = false`) or banner. PNG/JPEG/GIF/WebP, at most `MAX_CARD_IMAGE`.
     /// Friends get it over Tor, or from my cloud outbox if they're one of my backup friends.
@@ -719,6 +720,7 @@ impl Node {
         // Server members who aren't friends get it with server data.
         i.clone().pic_changed();
         for id in ids { let _ = i.send_parts(id, false, !banner, banner); }
+        { let i = i.clone(); tokio::spawn(async move { i.publish_sib_profile().await; }); }
         Ok(())
     }
     /// Picture bytes: `id` = a friend or me; `banner` picks the banner instead of the avatar.
@@ -775,6 +777,7 @@ impl Node {
         for id in ids { let _ = i.send_parts(id, true, false, false); }
         i.clone().update_my_server_entries();
         i.clone().pic_changed();
+        { let i = i.clone(); tokio::spawn(async move { i.publish_sib_profile().await; }); }
         Ok(())
     }
 
@@ -788,7 +791,7 @@ impl Node {
         let s = s.map(|s| self.inner.cloud_for_this_device(s));
         *self.inner.store.write().unwrap() = s;
         self.inner.gifs_pulled.store(false, std::sync::atomic::Ordering::SeqCst); // a (new) cloud: see what GIFs it has
-        if linked { let i = self.inner.clone(); tokio::spawn(async move { i.backup_everyone().await; }); }
+        if linked { let i = self.inner.clone(); tokio::spawn(async move { i.backup_everyone().await; i.pull_sib_profile().await; }); }
     }
     pub fn has_backup_store(&self) -> bool { self.inner.store.read().unwrap().is_some() }
     pub fn cloud_link(&self) -> Option<CloudLink> { self.inner.st().cloud.clone() }
@@ -1846,7 +1849,7 @@ impl Inner {
             }
             if t.saturating_sub(last_hb) >= HEARTBEAT_SECS { last_hb = t; self.heartbeat().await; }
             self.voice_tick();
-            if t.saturating_sub(last_sweep) >= 60 { last_sweep = t; self.sweep_files(); self.sweep_messages(); let i = self.clone(); tokio::spawn(async move { i.backup_everyone().await; }); }
+            if t.saturating_sub(last_sweep) >= 60 { last_sweep = t; self.sweep_files(); self.sweep_messages(); let i = self.clone(); tokio::spawn(async move { i.backup_everyone().await; i.pull_sib_profile().await; }); }
             if t.saturating_sub(last_srv) >= if self.fast() { 1 } else { 20 } { last_srv = t; let i = self.clone(); tokio::spawn(async move { i.sync_all_servers(false).await; i.ensure_bulletins().await; i.poll_bulletins().await; }); }
             { let i = self.clone(); tokio::spawn(async move { i.community_tick().await; }); }
             if !self.repos_busy.swap(true, Ordering::SeqCst) { let i = self.clone(); tokio::spawn(async move { i.repos_tick(t).await; i.repos_busy.store(false, Ordering::SeqCst); }); }

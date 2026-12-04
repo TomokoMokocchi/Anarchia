@@ -41,6 +41,20 @@ const SIB_EVERY_SECS: u64 = 10;
 pub(crate) const MAIN_KEY_FILES: &str = "main_key_files";
 /// Most devices one account can have.
 pub const MAX_DEVICES: usize = 8;
+/// The cloud object (sealed with the sibling key) holding my latest profile, so a device that's been
+/// offline can catch up even when none of my other devices are online to sync over Tor.
+pub(crate) const SIB_PROFILE_FILE: &str = "acc0f00d51b0";
+
+/// My whole identity profile in one versioned object: name/bio/avatar/banner, pronouns and card
+/// styling, with a monotonic `at`. Lets a stale device adopt a newer profile while an older copy can
+/// never clobber a newer one — both over Tor (`SibMsg::ProfileAt`) and through the cloud.
+#[derive(Serialize, Deserialize, Clone)]
+pub(crate) struct ProfileSnapshot {
+    pub profile: Profile,
+    pub pronouns: String,
+    pub card: reaper_core::protocol::CardInfo,
+    pub at: u64,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 pub struct DeviceList { pub ver: u64, pub devs: Vec<DeviceEntry> }
@@ -66,6 +80,9 @@ enum SibMsg {
     /// catching up drops its copy instead of re-adding the message.
     DeleteDm(PublicId, [u8; 16]),
     Profile(Box<Profile>),
+    /// My profile, versioned (name/bio/avatar/banner + pronouns + card): adopted only if newer, so a
+    /// stale device can't clobber a fresher profile. Supersedes `Profile`.
+    ProfileAt(Box<ProfileSnapshot>),
     /// A server (new to the other device, or its settings/members/key changed). Messages separately.
     Server { file: Box<ServerFile>, layout: Option<Layout>, keys: Option<ServerKeys>, left: bool, muted: bool },
     ServerMsgs { id: ServerId, msgs: Vec<ServerMsg> },
@@ -314,6 +331,56 @@ impl Inner {
         all.into_iter().filter(|o| !o.is_empty()).collect::<Vec<_>>().join(" ")
     }
     fn sib_key(&self) -> Option<[u8; 32]> { self.st().ext7.get::<[u8; 32]>(SIB_KEY) }
+
+    // ---- profile sync (versioned; over Tor to siblings, and through the cloud for stale devices) ----
+    /// My profile's monotonic version: the newest of its parts' timestamps (name/bio/banner/pronouns
+    /// share `card_at`; the avatar uses `my_pic_at`).
+    pub(crate) fn profile_at(&self, st: &State) -> u64 {
+        st.ext7.get::<u64>("card_at").unwrap_or(0).max(st.ext6.my_pic_at)
+    }
+    pub(crate) fn profile_snapshot(&self, st: &State) -> ProfileSnapshot {
+        ProfileSnapshot { profile: st.profile.clone(), pronouns: st.ext7.get("pronouns").unwrap_or_default(), card: st.ext.my_card.clone(), at: self.profile_at(st) }
+    }
+    /// Take a profile from a sibling (Tor) or the cloud, but only if it's newer than mine; then pass
+    /// it on to my friends and servers (they had my old copy). Returns whether I adopted it.
+    pub(crate) fn adopt_profile(self: &Arc<Self>, snap: ProfileSnapshot) -> bool {
+        {
+            let mut st = self.st();
+            if snap.at <= self.profile_at(&st) { return false; }
+            st.profile = snap.profile;
+            st.ext7.set("pronouns", &snap.pronouns);
+            st.ext.my_card = snap.card;
+            // Bring my version markers up to the adopted version so I'm consistent and won't clobber it back.
+            st.ext7.set("card_at", &snap.at);
+            st.ext6.my_pic_at = snap.at;
+        }
+        self.save();
+        self.emit(Event::Transfer);
+        let ids = { let st = self.st(); self.profile_targets_pub(&st) };
+        for id in ids { let _ = self.send_parts(id, true, true, true); }
+        self.clone().update_my_server_entries();
+        self.clone().pic_changed();
+        true
+    }
+    fn sib_profile_key(sk: &[u8; 32]) -> [u8; 32] { *blake3::keyed_hash(sk, b"reaper-sib-profile").as_bytes() }
+    /// Put my latest profile in the cloud (sealed with the sibling key) so my other devices can catch
+    /// up even when none of them are online at the same time. No-op without cloud or a sibling key.
+    pub(crate) async fn publish_sib_profile(self: &Arc<Self>) {
+        let Some(store) = self.store.read().unwrap().clone() else { return };
+        let Some(sk) = self.sib_key() else { return };
+        let snap = { let st = self.st(); self.profile_snapshot(&st) };
+        let plain = match postcard::to_allocvec(&snap) { Ok(b) => b, Err(_) => return };
+        let Some(sealed) = crate::backup::seal_container(&Self::sib_profile_key(&sk), &[plain]) else { return };
+        if let Err(e) = store.put(SIB_PROFILE_FILE, &sealed).await { tracing::warn!("couldn't publish my profile to the cloud: {e}"); }
+    }
+    /// Read the profile my devices left in the cloud and adopt it if it's newer than mine.
+    pub(crate) async fn pull_sib_profile(self: &Arc<Self>) {
+        let Some(store) = self.store.read().unwrap().clone() else { return };
+        let Some(sk) = self.sib_key() else { return };
+        let sealed = match store.get(SIB_PROFILE_FILE).await { Ok(Some(b)) => b, _ => return };
+        let Some(plain) = crate::backup::open_container(&Self::sib_profile_key(&sk), &sealed).and_then(|v| v.into_iter().next()) else { return };
+        if let Ok(snap) = postcard::from_bytes::<ProfileSnapshot>(&plain) { if self.clone().adopt_profile(snap) { tracing::info!("profile caught up from the cloud"); } }
+    }
     /// The account's sibling key (made when the first extra device is linked).
     pub(crate) fn ensure_sib_key(&self) -> [u8; 32] {
         let mut st = self.st();
@@ -621,8 +688,9 @@ impl Inner {
                 for g in &lib { if have.gifs.insert(g.id) { out.push(SibMsg::GifRef(g.clone())); } }
                 let gone: Vec<[u8; 32]> = have.gifs.iter().filter(|id| !lib.iter().any(|g| g.id == **id)).copied().collect();
                 for id in gone { have.gifs.remove(&id); out.push(SibMsg::GifGone(id)); }
-                let pd = profile_digest(&st.profile);
-                if have.profile != pd { have.profile = pd; out.push(SibMsg::Profile(Box::new(st.profile.clone()))); }
+                let snap = self.profile_snapshot(&st);
+                let pd = *blake3::hash(&postcard::to_allocvec(&snap).unwrap_or_default()).as_bytes();
+                if have.profile != pd { have.profile = pd; out.push(SibMsg::ProfileAt(Box::new(snap))); }
                 st.ext7.set(&key, &have);
                 out
             };
@@ -975,17 +1043,12 @@ impl Inner {
                 self.emit(Event::Server(id));
             }
             SibMsg::Profile(p) => {
-                {
-                    let mut st = self.st();
-                    let d = profile_digest(&p);
-                    st.profile = *p;
-                    let mut have: SibSync = st.ext7.get(&key).unwrap_or_default();
-                    have.profile = d;
-                    st.ext7.set(&key, &have);
-                }
-                self.save();
-                self.emit(Event::Transfer);
+                // Legacy sibling (pre-versioning): only fill in a profile I don't have yet, so an old
+                // copy can never clobber a newer one. Updated devices send ProfileAt instead.
+                let mut st = self.st();
+                if st.profile.username.trim().is_empty() { st.profile = *p; drop(st); self.save(); self.emit(Event::Transfer); }
             }
+            SibMsg::ProfileAt(snap) => { self.clone().adopt_profile(*snap); }
         }
     }
 }
