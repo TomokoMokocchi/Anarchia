@@ -49,8 +49,8 @@ use theme::*;
 #[derive(PartialEq, Clone, Copy, Debug)] pub enum View { Friends, Blocked, Cloud, Browser, Dm(PublicId), Server(ServerId, ChannelId) }
 /// Phones (narrow screens): one screen at a time.
 #[derive(PartialEq, Clone, Copy, Debug)] pub enum Pane { Nav, Chat, Members }
-/// Which browser slide-over list is open (none, bookmarks, history or downloads).
-#[derive(PartialEq, Clone, Copy, Debug)] pub enum BrowserPanel { None, Bookmarks, History, Downloads }
+/// Which browser slide-over list is open (none, bookmarks, history, downloads or search-engine).
+#[derive(PartialEq, Clone, Copy, Debug)] pub enum BrowserPanel { None, Bookmarks, History, Downloads, Search }
 /// Narrower than this (in points) = phone layout.
 pub const COMPACT_W: f32 = 600.0;
 /// Phone layout right now.
@@ -1233,11 +1233,13 @@ impl App {
                 if let Some(u) = cur { if marked { self.browser_store.remove_bookmark(&u); } else { self.browser_store.add_bookmark(&u); } self.browser_store.save(&self.data_dir); }
             }
             let go = ui.button(tr("Go")).clicked();
-            let r = ui.add(egui::TextEdit::singleline(&mut self.browser_url).id(egui::Id::new("browser-addr")).desired_width(ui.available_width() - 4.0).hint_text(tr("Search or type a web / .onion address")));
+            let addr_id = egui::Id::new("browser-addr");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.browser_url).id(addr_id).desired_width(ui.available_width() - 4.0).hint_text(tr("Search or type a web / .onion address")));
             if (go || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))) && !self.browser_url.trim().is_empty() {
                 let q = self.browser_url.trim().to_string();
                 let url = browser::normalize_browser_input(&q, &self.browser_store.search);
                 if let Some(b) = self.browser_active() { b.load(&url); } else { self.browser_open_tab = Some(url); }
+                ui.memory_mut(|m| m.surrender_focus(addr_id)); // let the page show again
             }
         });
 
@@ -1254,23 +1256,9 @@ impl App {
             if ui.selectable_label(self.browser_panel == BrowserPanel::Bookmarks, format!("🔖 {}", tr("Bookmarks"))).clicked() { self.browser_panel = if self.browser_panel == BrowserPanel::Bookmarks { BrowserPanel::None } else { BrowserPanel::Bookmarks }; }
             if ui.selectable_label(self.browser_panel == BrowserPanel::History, format!("🕘 {}", tr("History"))).clicked() { self.browser_panel = if self.browser_panel == BrowserPanel::History { BrowserPanel::None } else { BrowserPanel::History }; }
             if ui.selectable_label(self.browser_panel == BrowserPanel::Downloads, format!("⬇ {}", tr("Downloads"))).clicked() { self.browser_panel = if self.browser_panel == BrowserPanel::Downloads { BrowserPanel::None } else { BrowserPanel::Downloads }; }
-            ui.separator();
-            // Search engine picker.
+            // Search-engine picker (a panel, so it can't draw under the page).
             let cur_engine = browser::SEARCH_ENGINES.iter().find(|e| e.2 == self.browser_store.search).map(|e| e.0).unwrap_or("Custom");
-            ui.menu_button(format!("🔍 {}", cur_engine), |ui| {
-                for (name, home, search) in browser::SEARCH_ENGINES {
-                    if ui.selectable_label(self.browser_store.search == *search, *name).clicked() {
-                        self.browser_store.search = (*search).into();
-                        self.browser_store.home = (*home).into();
-                        self.browser_store.save(&self.data_dir);
-                        ui.close_menu();
-                    }
-                }
-                ui.separator();
-                ui.label(egui::RichText::new(tr("Custom (use %s for the query):")).small().color(theme::DIM));
-                let r = ui.add(egui::TextEdit::singleline(&mut self.browser_store.search).desired_width(240.0).hint_text("https://example.com/search?q=%s"));
-                if r.lost_focus() { self.browser_store.save(&self.data_dir); }
-            });
+            if ui.selectable_label(self.browser_panel == BrowserPanel::Search, format!("🔍 {cur_engine}")).on_hover_text(tr("Change search engine")).clicked() { self.browser_panel = if self.browser_panel == BrowserPanel::Search { BrowserPanel::None } else { BrowserPanel::Search }; }
             ui.separator();
             if ui.checkbox(&mut self.browser_cookies, tr("Cookies")).changed() { for b in &self.browser_tabs { b.set_cookies(self.browser_cookies); } }
             if ui.checkbox(&mut self.browser_js, tr("JavaScript")).changed() { for b in &self.browser_tabs { b.set_js(self.browser_js); } }
@@ -1341,6 +1329,21 @@ impl App {
                         });
                     }
                 }
+                BrowserPanel::Search => {
+                    ui.label(egui::RichText::new(tr("Default search engine")).strong());
+                    ui.add_space(4.0);
+                    for (name, home, search) in browser::SEARCH_ENGINES {
+                        if ui.selectable_label(self.browser_store.search == *search, *name).clicked() {
+                            self.browser_store.search = (*search).into();
+                            self.browser_store.home = (*home).into();
+                            self.browser_store.save(&self.data_dir);
+                        }
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new(tr("Custom (use %s where the query goes):")).small().color(theme::DIM));
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.browser_store.search).desired_width(360.0).hint_text("https://example.com/search?q=%s"));
+                    if r.changed() { self.browser_store.save(&self.data_dir); }
+                }
                 BrowserPanel::None => {}
             }
         });
@@ -1383,17 +1386,27 @@ impl App {
                 else if i < self.browser_active { self.browser_active -= 1; }
             }
         }
-        let overlay = self.modal != Modal::None || self.pop.is_some() || self.show_settings || self.fullscreen.is_some()
+        // The native web view paints ON TOP of egui and grabs OS keyboard focus, so whenever the app
+        // needs to type or draw over the view's area we HIDE the active view (that returns focus to the
+        // app and lets the address bar be typed into and menus/lists draw on top). This covers a focused
+        // text field (the address bar), an open bookmarks/history/downloads/search list, any popup, and
+        // the app's modals/overlays.
+        let needs_egui = ctx.wants_keyboard_input()
+            || self.browser_panel != BrowserPanel::None
+            || self.modal != Modal::None || self.pop.is_some() || self.show_settings || self.fullscreen.is_some()
             || self.confirm_delete.is_some() || self.safety_for.is_some() || self.backup_confirm.is_some() || self.show_tor_log
-            || self.browser_panel != BrowserPanel::None // a list is open over the view's area
             || ctx.memory(|m| m.any_popup_open());
-        let show = self.browser_rect.filter(|_| on_tab && !overlay);
+        let rect = self.browser_rect;
         let active = self.browser_active;
         let ppp = ctx.pixels_per_point();
         for (i, b) in self.browser_tabs.iter_mut().enumerate() {
-            match (show, i == active) {
-                (Some(rect), true) => b.place(rect, ppp),
-                _ => b.park(),
+            if on_tab && i == active {
+                match rect {
+                    Some(r) if !needs_egui => b.place(r, ppp),
+                    _ => b.hide(), // the app needs the keyboard / the space: get the view out of the way
+                }
+            } else {
+                b.park(); // inactive tab, or the browser isn't the current view: keep it alive (audio)
             }
         }
         if on_tab { ctx.request_repaint_after(Duration::from_millis(150)); }

@@ -161,6 +161,7 @@ mod phone {
         pub fn is_loading(&self) -> bool { false }
         pub fn take_downloads(&self) -> Vec<(String, String)> { Vec::new() }
         pub fn place(&mut self, _rect: egui::Rect, _ppp: f32) {}
+        pub fn hide(&mut self) {}
         pub fn park(&mut self) {}
     }
 }
@@ -313,6 +314,12 @@ mod desktop {
             let size = wry::dpi::PhysicalSize::new((rect.width() * ppp).round().max(1.0) as u32, (rect.height() * ppp).round().max(1.0) as u32);
             let _ = self.view.set_bounds(wry::Rect { position: pos.into(), size: size.into() });
             if !self.shown { let _ = self.view.set_visible(true); self.shown = true; }
+        }
+
+        /// Fully hide the view (not just off-screen): this hands keyboard focus back to the app, so the
+        /// egui address bar can be typed into and menus/lists draw on top instead of under the page.
+        pub fn hide(&mut self) {
+            if self.shown { let _ = self.view.set_visible(false); self.shown = false; }
         }
 
         /// Move the view off-screen but keep it VISIBLE and alive, so a background tab (or the whole
