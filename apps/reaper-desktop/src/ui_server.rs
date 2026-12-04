@@ -458,7 +458,7 @@ impl App {
                         let ch_id = chan.id;
                         self.rt.spawn(async move { match n.post_server_files(sid, ch_id, paths, &text, cloud).await {
                             Err(e) => *flash.lock().unwrap() = e.to_string(),
-                            Ok(true) => *flash.lock().unwrap() = tr("Some files couldn't reach your cloud — sent over Tor instead").to_string(),
+                            Ok(true) => *flash.lock().unwrap() = tr("Posted — uploading to your server's cloud…").to_string(),
                             Ok(false) => {}
                         } });
                     } else {

@@ -386,7 +386,7 @@ impl App {
                 let p = path.clone();
                 self.rt.spawn(async move { match n.post_server_file(sid, ch, &p, &caption, cloud).await {
                     Err(e) => *flash.lock().unwrap() = format!("{}: {e}", p.display()),
-                    Ok(true) => *flash.lock().unwrap() = tr("Couldn't reach your cloud — sent over Tor instead").to_string(),
+                    Ok(true) => *flash.lock().unwrap() = tr("Posted — uploading it to your server's cloud…").to_string(),
                     Ok(false) => {}
                 } });
                 self.srv_file = None; self.modal = Modal::None;

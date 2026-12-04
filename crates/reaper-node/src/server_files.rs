@@ -26,37 +26,44 @@ impl Node {
     /// Returns `true` if a cloud upload was asked for but had to fall back to P2P (so the UI can say
     /// so instead of the file silently ending up P2P-only).
     pub async fn post_server_file(&self, id: ServerId, ch: ChannelId, path: &Path, caption: &str, cloud: bool) -> Result<bool, NodeError> {
-        let (a, fell_back) = self.build_server_att(id, ch, path, cloud).await?;
+        let a = self.build_server_att(id, path).await?;
         let body = if caption.trim().is_empty() { a.line() } else { format!("{}\n{}", caption.trim(), a.line()) };
-        self.post(id, ch, &body).map(|_| fell_back)
+        let mid = self.post(id, ch, &body)?;
+        // Post appears instantly over P2P; the cloud upload (many slow Tor round-trips) runs in the
+        // background and attaches its locator to this message when done (see spawn_cloud_atts). Blocking
+        // the post on it is what made "Post" look like it did nothing.
+        let want = cloud && self.inner.cloud_att_allowed(id, ch, path);
+        if want { self.inner.clone().spawn_cloud_atts(id, mid, vec![(a.id, path.to_path_buf())]); }
+        Ok(want)
     }
 
     /// Post up to `SERVER_CLOUD_ATTS` (5) images/GIFs in ONE message, with an optional clear-text
-    /// caption. Each eligible image/GIF is cloud-stored when `cloud` is set (within the host's 5-slot
-    /// cap); the rest go P2P. The whole set rides a single message (the body carries one line per
-    /// attachment, which members render in order under the text).
-    /// Returns `true` if any requested cloud upload fell back to P2P (so the UI can say so).
+    /// caption. The message is posted immediately (P2P); each eligible image/GIF the host asked to
+    /// cloud-store is then uploaded in the background and its cloud locator attached to the message.
+    /// Returns `true` if any cloud upload was started (so the UI can say it's uploading).
     pub async fn post_server_files(&self, id: ServerId, ch: ChannelId, paths: Vec<PathBuf>, caption: &str, cloud: bool) -> Result<bool, NodeError> {
         let mut lines = vec![];
-        let mut fell_back = false;
+        let mut to_cloud: Vec<([u8; 16], PathBuf)> = vec![];
         for p in paths.iter().take(reaper_core::server::SERVER_CLOUD_ATTS) {
-            let (a, fb) = self.build_server_att(id, ch, p, cloud).await?;
-            fell_back |= fb;
+            let a = self.build_server_att(id, p).await?;
+            if cloud && self.inner.cloud_att_allowed(id, ch, p) { to_cloud.push((a.id, p.clone())); }
             lines.push(a.line());
         }
         let mut body = String::new();
         if !caption.trim().is_empty() { body.push_str(caption.trim()); }
         for l in lines { if !body.is_empty() { body.push('\n'); } body.push_str(&l); }
         if body.is_empty() { return Ok(false); }
-        self.post(id, ch, &body).map(|_| fell_back)
+        let mid = self.post(id, ch, &body)?;
+        let want = !to_cloud.is_empty();
+        if want { self.inner.clone().spawn_cloud_atts(id, mid, to_cloud); }
+        Ok(want)
     }
 
     /// Build one server attachment from a file: content-address it (id + key from the bytes, streamed
-    /// so a big file isn't held in memory), remember it locally, and - when `cloud` is set and it's an
-    /// eligible image/GIF the host may cloud-store - upload it (falling back to P2P if that fails or
-    /// the cap is reached). Content-addressing means the SAME file posted again, by anyone, over P2P or
-    /// cloud, gets the same id, so peers reuse their copy and cloud uploads are deduplicated.
-    async fn build_server_att(&self, id: ServerId, ch: ChannelId, path: &Path, cloud: bool) -> Result<(ServerAtt, bool), NodeError> {
+    /// so a big file isn't held in memory) and remember it locally. The cloud upload (if any) happens
+    /// separately in the background. Content-addressing means the SAME file posted again, by anyone,
+    /// over P2P or cloud, gets the same id, so peers reuse their copy and cloud uploads are deduplicated.
+    async fn build_server_att(&self, id: ServerId, path: &Path) -> Result<ServerAtt, NodeError> {
         let i = &self.inner;
         let md = std::fs::metadata(path)?;
         if !md.is_file() { return Err(NodeError::other("that's not a file")); }
@@ -70,18 +77,10 @@ impl Node {
         let att_id: [u8; 16] = digest.as_bytes()[..16].try_into().unwrap();
         let key: [u8; 32] = blake3::derive_key("reaper-server-att-key-v1", digest.as_bytes());
         let name: String = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into()).chars().take(120).collect();
-        let mut a = ServerAtt { id: att_id, name, size: md.len(), mime: crate::files::mime_for(path).into(), key, cloud: None };
-        let mut fell_back = false;
-        if cloud && i.cloud_att_allowed(id, ch, path) {
-            match i.upload_server_att(id, &a, path).await {
-                Ok(Some(ep)) => a.cloud = Some(ep),
-                Ok(None) => {}
-                Err(e) => { tracing::warn!("cloud upload for {}: {e} (keeping it P2P)", a.name); fell_back = true; }
-            }
-        }
+        let a = ServerAtt { id: att_id, name, size: md.len(), mime: crate::files::mime_for(path).into(), key, cloud: None };
         i.st().ext6.local_atts.insert(a.id, (id, path.to_path_buf(), a.clone()));
         i.save();
-        Ok((a, fell_back))
+        Ok(a)
     }
     /// Would this file go in the server's cloud bulletin (instead of only P2P)?
     pub fn goes_in_bulletin(&self, id: ServerId, ch: ChannelId, path: &Path) -> bool {
@@ -182,6 +181,49 @@ impl Inner {
         let name = a.id.iter().map(|b| format!("{b:02x}")).collect::<String>();
         store.put_text_in(&crate::boards::folder_of(&id), &name, &sealed).await?;
         Ok(Some(store.share(&name).await?))
+    }
+
+    /// Upload each attachment of a just-posted message to my cloud in the background, then attach the
+    /// cloud locator to the message so members can fetch it from the cloud. Keeps the UI instant: the
+    /// message is already posted P2P; this only adds the cloud copy when it's ready.
+    pub(crate) fn spawn_cloud_atts(self: std::sync::Arc<Self>, id: ServerId, mid: [u8; 16], atts: Vec<([u8; 16], PathBuf)>) {
+        tokio::spawn(async move {
+            let mut eps: std::collections::HashMap<[u8; 16], reaper_core::mailbox::Endpoint> = std::collections::HashMap::new();
+            for (aid, path) in atts {
+                let a = self.st().ext6.local_atts.get(&aid).map(|x| x.2.clone());
+                let Some(a) = a else { continue };
+                match self.upload_server_att(id, &a, &path).await {
+                    Ok(Some(ep)) => { eps.insert(aid, ep); }
+                    Ok(None) => {}
+                    Err(e) => tracing::warn!("cloud upload for server file {}: {e} (it stays P2P)", a.name),
+                }
+            }
+            if !eps.is_empty() { self.attach_cloud_to_msg(id, mid, eps).await; }
+        });
+    }
+
+    /// Re-sign my already-posted message with the cloud locator(s) filled in, then re-publish so
+    /// members adopt the cloud copy (merge's cloud-upgrade rule replaces their P2P-only copy).
+    async fn attach_cloud_to_msg(self: &std::sync::Arc<Self>, id: ServerId, mid: [u8; 16], eps: std::collections::HashMap<[u8; 16], reaper_core::mailbox::Endpoint>) {
+        let me = self.identity.public();
+        {
+            let mut st = self.st();
+            let Some(s) = st.servers.iter_mut().find(|s| s.file.id() == id) else { return };
+            let Some(old) = s.file.messages.iter().find(|m| m.id == mid && m.author == me).cloned() else { return };
+            let (text, mut atts) = reaper_core::server::ServerAtt::split(&old.body);
+            let mut changed = false;
+            for a in atts.iter_mut() { if a.cloud.is_none() { if let Some(ep) = eps.get(&a.id) { a.cloud = Some(ep.clone()); changed = true; } } }
+            if !changed { return; }
+            let mut body = text.trim_end().to_string();
+            for a in &atts { if !body.is_empty() { body.push('\n'); } body.push_str(&a.line()); }
+            let nm = old.resigned(&self.identity, body);
+            if let Some(x) = s.file.messages.iter_mut().find(|m| m.id == mid) { *x = nm; }
+            for a in &atts { if let Some(ep) = &a.cloud { if let Some(la) = st.ext6.local_atts.get_mut(&a.id) { la.2.cloud = Some(ep.clone()); } } }
+        }
+        self.save();
+        self.emit(Event::Server(id));
+        // Re-publish my bulletin so offline/online members pick up the cloud locator from it.
+        let _ = self.publish_bulletin(id).await;
     }
     /// Host: the newest images posted in my community's normal channels, read from disk, for the bulletin.
     pub(crate) fn bulletin_images(&self, id: ServerId) -> Vec<([u8; 16], Vec<u8>)> {

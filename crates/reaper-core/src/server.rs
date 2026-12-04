@@ -316,6 +316,26 @@ impl ServerAtt {
     pub fn open_file(&self, data: &[u8]) -> Option<Vec<u8>> { open_blob(&self.key, data) }
 }
 
+/// True if `new_body` is the SAME message as `old_body` (same attachments, in order, and same caption)
+/// but with a cloud endpoint now set on an attachment that previously had none — i.e. a host's
+/// background cloud upload has finished. Lets a member replace its P2P-only copy with the
+/// cloud-reachable one (so it can fetch the attachment from the cloud while the host is offline).
+pub fn att_cloud_upgrade(old_body: &str, new_body: &str) -> bool {
+    let (ot, oa) = ServerAtt::split(old_body);
+    let (nt, na) = ServerAtt::split(new_body);
+    if ot != nt || oa.is_empty() || oa.len() != na.len() { return false; }
+    let mut upgraded = false;
+    for (o, n) in oa.iter().zip(na.iter()) {
+        if o.id != n.id { return false; }
+        match (&o.cloud, &n.cloud) {
+            (None, Some(_)) => upgraded = true,     // newly in the cloud: the upgrade we allow
+            (a, b) if a == b => {}                   // unchanged
+            _ => return false,                       // any other cloud change is not an upgrade
+        }
+    }
+    upgraded
+}
+
 /// Server names starting with this are communities: no member limit, only the owner posts in normal
 /// channels, everyone else talks in threads (channels starting with `THREAD_PREFIX`). Members only
 /// connect to people who have the same thread open; the owner's cloud bulletin carries the rest.
@@ -748,6 +768,14 @@ impl ServerMsg {
         m.sig = me.sign(&m.signing_bytes());
         m
     }
+    /// The same message (same id/channel/author/time) with a new body, re-signed by its author. Used
+    /// to attach a cloud locator to an attachment once a background cloud upload finishes, so the post
+    /// appears instantly and members pick up the cloud copy when it's ready.
+    pub fn resigned(&self, me: &Identity, body: String) -> ServerMsg {
+        let mut m = ServerMsg { id: self.id, channel: self.channel, author: me.public(), author_name: self.author_name.clone(), sent_at: self.sent_at, body, sig: vec![] };
+        m.sig = me.sign(&m.signing_bytes());
+        m
+    }
     pub fn verify(&self) -> Result<()> {
         if self.body.len() > MAX_MSG || self.body.trim().is_empty() { return Err(Error::FriendString("bad message")); }
         self.author.verify(&self.signing_bytes(), &self.sig)
@@ -1028,7 +1056,13 @@ impl ServerFile {
         let known: Vec<ChannelId> = self.channels().iter().map(|c| c.id).collect();
         msgs.sort_by_key(|m| !known.contains(&m.channel)); // thread starters before their replies
         for m in msgs {
-            if self.messages.iter().any(|x| x.id == m.id) { continue; }
+            if let Some(x) = self.messages.iter_mut().find(|x| x.id == m.id) {
+                // A cloud-upgraded re-send of a message we already have (its attachment reached the
+                // host's cloud): adopt it so we can fetch from the cloud. Author-signed, strictly
+                // additive (a cloud locator appears where there was none); never re-announced as new.
+                if m.author == x.author && m.verify().is_ok() && att_cloud_upgrade(&x.body, &m.body) { *x = m; }
+                continue;
+            }
             if !self.may_post(&m.author, &m.channel) { continue; }
             // Communities have too many members to always know everyone's ticket: a valid signature is enough there.
             // (Anarchy: posts travel hop by hop, maybe ahead of their author's ticket: a valid signature is enough too.)
