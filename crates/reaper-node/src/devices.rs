@@ -62,6 +62,9 @@ enum SibMsg {
     /// A friend request accepted, removed, ...
     Request { id: PublicId, state: FriendState },
     Dm(Box<ChatMsg>),
+    /// A DM with `contact` (0) was deleted (id 1): remove it and tombstone it, so a stale device
+    /// catching up drops its copy instead of re-adding the message.
+    DeleteDm(PublicId, [u8; 16]),
     Profile(Box<Profile>),
     /// A server (new to the other device, or its settings/members/key changed). Messages separately.
     Server { file: Box<ServerFile>, layout: Option<Layout>, keys: Option<ServerKeys>, left: bool, muted: bool },
@@ -109,6 +112,9 @@ struct SibSync {
     relay: HashMap<PublicId, [u8; 32]>,
     gifs: HashSet<[u8; 32]>,
     invites: HashSet<[u8; 32]>,
+    /// Deleted-DM ids (tombstones) this sibling has already been told about.
+    #[serde(default)]
+    tombs: HashSet<[u8; 16]>,
 }
 /// My settings without what's per device (folders, audio devices, status): what my devices share.
 pub(crate) fn settings_digest(s: &reaper_core::settings::Settings) -> [u8; 32] {
@@ -142,6 +148,9 @@ fn snapshot(st: &State) -> SibSync {
         relay: HashMap::new(),
         gifs: HashSet::new(),
         invites: st.pending_invites.iter().map(|p| p.invite.invite_x25519).collect(),
+        // A freshly linked device gets a full snapshot that already excludes deleted DMs, so it needs
+        // no DeleteDm for deletes that happened before it existed.
+        tombs: st.ext.tombstones.values().flat_map(|v| v.iter().map(|(id, _)| *id)).collect(),
     }
 }
 
@@ -556,6 +565,16 @@ impl Inner {
                 // Forget ids of messages that are gone (keeps the set the size of the history).
                 let live: HashSet<[u8; 16]> = st.messages.iter().map(|m| m.id).collect();
                 have.msgs.retain(|id| live.contains(id));
+                // Deletes the sibling hasn't been told about yet (so a stale device drops its copy on
+                // catch-up instead of re-adding the message). Reconciled every pass against my tombstones.
+                let mut tomb_live: HashSet<[u8; 16]> = HashSet::new();
+                for (contact, ts) in st.ext.tombstones.iter() {
+                    for (mid, _) in ts {
+                        tomb_live.insert(*mid);
+                        if have.tombs.insert(*mid) { out.push(SibMsg::DeleteDm(*contact, *mid)); }
+                    }
+                }
+                have.tombs.retain(|id| tomb_live.contains(id));
                 // Servers: settings/members/key when they change, and the messages it doesn't have.
                 let mut srv_out = vec![];
                 for s in st.servers.iter() {
@@ -814,7 +833,8 @@ impl Inner {
                 let (cid, mid) = (msg.contact, msg.id);
                 let fresh = {
                     let mut st = self.st();
-                    if !st.contacts.contains_key(&cid) || st.messages.iter().any(|m| m.id == mid && m.contact == cid) { false } else {
+                    // A stale sibling may resend a message I've since deleted: refuse tombstoned ids.
+                    if Inner::is_tombstoned(&st, &cid, &mid) || !st.contacts.contains_key(&cid) || st.messages.iter().any(|m| m.id == mid && m.contact == cid) { false } else {
                         let at = msg.sent_at;
                         let pos = st.messages.iter().rposition(|m| m.sent_at <= at).map_or(0, |p| p + 1);
                         st.messages.insert(pos, *msg);
@@ -826,6 +846,20 @@ impl Inner {
                     }
                 };
                 if fresh { self.save(); self.emit(Event::Message(cid, mid)); }
+            }
+            SibMsg::DeleteDm(cid, mid) => {
+                {
+                    let mut st = self.st();
+                    st.messages.retain(|m| !(m.id == mid && m.contact == cid));
+                    Inner::tombstone(&mut st, cid, mid);
+                    // Mark it known for this sibling, and don't resend the DM back to it.
+                    let mut have: SibSync = st.ext7.get(&key).unwrap_or_default();
+                    have.tombs.insert(mid);
+                    have.msgs.insert(mid);
+                    st.ext7.set(&key, &have);
+                }
+                self.save();
+                self.emit(Event::MessageDeleted(cid, mid));
             }
             SibMsg::Server { file, layout, keys, left, muted } => {
                 let id = file.id();

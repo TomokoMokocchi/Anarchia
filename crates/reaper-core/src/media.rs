@@ -66,11 +66,16 @@ impl JitterBuffer {
             self.primed = true;
             self.next = self.q.keys().next().copied();
         }
-        let n = match self.next { Some(n) => n, None => return Playout::NotReady };
+        let n = match self.next { Some(n) => n, None => { self.primed = false; return Playout::NotReady; } };
         if let Some(d) = self.q.remove(&n) { self.next = Some(n + 1); return Playout::Frame(d); }
         match self.q.keys().next_back() {
+            // Enough later frames are queued that `n` must be lost: conceal it and move on.
             Some(&newest) if newest.saturating_sub(n) >= self.target as u64 => { self.next = Some(n + 1); Playout::Lost }
-            _ => Playout::NotReady,
+            // `n` is just late but some frames are still queued: keep the cushion and wait for it.
+            Some(_) => Playout::NotReady,
+            // Fully drained (underrun): re-prime so we rebuild the jitter cushion before playing
+            // again, instead of chasing each frame the instant it arrives (which chops speech).
+            None => { self.primed = false; Playout::NotReady }
         }
     }
 }
@@ -98,6 +103,34 @@ impl<T> LatestFrame<T> {
     pub fn new() -> Self { Self { slot: None, dropped: 0, sent: 0 } }
     pub fn submit(&mut self, f: T) { if self.slot.replace(f).is_some() { self.dropped += 1; } }
     pub fn take(&mut self) -> Option<T> { let f = self.slot.take(); if f.is_some() { self.sent += 1; } f }
+}
+
+#[cfg(test)]
+mod jitter_tests {
+    use super::*;
+    fn f(j: &mut JitterBuffer) -> Playout { j.pop() }
+    #[test]
+    fn primes_then_plays_in_order() {
+        let mut j = JitterBuffer::new(3, 10);
+        j.push(0, vec![0]); j.push(1, vec![1]);
+        assert_eq!(f(&mut j), Playout::NotReady); // under target, still priming
+        j.push(2, vec![2]);
+        assert_eq!(f(&mut j), Playout::Frame(vec![0]));
+        assert_eq!(f(&mut j), Playout::Frame(vec![1]));
+        assert_eq!(f(&mut j), Playout::Frame(vec![2]));
+    }
+    #[test]
+    fn reprimes_after_a_full_underrun() {
+        let mut j = JitterBuffer::new(3, 10);
+        for s in 0..3 { j.push(s, vec![s as u8]); }
+        for _ in 0..3 { let _ = f(&mut j); } // drain the three primed frames
+        // Drained: must wait and rebuild the cushion, not chase single frames.
+        assert_eq!(f(&mut j), Playout::NotReady);
+        j.push(3, vec![3]); j.push(4, vec![4]);
+        assert_eq!(f(&mut j), Playout::NotReady); // still under target → keeps buffering
+        j.push(5, vec![5]);
+        assert_eq!(f(&mut j), Playout::Frame(vec![3])); // re-primed, plays from the rebuilt cushion
+    }
 }
 
 /// Steps quality down quickly, back up slowly. Feed it once per second.

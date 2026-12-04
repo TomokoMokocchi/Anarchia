@@ -18,6 +18,8 @@ fn start(net: &Arc<MemNet>, cloud: &Arc<MemCloud>, dir: &Path, name: &str, onion
     let cfg = NodeConfig { backup_reader: Some(cloud.clone()), tick: Some(Duration::from_millis(100)), backup_grace_secs: Some(0), ..Default::default() };
     let (node, ev) = Node::open(dir, "pw", name, tr, rx, cfg).unwrap();
     node.set_backup_store(Some(cloud.store(name)));
+    // Cloud comments now default OFF (opt-in); these tests exercise the comment path, so turn it on.
+    node.set_drive_comments_enabled(true);
     let mut s = node.settings();
     s.mailbox_poll_secs = 1;
     node.set_settings(s);

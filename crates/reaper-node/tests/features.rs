@@ -13,12 +13,16 @@ type Events = UnboundedReceiver<Event>;
 fn start(net: &Arc<MemNet>, dir: &Path, name: &str, onion: &str) -> (Node, Events) {
     let (tr, incoming) = net.host(onion);
     let cfg = NodeConfig { tick: Some(Duration::from_millis(200)), ..Default::default() };
-    Node::open(dir, "passphrase1", name, tr, incoming, cfg).unwrap()
+    let (node, ev) = Node::open(dir, "passphrase1", name, tr, incoming, cfg).unwrap();
+    node.set_drive_comments_enabled(true); // comments now default OFF; these tests exercise them
+    (node, ev)
 }
 fn start_cloud(net: &Arc<MemNet>, cloud: &Arc<MemCloud>, dir: &Path, name: &str, onion: &str) -> (Node, Events) {
     let (tr, incoming) = net.host(onion);
     let cfg = NodeConfig { tick: Some(Duration::from_millis(200)), backup_reader: Some(cloud.clone()), ..Default::default() };
-    Node::open(dir, "passphrase1", name, tr, incoming, cfg).unwrap()
+    let (node, ev) = Node::open(dir, "passphrase1", name, tr, incoming, cfg).unwrap();
+    node.set_drive_comments_enabled(true); // comments now default OFF; these tests exercise them
+    (node, ev)
 }
 
 async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {

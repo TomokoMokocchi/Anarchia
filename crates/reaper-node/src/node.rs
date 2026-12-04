@@ -624,9 +624,11 @@ impl Node {
         let i = &self.inner;
         {
             let mut st = i.st();
-            let incoming = st.messages.iter().any(|m| m.id == id && m.contact == to && !m.outgoing);
             st.messages.retain(|m| !(m.id == id && m.contact == to));
-            if incoming { st.ext.tombstones.entry(to).or_default().push((id, now())); }
+            // Tombstone BOTH directions: it stops the peer re-sending (incoming) and, just as
+            // important, stops a stale sibling device re-adding the message to me and re-sending it
+            // back out when it reconnects (my siblings learn the delete via the sibling diff).
+            Inner::tombstone(&mut st, to, id);
         }
         i.save();
         if i.st().contacts.get(&to).map_or(false, |c| c.accepted() && !c.blocked) { i.send_durable(to, Payload::Delete { msg_id: id }, None)?; }
@@ -928,6 +930,15 @@ impl Inner {
         Some((c.onion.clone(), c.session.route_tag(c.session.is_initiator())))
     }
 
+    /// Remember that a DM with `contact` was deleted, so it's never re-added (by a resending peer or
+    /// a stale sibling) and the delete reaches my other devices through the sibling diff. De-duped.
+    pub(crate) fn tombstone(st: &mut State, contact: PublicId, id: MsgId) {
+        let v = st.ext.tombstones.entry(contact).or_default();
+        if !v.iter().any(|(mid, _)| *mid == id) { v.push((id, now())); }
+    }
+    pub(crate) fn is_tombstoned(st: &State, contact: &PublicId, id: &MsgId) -> bool {
+        st.ext.tombstones.get(contact).map_or(false, |v| v.iter().any(|(mid, _)| mid == id))
+    }
     fn profile_version(st: &State) -> (u64, u64) { (st.ext7.get::<u64>("card_at").unwrap_or(0), st.ext6.my_pic_at) }
     fn profile_key(id: PublicId) -> String { format!("profsent:{}", id.0.iter().map(|b| format!("{b:02x}")).collect::<String>()) }
     pub(crate) fn profile_sent(&self, id: PublicId) -> bool { let st = self.st(); st.ext7.get::<(u64, u64)>(&Self::profile_key(id)) == Some(Self::profile_version(&st)) }
@@ -1498,13 +1509,15 @@ impl Inner {
             }
             Payload::Receipt { msg_id, read } => { if read { self.set_state(id, msg_id, MsgState::Read); } }
             Payload::Delete { msg_id } => {
-                let removed = {
+                {
                     let mut st = self.st();
-                    let n = st.messages.len();
                     st.messages.retain(|m| !(m.id == msg_id && m.contact == id && !m.outgoing));
-                    st.messages.len() != n
-                };
-                if removed { self.save(); self.emit(Event::MessageDeleted(id, msg_id)); }
+                    // Tombstone even if I don't have it right now: a stale sibling may still hold it,
+                    // and the sibling diff carries the delete to my other devices.
+                    Inner::tombstone(&mut st, id, msg_id);
+                }
+                self.save();
+                self.emit(Event::MessageDeleted(id, msg_id));
             }
             Payload::Typing => self.emit(Event::Typing(id)),
             Payload::Presence(s) => { self.presence.lock().unwrap().insert(id, (s, now())); self.emit(Event::Presence(id, s)); }
