@@ -260,6 +260,14 @@ pub(crate) struct Inner {
     pub(crate) limits: crate::ratelimit::Limits,
     pub(crate) pics: crate::member_pics::Pics,
     pub(crate) transfer: Mutex<Option<crate::transfer::Outgoing>>,
+    /// On-demand ephemeral downloads (runtime only). `open_conv` = the conversation showing in the UI
+    /// (conv_key: DM = contact id hex, server = "<server hex>/<channel hex>"); `conv_seen` = when each
+    /// conversation was last open. A file auto-downloaded on demand is kept while its conversation is
+    /// open and for a grace period after leaving, then swept — unless it's open in the player.
+    pub(crate) open_conv: Mutex<Option<String>>,
+    pub(crate) conv_seen: Mutex<HashMap<String, u64>>,
+    /// Attachments open in the browser/player right now: never swept while open.
+    pub(crate) media_open: Mutex<HashSet<[u8; 16]>>,
     /// So threads outside the runtime (audio/capture callbacks) can start tasks.
     pub(crate) rt: tokio::runtime::Handle,
 }
@@ -335,6 +343,7 @@ impl Node {
             next_conn: AtomicU64::new(1), shutdown: watch::channel(false).0,
             store: RwLock::new(None), raw_store: RwLock::new(None), last_poll: Default::default(), friend_active: Default::default(), srv_list_at: Mutex::new(0), inbox_at: Mutex::new(0), queue_busy: Default::default(), gif_at: Mutex::new(0), sib_alive: Default::default(), sib_alive_sent: Mutex::new(0), was_writer: Default::default(), started_at: now(), repos_busy: Default::default(), gif_busy: Default::default(), gifs_pulled: Default::default(), sib_at: Mutex::new(0), sib_busy: Default::default(), ca_busy: Default::default(), old_copy_removed: Default::default(), comments_checked: Default::default(), restoring: Default::default(), to_scan: Mutex::new(None), backup_busy: AsyncMutex::new(()),
             files: Default::default(), servers_rt: Default::default(), calls: Default::default(), voice: Default::default(), threads: Default::default(), repos: Default::default(), limits: Default::default(), pics: Default::default(), transfer: Mutex::new(None),
+            open_conv: Default::default(), conv_seen: Default::default(), media_open: Default::default(),
             rt: tokio::runtime::Handle::current(),
         });
         tokio::spawn(inner.clone().accept_loop(incoming));
@@ -1929,7 +1938,7 @@ impl Inner {
             }
             if t.saturating_sub(last_hb) >= HEARTBEAT_SECS { last_hb = t; self.heartbeat().await; }
             self.voice_tick();
-            if t.saturating_sub(last_sweep) >= 60 { last_sweep = t; self.sweep_files(); self.sweep_messages(); let i = self.clone(); tokio::spawn(async move { i.backup_everyone().await; i.pull_profile_cloud().await; i.fetch_friend_profiles(None).await; }); }
+            if t.saturating_sub(last_sweep) >= 60 { last_sweep = t; self.sweep_files(); self.sweep_messages(); self.clone().sweep_ephemeral(); let i = self.clone(); tokio::spawn(async move { i.backup_everyone().await; i.pull_profile_cloud().await; i.fetch_friend_profiles(None).await; }); }
             if t.saturating_sub(last_srv) >= if self.fast() { 1 } else { 20 } { last_srv = t; let i = self.clone(); tokio::spawn(async move { i.sync_all_servers(false).await; i.ensure_bulletins().await; i.poll_bulletins().await; }); }
             { let i = self.clone(); tokio::spawn(async move { i.community_tick().await; }); }
             if !self.repos_busy.swap(true, Ordering::SeqCst) { let i = self.clone(); tokio::spawn(async move { i.repos_tick(t).await; i.repos_busy.store(false, Ordering::SeqCst); }); }

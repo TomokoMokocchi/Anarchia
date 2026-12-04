@@ -1314,6 +1314,17 @@ impl App {
     fn sync_open_thread(&mut self, node: &Node) {
         // Which channel is on screen (paces the P2P fallback for announcements).
         node.set_viewing(match self.view { View::Server(s, c) => Some((s, c)), _ => None });
+        // On-demand downloads: which conversation is open (its ephemeral files survive; others start
+        // their countdown). Only when on-demand is on, to avoid needless churn.
+        if node.on_demand() {
+            node.note_open_conversation(match self.view {
+                View::Dm(id) => Some(Node::dm_conv_key(id)),
+                View::Server(s, c) => Some(Node::server_conv_key(s, c)),
+                _ => None,
+            });
+            // Videos open in a player right now are never swept while open.
+            node.set_open_media(self.videos.keys().copied().collect());
+        }
         let want = match self.view { View::Server(s, c) => node.thread_starter(s, c).map(|m| (s, m.id)), _ => None };
         if want == self.open_thread { return; }
         if let Some((s, t)) = self.open_thread.take() { node.close_thread(s, t); }

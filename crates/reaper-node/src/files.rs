@@ -139,6 +139,9 @@ impl Inner {
         if self.reuse_existing(from, att) { return; }
         let Some(a) = self.find_att(from, msg, att) else { return };
         if self.st().settings.auto_download.decide(&a.offer.mime, a.offer.size) == DownloadDecision::Auto {
+            // On-demand: this auto-download is ephemeral, tagged to the DM it belongs to, so it's
+            // swept a few minutes after the user leaves that DM (unless it's open in a player).
+            if self.on_demand() { self.note_ephemeral(att, Node::dm_conv_key(from)); }
             let i = self.clone();
             tokio::spawn(async move { let _ = i.fetch_file(from, msg, att).await; });
         }

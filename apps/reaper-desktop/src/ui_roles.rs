@@ -374,6 +374,12 @@ impl App {
         if !text.trim().is_empty() { self.message_body(ui, key, &text, theirs); }
         for a in atts { self.server_att_card(ui, node, sid, author, &a); }
     }
+    /// On-demand: an auto-fetched channel file is ephemeral, tied to the channel on screen, so it's
+    /// swept a few minutes after the user leaves it. Explicit "Download" fetches are never tagged.
+    fn tag_ephemeral_here(&self, node: &Node, att: [u8; 16]) {
+        if !node.on_demand() { return; }
+        if let View::Server(s, c) = self.view { node.note_ephemeral(att, Node::server_conv_key(s, c)); }
+    }
     fn server_att_card(&mut self, ui: &mut egui::Ui, node: &Node, sid: ServerId, author: PublicId, a: &ServerAtt) {
         let ctx = ui.ctx().clone();
         let path = node.server_att_path(&a.id);
@@ -386,11 +392,11 @@ impl App {
         // images/GIFs): everyone, the poster included, fetches it from there even while they're offline.
         let in_cloud = a.cloud.is_some();
         let from_bulletin = !in_cloud && author != node.my_id() && self.server(sid).map_or(false, |s| s.is_community && s.owner == author) && image && a.size <= reaper_core::server::BULLETIN_IMAGE_MAX;
-        if path.is_none() && in_cloud && image && a.size <= 8 * 1024 * 1024 && !node.is_downloading(&a.id) && self.auto_fetched.insert(a.id) { node.download_server_att(sid, author, a.clone()); }
+        if path.is_none() && in_cloud && image && a.size <= 8 * 1024 * 1024 && !node.is_downloading(&a.id) && self.auto_fetched.insert(a.id) { node.download_server_att(sid, author, a.clone()); self.tag_ephemeral_here(node, a.id); }
         // Waiting for the host's bulletin: if it hasn't brought it within 20 s, fetch it from the host.
         let waited = self.att_seen.entry(a.id).or_insert_with(std::time::Instant::now).elapsed() > std::time::Duration::from_secs(20);
         let from_bulletin = from_bulletin && !waited;
-        if path.is_none() && image && !from_bulletin && a.size <= 8 * 1024 * 1024 && !node.is_downloading(&a.id) && self.auto_fetched.insert(a.id) { node.download_server_att(sid, author, a.clone()); }
+        if path.is_none() && image && !from_bulletin && a.size <= 8 * 1024 * 1024 && !node.is_downloading(&a.id) && self.auto_fetched.insert(a.id) { node.download_server_att(sid, author, a.clone()); self.tag_ephemeral_here(node, a.id); }
         if let (true, Some(p)) = (image, path.as_ref()) {
             if let Some(img) = self.images.get(&ctx, p) {
                 let max_w = ui.available_width().min(400.0);

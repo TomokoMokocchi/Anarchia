@@ -595,6 +595,12 @@ impl App {
         if ui.button(tr("Clear all downloaded files")).clicked() { let freed = node.clear_downloads(); self.toast(trf("Freed {n} of downloads", &[("n", &human_size(freed))])); }
 
         ui.add_space(10.0);
+        ui.label(egui::RichText::new(tr("ON-DEMAND DOWNLOADS")).small().strong().color(MUTED));
+        let mut od = node.on_demand();
+        if ui.checkbox(&mut od, tr("Download files only while viewing, delete after leaving")).changed() { node.set_on_demand(od); }
+        ui.label(egui::RichText::new(tr("Files under the auto-download cap are fetched while you're in a chat or channel and removed a few minutes after you leave it (a file open in the player is kept). Great for small devices; nothing is synced to your other devices.")).small().color(MUTED));
+
+        ui.add_space(10.0);
         ui.label(egui::RichText::new(tr("IMAGE CACHE")).small().strong().color(MUTED));
         ui.label(egui::RichText::new(tr("Pasted images and images you receive are kept in a cache and deleted after this many days.")).small().color(MUTED));
         let mut never = self.settings.image_cache_days.is_none();
