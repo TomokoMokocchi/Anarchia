@@ -785,6 +785,17 @@ impl Node {
         self.inner.sweep_messages();
         self.inner.emit(Event::ContactUpdated(id));
     }
+    /// Drop (and don't keep) messages in this DM sent before `before` (unix seconds). LOCAL to this
+    /// device only — never synced to other devices; a storage saver for a long history. Clears
+    /// matching messages now (burned ones included). None removes the cutoff.
+    pub fn set_history_cutoff(&self, id: PublicId, before: Option<u64>) {
+        { let mut st = self.inner.st(); let k = format!("dmhist:{}", conv_key(&id)); match before { Some(t) => st.ext7.set(&k, &t), None => { st.ext7.kv.remove(&k); } } }
+        self.inner.save();
+        self.inner.sweep_messages();
+        self.inner.emit(Event::ContactUpdated(id));
+    }
+    /// This DM's local "hide history before" cutoff (unix seconds), if set.
+    pub fn history_cutoff(&self, id: PublicId) -> Option<u64> { self.inner.st().ext7.get::<u64>(&format!("dmhist:{}", conv_key(&id))) }
 
     // ---------- storage ----------
     pub(crate) fn free_disk(dir: &Path) -> Option<u64> { fs4::available_space(dir).ok() }
@@ -1103,7 +1114,13 @@ impl Inner {
             let mut st = self.st();
             let ad = st.settings.auto_delete.clone();
             let ids: Vec<PublicId> = st.contacts.keys().copied().collect();
-            let cut: HashMap<PublicId, u64> = ids.into_iter().filter_map(|id| ad.message_cutoff(&conv_key(&id), t).map(|c| (id, c))).collect();
+            // Each DM's cutoff = the later of its rolling auto-delete and its local "hide before" date.
+            let cut: HashMap<PublicId, u64> = ids.into_iter().filter_map(|id| {
+                let k = conv_key(&id);
+                let roll = ad.message_cutoff(&k, t);
+                let abs = st.ext7.get::<u64>(&format!("dmhist:{k}"));
+                roll.into_iter().chain(abs).max().map(|c| (id, c))
+            }).collect();
             let mut gone: Vec<(PublicId, MsgId, bool)> = vec![];
             if !cut.is_empty() {
                 st.messages.retain(|m| match cut.get(&m.contact) { Some(c) if m.sent_at < *c && !(m.outgoing && m.state == MsgState::Queued) => { gone.push((m.contact, m.id, m.outgoing)); false } _ => true });

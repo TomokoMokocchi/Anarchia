@@ -426,6 +426,15 @@ impl App {
             }
             ui.label(egui::RichText::new(tr("Deletes your copy only, like a timer on this chat.")).small().color(DIM));
         });
+        ui.menu_button(tr("Clear old history (this device)"), |ui| {
+            ui.label(egui::RichText::new(tr("Deletes older messages here and keeps them from coming back on this device. Never syncs to your other devices.")).small().color(DIM));
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let set = node.history_cutoff(c.id).is_some();
+            for (days, label) in [(30u64, tr("Older than 1 month")), (90, tr("Older than 3 months")), (180, tr("Older than 6 months")), (365, tr("Older than 1 year"))] {
+                if ui.button(label).clicked() { node.set_history_cutoff(c.id, Some(now.saturating_sub(days * 86_400))); self.dirty = true; ui.close_menu(); }
+            }
+            if set && ui.button(tr("Keep everything (clear this)")).clicked() { node.set_history_cutoff(c.id, None); self.dirty = true; ui.close_menu(); }
+        });
         if ui.button(if c.muted { tr("Unmute conversation") } else { tr("Mute conversation") }).clicked() { node.set_muted(c.id, !c.muted); self.dirty = true; ui.close_menu(); }
         if c.request == FriendState::Accepted {
             if ui.button(tr("Safety number")).clicked() { self.safety_for = Some(c.id); ui.close_menu(); }
