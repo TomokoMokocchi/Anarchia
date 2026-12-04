@@ -304,18 +304,10 @@ mod desktop {
 
         /// Take keyboard focus away from the web view (without hiding or moving it), so the app's own
         /// address bar receives typing, Ctrl+A, etc. while the page stays visible. Called each frame the
-        /// address bar is focused. Linux: clear the GTK window's focus widget.
+        /// address bar is focused. `focus_parent` is cross-platform (Windows SetFocus to the parent HWND,
+        /// Linux GTK, macOS first-responder) — the earlier Linux-only version was a no-op on Windows.
         pub fn release_focus(&self) {
-            #[cfg(target_os = "linux")]
-            {
-                use gtk::prelude::*;
-                use wry::WebViewExtUnix;
-                if let Some(top) = self.view.webview().toplevel() {
-                    if let Ok(win) = top.downcast::<gtk::Window>() {
-                        win.set_focus(gtk::Widget::NONE);
-                    }
-                }
-            }
+            let _ = self.view.focus_parent();
         }
 
         /// The URL now in the address bar.
