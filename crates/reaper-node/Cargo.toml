@@ -20,6 +20,9 @@ tracing = "0.1"
 blake3 = "1"
 base64 = "0.21"
 miniz_oxide = { version = "0.8", features = ["std"] }
+# Free disk space (cross-platform: statvfs on unix incl. iOS/Android, Win32 on Windows) for
+# storage-aware defaults and the storage display.
+fs4 = "0.13"
 
 [dev-dependencies]
 tempfile = "3"

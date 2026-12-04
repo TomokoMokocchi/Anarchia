@@ -145,6 +145,13 @@ pub struct NodeConfig {
 }
 
 pub(crate) fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
+/// Total size (bytes) of every file under a directory, following subfolders.
+fn dir_size(p: &Path) -> u64 {
+    std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| {
+        let p = e.path();
+        if p.is_dir() { dir_size(&p) } else { std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0) }
+    }).sum()
+}
 pub(crate) fn rand_id() -> MsgId { let mut b = [0u8; 16]; rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut b); b }
 
 /// Does `body` ping `name` by name (@name only, not @everyone: used where "everyone" is thousands of people)?
@@ -278,6 +285,24 @@ impl Node {
         if st.ext7.get::<bool>("up_rate_1mbps_v1") != Some(true) {
             if st.ext6.up_kbps == 0 { st.ext6.up_kbps = 1024; }
             st.ext7.set("up_rate_1mbps_v1", &true);
+            vault.save(&st)?;
+        }
+        // One-time: storage-aware defaults. The auto-download cap defaults to 20 MB; on a small device
+        // (under 15 GB free) it drops to 5 MB and downloaded files auto-delete after a day (5 years
+        // otherwise). Applied once, and only while the settings are still at the old defaults, so a
+        // user who has customised them keeps their choice. All of it stays user-adjustable.
+        if st.ext7.get::<bool>("storage_defaults_v1") != Some(true) {
+            const MIB: u64 = 1024 * 1024;
+            let small = Self::free_disk(dir).map_or(false, |f| f < 15 * 1024 * MIB);
+            let ad = &st.settings.auto_download;
+            if ad.images == 5 * MIB && ad.audio == 5 * MIB && ad.video == 0 && ad.other == 0 {
+                let cap = if small { 5 * MIB } else { 20 * MIB };
+                st.settings.auto_download = reaper_core::settings::AutoDownload { images: cap, audio: cap, video: cap, other: cap };
+            }
+            if st.settings.auto_delete.attachments_after_days.is_none() {
+                st.settings.auto_delete.attachments_after_days = Some(if small { 1 } else { 5 * 365 });
+            }
+            st.ext7.set("storage_defaults_v1", &true);
             vault.save(&st)?;
         }
         Ok(Self::start(dir, vault, st, transport, incoming, cfg))
@@ -759,6 +784,31 @@ impl Node {
         self.inner.save();
         self.inner.sweep_messages();
         self.inner.emit(Event::ContactUpdated(id));
+    }
+
+    // ---------- storage ----------
+    pub(crate) fn free_disk(dir: &Path) -> Option<u64> { fs4::available_space(dir).ok() }
+    /// Free space (bytes) on the drive my data/downloads live on, or None if it can't be read.
+    pub fn free_space(&self) -> Option<u64> { Self::free_disk(&self.inner.dir) }
+    /// Total size (bytes) of that drive, or None if it can't be read.
+    pub fn total_space(&self) -> Option<u64> { fs4::total_space(&self.inner.dir).ok() }
+    /// A "small storage" device (under 15 GB free): stricter download/retention defaults, and the
+    /// homepage + set-picture prompts nudge the user to save space.
+    pub fn is_small_device(&self) -> bool { self.free_space().map_or(false, |f| f < 15 * 1024 * 1024 * 1024) }
+    /// Bytes my downloaded files take on disk — the main thing the user can clear.
+    pub fn downloads_size(&self) -> u64 { dir_size(&self.inner.st().settings.attachments_dir) }
+    /// Delete every downloaded file (server attachments and chat files). Returns bytes freed.
+    pub fn clear_downloads(&self) -> u64 {
+        let dir = self.inner.st().settings.attachments_dir.clone();
+        let freed = dir_size(&dir);
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+        }
+        { let mut st = self.inner.st(); st.ext6.got_atts.clear(); }
+        self.inner.save();
+        self.inner.emit(Event::Transfer);
+        freed
     }
 
     /// Change my name/bio and tell every friend (and my servers).
