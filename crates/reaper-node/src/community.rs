@@ -1333,9 +1333,16 @@ impl Inner {
                 let mut st = self.st();
                 st.servers.iter_mut().find(|s| s.file.id() == id).map_or(false, |s| {
                     let host = s.file.meta.owner;
+                    // Only drop a missing host message from a channel the bulletin *demonstrably*
+                    // carried host messages for. A stale, partial or decode-emptied bulletin (valid
+                    // `at`, but `msgs` missing a whole channel) must NEVER wipe that channel - that
+                    // was the "announcement channels randomly hide everything" bug. A genuine single
+                    // deletion still propagates (the channel is still covered by its other messages),
+                    // and real deletions now ride in `extra.deletes` regardless.
+                    let covered: HashSet<ChannelId> = extra.msgs.iter().filter(|m| m.author == host).map(|m| m.channel).collect();
                     let normal: HashSet<ChannelId> = s.file.channels().iter().filter(|c| !server::is_thread_channel(&c.name) && !server::is_voice_channel(&c.name)).map(|c| c.id).collect();
                     let n = s.file.messages.len();
-                    s.file.messages.retain(|m| !(m.author == host && normal.contains(&m.channel) && m.sent_at + 30 < at && !listed.contains(&m.id)));
+                    s.file.messages.retain(|m| !(m.author == host && normal.contains(&m.channel) && covered.contains(&m.channel) && m.sent_at + 30 < at && !listed.contains(&m.id)));
                     n != s.file.messages.len()
                 })
             };
