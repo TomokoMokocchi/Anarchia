@@ -48,6 +48,14 @@ pub trait BackupStore: Send + Sync {
     /// `put_text` into a folder of its own (`folder`: hex, e.g. a server's id). Only Google Drive
     /// has folders here (inside the app's "Anarchia" folder); elsewhere it's just `put_text`.
     async fn put_text_in(&self, _folder: &str, name: &str, data: &[u8]) -> Result<(), BackupError> { self.put_text(name, data).await }
+    /// Create/overwrite `name` (in `folder`) from a file ON DISK, streaming it so the whole thing is
+    /// never held in memory. Used for bulletins that carry embedded images, which can be large. The
+    /// default reads the file and calls `put_text_in`; providers that support chunked/resumable
+    /// uploads override this to stream from disk.
+    async fn put_file(&self, folder: &str, name: &str, path: &std::path::Path) -> Result<(), BackupError> {
+        let data = std::fs::read(path).map_err(|e| BackupError::msg(e.to_string()))?;
+        self.put_text_in(folder, name, &data).await
+    }
     /// Make `name` readable (read-only) by whoever holds the returned locator.
     async fn share(&self, name: &str) -> Result<Endpoint, BackupError>;
     /// Delete the file, which also kills its share link.
@@ -73,6 +81,18 @@ pub trait BackupStore: Send + Sync {
 pub trait BackupReader: Send + Sync {
     /// `Ok(None)` = the file isn't there (not uploaded yet, or the friend turned backups off).
     async fn fetch(&self, ep: &Endpoint, max_bytes: usize) -> Result<Option<Vec<u8>>, BackupError>;
+    /// Fetch the byte range `[start, start+len)` of a shared file, so large files (bulletins with
+    /// embedded images, cloud attachments) stream to disk a window at a time and are NEVER held
+    /// whole in memory. Returns fewer than `len` bytes near end-of-file. The default fetches the
+    /// whole file (capped) and slices; real cloud readers override it with an HTTP `Range` request.
+    async fn fetch_range(&self, ep: &Endpoint, start: u64, len: usize) -> Result<Option<Vec<u8>>, BackupError> {
+        let end = start.saturating_add(len as u64);
+        Ok(self.fetch(ep, end as usize).await?.map(|d| {
+            let s = (start as usize).min(d.len());
+            let e = s.saturating_add(len).min(d.len());
+            d[s..e].to_vec()
+        }))
+    }
     /// The newest comment on a shared file (a time or other text that sorts later for newer
     /// ones), without an account. `Ok(None)` = no comments, or this reader/cloud can't tell.
     async fn newest_comment(&self, _ep: &Endpoint) -> Result<Option<String>, BackupError> { Ok(None) }

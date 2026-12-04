@@ -193,12 +193,13 @@ impl crate::node::Inner {
         };
         let mut all_ok = true;
         for (id, owner, ep, key) in todo {
-            match reader.fetch(&ep, 16 * 1024 * 1024).await {
-                Ok(Some(data)) => {
-                    if let Some((b, extra)) = reaper_core::server::BulletinFile::open_with_extra(&key, &data, &id, &owner) {
-                        if owner != me { self.on_remote_meta_pub(id, b.meta); }
-                        self.apply_bulletin_extra(id, b.at, extra).await;
-                    }
+            match crate::community::pull_bulletin_head(&*reader, &ep, &key, id, owner).await {
+                Ok(Some((b, extra, head_end))) => {
+                    if owner != me { self.on_remote_meta_pub(id, b.meta); }
+                    let imgs = extra.images.clone();
+                    let at = b.at;
+                    self.apply_bulletin_extra(id, at, extra).await;
+                    if head_end != u64::MAX && !imgs.is_empty() { self.stream_bulletin_images(id, &ep, key, &imgs, head_end).await; }
                 }
                 Ok(None) => {} // no bulletin (yet): nothing to restore
                 Err(e) => { tracing::warn!("restoring a server from the cloud: {e} (trying again)"); all_ok = false; continue; }

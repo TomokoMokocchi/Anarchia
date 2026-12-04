@@ -491,9 +491,10 @@ pub struct BulletinExtra {
     pub msgs: Vec<ServerMsg>,
     pub mailboxes: Vec<MailboxLink>,
     pub layout: Option<Layout>,
-    /// The host's newest images / small GIFs from normal channels: (attachment id, file bytes).
-    /// At most `BULLETIN_IMAGES`, each at most `BULLETIN_IMAGE_MAX`. Every other file goes P2P.
-    pub images: Vec<([u8; 16], Vec<u8>)>,
+    /// Index of the host's newest images / GIFs from normal channels. Only the index lives in the
+    /// sealed head; the bytes are appended to the bulletin file as sealed chunks (see `BulletinImg`)
+    /// and streamed to disk. At most `BULLETIN_IMAGES`, each at most `BULLETIN_IMAGE_MAX`.
+    pub images: Vec<BulletinImg>,
     /// Profile pictures (the host's). Written after this struct, so older readers ignore it.
     #[serde(skip)]
     pub pics: Vec<MemberPic>,
@@ -518,13 +519,55 @@ pub struct BulletinExtra {
 pub const BOARDS_MAX: usize = 320;
 pub const BOARDS_START: usize = 10;
 pub const BULLETIN_IMAGES: usize = 5;
-pub const BULLETIN_IMAGE_MAX: u64 = 2 * 1024 * 1024;
+/// Largest image/GIF the host may carry in the bulletin. The bytes are NEVER held whole in memory:
+/// they ride the bulletin file as independently-sealed chunks that the host appends from disk and
+/// every member streams straight to disk (see `bulletin_img_seal`/`bulletin_img_open`). So this can
+/// be large without hurting a server with thousands of members, each of whom only ever holds one
+/// `BULLETIN_CHUNK` in RAM at a time.
+pub const BULLETIN_IMAGE_MAX: u64 = 100 * 1024 * 1024;
+/// Plaintext size of one sealed bulletin-image chunk (kept small so neither side buffers a whole
+/// image). Each sealed chunk on the wire is this plus `SEAL_OVERHEAD` bytes.
+pub const BULLETIN_CHUNK: usize = 1024 * 1024;
+/// Largest the sealed bulletin HEAD (everything except image bytes: messages, tickets, links, the
+/// image index) may be. Bounds what a member reads into memory before it streams images to disk.
+pub const BULLETIN_HEAD_MAX: usize = 8 * 1024 * 1024;
+/// Bytes `seal_blob` adds to a plaintext: 24-byte XNonce + 16-byte Poly1305 tag.
+pub const SEAL_OVERHEAD: u64 = 40;
 /// A community host may store up to this many of their posted images/GIFs in their own cloud (as a
 /// per-post choice). Past this, new posts stay on the host's device (P2P) by default.
 pub const SERVER_CLOUD_ATTS: usize = 5;
-/// Largest image/GIF a host can put in their cloud this way (bulletin-embedded images are capped
-/// much smaller at `BULLETIN_IMAGE_MAX`; a standalone cloud blob can be bigger, e.g. an animated GIF).
-pub const SERVER_CLOUD_MAX: u64 = 25 * 1024 * 1024;
+/// Largest image/GIF a host can put in their cloud this way. Cloud attachments are transferred in
+/// `BULLETIN_CHUNK`-sized sealed chunks, streamed to disk on both ends, so this can be large (whole
+/// files are never held in RAM). Clients still check the declared size against free disk before
+/// writing.
+pub const SERVER_CLOUD_MAX: u64 = 1024 * 1024 * 1024;
+
+/// One image carried by a bulletin: just the index entry. The bytes are appended to the bulletin
+/// file after the sealed head, as `ceil(size / BULLETIN_CHUNK)` independently-sealed chunks, in the
+/// same order as this list, so a member can seek to and stream any image without reading the rest.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct BulletinImg { pub id: [u8; 16], pub name: String, pub mime: String, pub size: u64 }
+
+/// Per-chunk key for a bulletin image: the bulletin key, the attachment id, and the chunk index.
+fn bulletin_img_key(key: &[u8; 32], id: &[u8; 16], chunk: u64) -> [u8; 32] {
+    *blake3::keyed_hash(key, &[b"reaper-bulletin-img".as_slice(), id, &chunk.to_le_bytes()].concat()).as_bytes()
+}
+/// Seal one plaintext chunk of a bulletin image (host side, streamed from disk).
+pub fn bulletin_img_seal(key: &[u8; 32], id: &[u8; 16], chunk: u64, plain: &[u8]) -> Vec<u8> { seal_blob(&bulletin_img_key(key, id, chunk), plain) }
+/// Open one sealed chunk of a bulletin image (member side, streamed to disk). `None` = tampered/wrong key.
+pub fn bulletin_img_open(key: &[u8; 32], id: &[u8; 16], chunk: u64, data: &[u8]) -> Option<Vec<u8>> { open_blob(&bulletin_img_key(key, id, chunk), data) }
+/// How many chunks an image of `size` bytes takes.
+pub fn bulletin_img_chunks(size: u64) -> u64 { if size == 0 { 1 } else { (size + BULLETIN_CHUNK as u64 - 1) / BULLETIN_CHUNK as u64 } }
+/// Total on-the-wire length of an image's sealed-chunk segment in the bulletin file.
+pub fn bulletin_img_seg_len(size: u64) -> u64 { size + SEAL_OVERHEAD * bulletin_img_chunks(size) }
+/// Sealed length of chunk `chunk` of an image of `size` bytes (the last chunk is shorter).
+pub fn bulletin_img_chunk_len(size: u64, chunk: u64) -> u64 {
+    let c = BULLETIN_CHUNK as u64;
+    let plain = (size - chunk * c).min(c);
+    plain + SEAL_OVERHEAD
+}
+
+/// A bulletin extra from before `images` existed.
 /// A bulletin extra from before `images` existed.
 #[derive(Deserialize)]
 struct BulletinExtraV1 { tickets: Vec<MemberTicket>, msgs: Vec<ServerMsg>, mailboxes: Vec<MailboxLink>, layout: Option<Layout> }

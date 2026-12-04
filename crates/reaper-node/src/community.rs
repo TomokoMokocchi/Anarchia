@@ -24,6 +24,52 @@ use reaper_core::server::{self, BulletinExtra, ChannelId, MailboxFile, MailboxLi
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+/// Fetch a host's bulletin WITHOUT loading it whole: read only the small sealed head (metadata +
+/// image index) via ranged requests. The image bytes stay in the file and are streamed to disk
+/// separately (`stream_bulletin_images`). Returns the head, its extras, and where the image segments
+/// begin (`u64::MAX` for an old-format bulletin, which has no separate segments). `Ok(None)` = no
+/// readable bulletin yet; `Err` = a transient fetch error (so a restore can retry rather than skip).
+pub(crate) async fn pull_bulletin_head(
+    reader: &dyn crate::backup::BackupReader,
+    ep: &reaper_core::mailbox::Endpoint,
+    key: &[u8; 32],
+    id: ServerId,
+    owner: PublicId,
+) -> Result<Option<(server::BulletinFile, BulletinExtra, u64)>, crate::backup::BackupError> {
+    // New format: [u32 LE head_len][sealed head][image segments]. Try to read just the head with
+    // ranged requests (works on providers that honour `Range` - Google Drive, Dropbox, OneDrive).
+    if let Ok(Some(lead)) = reader.fetch_range(ep, 0, 4).await {
+        if lead.len() >= 4 {
+            let head_len = u32::from_le_bytes([lead[0], lead[1], lead[2], lead[3]]) as usize;
+            if head_len > 0 && head_len <= server::BULLETIN_HEAD_MAX {
+                if let Ok(Some(head)) = reader.fetch_range(ep, 4, head_len).await {
+                    if let Some((b, extra)) = server::BulletinFile::open_with_extra(key, &head, &id, &owner) {
+                        return Ok(Some((b, extra, 4 + head_len as u64)));
+                    }
+                }
+            }
+        }
+    }
+    // Fallback: a provider that ignores `Range`, or an old-format bulletin. Fetch whole (bounded) and
+    // parse the head out of it. Big new-format bulletins only reach here on range-less providers; the
+    // cap keeps even that from blowing up (such a bulletin just won't load there).
+    match reader.fetch(ep, 24 * 1024 * 1024).await? {
+        None => Ok(None),
+        Some(whole) => {
+            if whole.len() >= 4 {
+                let head_len = u32::from_le_bytes([whole[0], whole[1], whole[2], whole[3]]) as usize;
+                if head_len > 0 && 4 + head_len <= whole.len() {
+                    if let Some((b, extra)) = server::BulletinFile::open_with_extra(key, &whole[4..4 + head_len], &id, &owner) {
+                        return Ok(Some((b, extra, 4 + head_len as u64)));
+                    }
+                }
+            }
+            // Old-format bulletin: the whole file is the sealed blob (no prefix, no image segments).
+            Ok(server::BulletinFile::open_with_extra(key, &whole, &id, &owner).map(|(b, e)| (b, e, u64::MAX)))
+        }
+    }
+}
+
 /// Someone counts as having a thread open this long after their last presence.
 const LIVE_SECS: u64 = 75;
 /// How often I repeat that I have a thread open.
@@ -1349,7 +1395,8 @@ impl Inner {
             if removed { self.save(); self.emit(Event::Server(id)); }
         }
         if !extra.msgs.is_empty() { self.on_host_msgs(id, extra.msgs); }
-        if !extra.images.is_empty() { self.take_bulletin_images(id, extra.images); }
+        // Images are NOT bytes here any more - only the index. The caller streams them to disk from
+        // the bulletin's image segments (see `pull_bulletin` + `stream_bulletin_images`).
         for l in extra.mailboxes { self.add_mailbox_link(id, l); }
         for (ch, refs) in extra.repos { self.repo_refs_from_bulletin(id, ch, refs); }
         let first = { let mut a = self.threads.applied.lock().unwrap(); let prev = a.insert(id, at); prev != Some(at) };

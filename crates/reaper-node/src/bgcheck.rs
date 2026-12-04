@@ -9,7 +9,7 @@ use crate::backup::{self, BackupReader};
 use crate::node::{mentions, Node};
 use reaper_core::identity::PublicId;
 use reaper_core::mailbox::Endpoint;
-use reaper_core::server::{BulletinFile, ServerId};
+use reaper_core::server::ServerId;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -116,8 +116,8 @@ pub async fn bg_check(list: &BgList, seen: &mut BgSeen, reader: &dyn BackupReade
         if seen.comments.get(&k).map_or(true, |s| newest > *s) { notes.push(note); seen.comments.insert(k, newest); }
     }
     for s in &list.servers {
-        let Ok(Some(data)) = reader.fetch(&s.ep, 16 * 1024 * 1024).await else { continue };
-        let Some((_, extra)) = BulletinFile::open_with_extra(&s.key, &data, &s.id, &s.owner) else { continue };
+        // Only the small head (messages/mentions) - never the whole bulletin or its images.
+        let Ok(Some((_, extra, _))) = crate::community::pull_bulletin_head(reader, &s.ep, &s.key, s.id, s.owner).await else { continue };
         let base = seen.servers.get(&s.id).copied().unwrap_or(s.seen_at);
         let mut new: Vec<_> = extra.msgs.iter().filter(|m| m.sent_at > base && Some(m.author) != list.me).collect();
         new.sort_by_key(|m| m.sent_at);

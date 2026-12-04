@@ -19,6 +19,24 @@ use tokio::time::timeout;
 
 const PIECE: usize = 64 * 1024;
 
+/// Build a server attachment's cloud blob on disk: the file sealed as `BULLETIN_CHUNK`-sized chunks
+/// (`ServerAtt::seal_chunk`, keyed by byte offset), so neither upload nor download ever holds the
+/// whole file in memory. The member reverses this a window at a time with `ServerAtt::open_chunk`.
+fn build_cloud_att_file(path: &Path, a: &ServerAtt, src: &Path) -> std::io::Result<()> {
+    use reaper_core::server::{bulletin_img_chunks, BULLETIN_CHUNK};
+    let mut out = std::fs::File::create(path)?;
+    let mut f = std::fs::File::open(src)?;
+    let mut buf = vec![0u8; BULLETIN_CHUNK];
+    for j in 0..bulletin_img_chunks(a.size) {
+        let want = ((a.size - j * BULLETIN_CHUNK as u64).min(BULLETIN_CHUNK as u64)) as usize;
+        let mut got = 0;
+        while got < want { let n = f.read(&mut buf[got..want])?; if n == 0 { break; } got += n; }
+        if got != want { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "file changed while uploading")); }
+        out.write_all(&a.seal_chunk(j * BULLETIN_CHUNK as u64, &buf[..want]))?;
+    }
+    out.flush()
+}
+
 impl Node {
     /// Post a file in a server channel/thread. Files stay on this device and go P2P to whoever
     /// downloads them; the one exception is the host's images / small GIFs in a community's normal
@@ -172,14 +190,18 @@ impl Inner {
     /// Returns the shared endpoint members download from, or `None` if cloud isn't linked.
     async fn upload_server_att(self: &Arc<Self>, id: ServerId, a: &ServerAtt, path: &Path) -> Result<Option<reaper_core::mailbox::Endpoint>, NodeError> {
         let Some(store) = self.store.read().unwrap().clone() else { return Ok(None) };
-        let data = std::fs::read(path)?;
-        if data.len() as u64 != a.size { return Err(NodeError::other("the file changed while posting")); }
-        let sealed = a.seal_file(&data);
+        if std::fs::metadata(path)?.len() != a.size { return Err(NodeError::other("the file changed while posting")); }
         // Cloud file names must be HEX ONLY (both MemStore and reaper-cloud reject anything else) - a
         // non-hex name like "att-<id>" makes `put` fail, the upload is silently kept P2P, and members
         // can't fetch the image while the host is offline. The attachment id is already 32 hex chars.
         let name = a.id.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        store.put_text_in(&crate::boards::folder_of(&id), &name, &sealed).await?;
+        // Build the sealed, chunked blob ON DISK and upload it streamed, so a large file is never
+        // held whole in memory on either end (members stream it back the same way, chunk by chunk).
+        let tmp = std::env::temp_dir().join(format!("anarchia-att-{name}.tmp"));
+        build_cloud_att_file(&tmp, a, path).map_err(|e| NodeError::other(format!("preparing the upload: {e}")))?;
+        let put = store.put_file(&crate::boards::folder_of(&id), &name, &tmp).await;
+        let _ = std::fs::remove_file(&tmp);
+        put?;
         Ok(Some(store.share(&name).await?))
     }
 
@@ -226,38 +248,98 @@ impl Inner {
         let _ = self.publish_bulletin(id).await;
     }
     /// Host: the newest images posted in my community's normal channels, read from disk, for the bulletin.
-    pub(crate) fn bulletin_images(&self, id: ServerId) -> Vec<([u8; 16], Vec<u8>)> {
-        use reaper_core::server::{BULLETIN_IMAGES, BULLETIN_IMAGE_MAX};
+    /// Host: the newest images in my community's normal channels that ride the bulletin, as an index
+    /// (id, name, mime, size) plus the file's path on disk. The BYTES are never read here - the
+    /// publisher seals and appends them to the bulletin file a chunk at a time, straight from disk.
+    pub(crate) fn bulletin_images(&self, id: ServerId) -> Vec<(reaper_core::server::BulletinImg, PathBuf)> {
+        use reaper_core::server::{BulletinImg, BULLETIN_IMAGES, BULLETIN_IMAGE_MAX};
         let me = self.identity.public();
-        let picks: Vec<([u8; 16], PathBuf, u64)> = {
-            let st = self.st();
-            let Some(s) = st.servers.iter().find(|s| s.file.id() == id && s.file.is_community() && s.file.meta.owner == me) else { return vec![] };
-            let normal: Vec<ChannelId> = s.file.channels().iter().filter(|c| !reaper_core::server::is_thread_channel(&c.name) && !reaper_core::server::is_voice_channel(&c.name)).map(|c| c.id).collect();
-            s.file.messages.iter().rev().filter(|m| m.author == me && normal.contains(&m.channel))
-                .flat_map(|m| ServerAtt::split(&m.body).1)
-                .filter(|a| a.mime.starts_with("image/") && a.size <= BULLETIN_IMAGE_MAX)
-                .filter_map(|a| st.ext6.local_atts.get(&a.id).map(|x| (a.id, x.1.clone(), a.size)))
-                .take(BULLETIN_IMAGES).collect()
-        };
-        picks.into_iter().filter_map(|(att, p, size)| std::fs::read(&p).ok().filter(|d| d.len() as u64 == size).map(|d| (att, d))).collect()
+        let st = self.st();
+        let Some(s) = st.servers.iter().find(|s| s.file.id() == id && s.file.is_community() && s.file.meta.owner == me) else { return vec![] };
+        let normal: Vec<ChannelId> = s.file.channels().iter().filter(|c| !reaper_core::server::is_thread_channel(&c.name) && !reaper_core::server::is_voice_channel(&c.name)).map(|c| c.id).collect();
+        s.file.messages.iter().rev().filter(|m| m.author == me && normal.contains(&m.channel))
+            .flat_map(|m| ServerAtt::split(&m.body).1)
+            .filter(|a| a.mime.starts_with("image/") && a.size <= BULLETIN_IMAGE_MAX)
+            .filter_map(|a| st.ext6.local_atts.get(&a.id).and_then(|x| {
+                // Only if the file is still on disk at the indexed size (the publisher will re-check).
+                let p = x.1.clone();
+                let good = std::fs::metadata(&p).map(|m| m.len() == a.size).unwrap_or(false);
+                good.then(|| (BulletinImg { id: a.id, name: a.name.clone(), mime: a.mime.clone(), size: a.size }, p))
+            }))
+            .take(BULLETIN_IMAGES).collect()
     }
-    /// Member: keep the images that came in the bulletin (they're the host's, from normal channels).
-    pub(crate) fn take_bulletin_images(&self, id: ServerId, images: Vec<([u8; 16], Vec<u8>)>) {
+    /// Member: stream the images the bulletin carries straight to disk, one `BULLETIN_CHUNK` at a
+    /// time - the whole image, and the whole bulletin, are NEVER held in memory (so a server with
+    /// thousands of members scales). `head_end` is where the image segments begin in the bulletin
+    /// file; images follow in `imgs` order, each `bulletin_img_seg_len(size)` bytes long.
+    pub(crate) async fn stream_bulletin_images(self: &Arc<Self>, id: ServerId, ep: &reaper_core::mailbox::Endpoint, key: [u8; 32], imgs: &[reaper_core::server::BulletinImg], head_end: u64) {
+        use reaper_core::server::{bulletin_img_chunk_len, bulletin_img_chunks, bulletin_img_open, bulletin_img_seg_len, BULLETIN_IMAGE_MAX};
+        let Some(reader) = self.cfg.backup_reader.clone() else { return };
+        let dir = self.st().settings.attachments_dir.clone();
+        if std::fs::create_dir_all(&dir).is_err() { return; }
+        let mut off = head_end;
         let mut got = false;
-        for (att, data) in images {
-            let a = {
+        for img in imgs {
+            let start = off;
+            off = off.saturating_add(bulletin_img_seg_len(img.size));
+            if img.size == 0 || img.size > BULLETIN_IMAGE_MAX || !img.mime.starts_with("image/") { continue; }
+            // Already on disk (from here, a channel download, or an earlier sync)? Then skip it.
+            if self.st().ext6.got_atts.get(&img.id).map_or(false, |p| p.exists()) { continue; }
+            // Must be referenced by one of the host's messages (the bulletin head is owner-signed, so
+            // the index is the host's; this ties the id to a real post and to its name/mime/size).
+            let referenced = {
                 let st = self.st();
-                if st.ext6.got_atts.get(&att).map_or(false, |p| p.exists()) { continue; }
-                let Some(s) = st.servers.iter().find(|s| s.file.id() == id) else { return };
-                let owner = s.file.meta.owner;
-                s.file.messages.iter().filter(|m| m.author == owner).flat_map(|m| ServerAtt::split(&m.body).1).find(|a| a.id == att)
+                st.servers.iter().find(|s| s.file.id() == id).map_or(false, |s| {
+                    let owner = s.file.meta.owner;
+                    s.file.messages.iter().filter(|m| m.author == owner).flat_map(|m| ServerAtt::split(&m.body).1).any(|a| a.id == img.id && a.size == img.size)
+                })
             };
-            let Some(a) = a.filter(|a| a.size == data.len() as u64 && a.mime.starts_with("image/")) else { continue };
-            let dir = self.st().settings.attachments_dir.clone();
-            if std::fs::create_dir_all(&dir).is_err() { return; }
-            let safe: String = a.name.chars().map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() { '_' } else { c }).collect();
+            if !referenced { continue; }
+            let safe: String = img.name.chars().map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() { '_' } else { c }).collect();
             let target = unique_path(&dir, if safe.trim().is_empty() { "image" } else { &safe });
-            if std::fs::write(&target, &data).is_ok() { self.st().ext6.got_atts.insert(att, target); got = true; }
+            let part = PathBuf::from(format!("{}.part", target.display()));
+            let Ok(mut f) = std::fs::File::create(&part) else { continue };
+            let chunks = bulletin_img_chunks(img.size);
+            let mut cur = start;
+            let mut j = 0u64;
+            let mut ok = true;
+            // Pull several chunks per ranged request (~4 MiB) to cut Tor round-trips, then decrypt
+            // each chunk and write it out; only one window is ever in memory.
+            const WINDOW: u64 = 4 * 1024 * 1024;
+            while j < chunks {
+                let mut take = 0u64;
+                let mut bytes = 0u64;
+                while j + take < chunks {
+                    let l = bulletin_img_chunk_len(img.size, j + take);
+                    if take > 0 && bytes + l > WINDOW { break; }
+                    bytes += l;
+                    take += 1;
+                }
+                let data = match reader.fetch_range(ep, cur, bytes as usize).await {
+                    Ok(Some(d)) if d.len() as u64 == bytes => d,
+                    _ => { ok = false; break; }
+                };
+                let mut p = 0usize;
+                for k in 0..take {
+                    let l = bulletin_img_chunk_len(img.size, j + k) as usize;
+                    let Some(plain) = bulletin_img_open(&key, &img.id, j + k, &data[p..p + l]) else { ok = false; break; };
+                    if f.write_all(&plain).is_err() { ok = false; break; }
+                    p += l;
+                }
+                if !ok { break; }
+                cur = cur.saturating_add(bytes);
+                j += take;
+                self.files.progress.lock().unwrap().insert(img.id, ((cur - start).min(bulletin_img_seg_len(img.size)), bulletin_img_seg_len(img.size)));
+                self.emit(Event::Server(id));
+            }
+            drop(f);
+            self.files.progress.lock().unwrap().remove(&img.id);
+            if ok && std::fs::rename(&part, &target).is_ok() {
+                self.st().ext6.got_atts.insert(img.id, target);
+                got = true;
+            } else {
+                let _ = std::fs::remove_file(&part);
+            }
         }
         if got { self.save(); self.emit(Event::Server(id)); }
     }
@@ -276,13 +358,45 @@ impl Inner {
         let target = unique_path(&dir, if safe.trim().is_empty() { "file" } else { &safe });
         self.files.progress.lock().unwrap().insert(a.id, (0, a.size));
         if let Some(ep) = &a.cloud {
+            // Size-aware: never pull a file bigger than the agreed ceiling, and stream it to disk a
+            // window at a time (whole file never in memory, so it scales to very large files).
+            if a.size > reaper_core::server::SERVER_CLOUD_MAX { self.files.progress.lock().unwrap().remove(&a.id); return Err(NodeError::other("that cloud file is too big")); }
             let reader = self.cfg.backup_reader.clone().ok_or(NodeError::other("cloud reading isn't available"))?;
-            let data = reader.fetch(ep, (a.size + 64 * 1024) as usize).await?.ok_or(NodeError::other("the file is gone from the poster's cloud"))?;
-            let plain = a.open_file(&data).ok_or(NodeError::other("the file is damaged"))?;
-            // Cloud downloads come in one piece: the limit paces what's written after it.
-            let rate = self.st().ext6.down_kbps;
-            self.limits.down.take(plain.len(), rate).await;
-            std::fs::write(&target, &plain)?;
+            let part = PathBuf::from(format!("{}.part", target.display()));
+            let mut out = std::fs::File::create(&part)?;
+            use reaper_core::server::{bulletin_img_chunk_len, bulletin_img_chunks, BULLETIN_CHUNK};
+            let chunks = bulletin_img_chunks(a.size);
+            let (mut cur, mut have, mut j) = (0u64, 0u64, 0u64);
+            const WINDOW: u64 = 4 * 1024 * 1024;
+            let mut okdl = true;
+            while j < chunks {
+                let (mut take, mut bytes) = (0u64, 0u64);
+                while j + take < chunks { let l = bulletin_img_chunk_len(a.size, j + take); if take > 0 && bytes + l > WINDOW { break; } bytes += l; take += 1; }
+                let data = match reader.fetch_range(ep, cur, bytes as usize).await {
+                    Ok(Some(d)) if d.len() as u64 == bytes => d,
+                    Ok(_) => { okdl = false; break; }
+                    Err(e) => { let _ = std::fs::remove_file(&part); return Err(e.into()); }
+                };
+                let mut p = 0usize;
+                for k in 0..take {
+                    let l = bulletin_img_chunk_len(a.size, j + k) as usize;
+                    let off = (j + k) * BULLETIN_CHUNK as u64;
+                    let Some(plain) = a.open_chunk(off, &data[p..p + l]) else { okdl = false; break; };
+                    let rate = self.st().ext6.down_kbps;
+                    self.limits.down.take(plain.len(), rate).await;
+                    out.write_all(&plain)?;
+                    have += plain.len() as u64;
+                    p += l;
+                    self.files.progress.lock().unwrap().insert(a.id, (have, a.size));
+                    self.emit(Event::Server(id));
+                }
+                if !okdl { break; }
+                cur += bytes;
+                j += take;
+            }
+            drop(out);
+            if !okdl || have != a.size { let _ = std::fs::remove_file(&part); return Err(NodeError::other("the file is damaged or the poster's cloud copy is gone")); }
+            std::fs::rename(&part, &target)?;
         } else {
             if author == self.identity.public() { return Err(NodeError::other("it's your own file, but it isn't on this computer any more (moved or deleted?)")); }
             let member = { let st = self.st(); st.servers.iter().find(|s| s.file.id() == id).and_then(|s| s.file.member(&author)) }.ok_or(NodeError::other("the poster's address isn't known yet (they haven't been connected)"))?;

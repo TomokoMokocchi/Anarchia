@@ -599,6 +599,43 @@ impl BackupReader for CloudReader {
         }
         Err(BackupError::msg("too many redirects"))
     }
+
+    /// Fetch one byte range with an HTTP `Range` request, so a big file (a bulletin with embedded
+    /// images, or a cloud attachment) is pulled a window at a time and never held whole in memory.
+    async fn fetch_range(&self, ep: &Endpoint, start: u64, len: usize) -> Result<Option<Vec<u8>>, BackupError> {
+        if ep.provider == Provider::ICloud.id() {
+            // CloudKit has no plain Range GET here: fall back to whole-file fetch + slice.
+            let end = start.saturating_add(len as u64);
+            return Ok(icloud::fetch(&*self.http, &ep.locator, end as usize).await?.map(|d| {
+                let s = (start as usize).min(d.len());
+                d[s..s.saturating_add(len).min(d.len())].to_vec()
+            }));
+        }
+        let mut url = Self::download_url(ep)?;
+        let cap = len + 256; // the range itself, plus a little slack for headers/short reads
+        let range = format!("bytes={}-{}", start, start.saturating_add(len as u64).saturating_sub(1));
+        for _ in 0..6 {
+            if !url.starts_with("https://") { return Err(BackupError::msg("backup link redirected off https")); }
+            reaper_core::linkpreview::check_public_url(&url).map_err(|_| BackupError::msg("backup link redirected to a private address"))?;
+            let r = self.http.send(HttpRequest::new("GET", url.clone()).header("Range", range.clone()), cap).await?;
+            match r.status {
+                206 => { let mut b = r.body; b.truncate(len); return Ok(Some(b)); }
+                200 => {
+                    // The server ignored Range and sent from the start. Only safe when we wanted the
+                    // start anyway; otherwise refuse rather than return the wrong bytes.
+                    if start == 0 { let mut b = r.body; b.truncate(len); return Ok(Some(b)); }
+                    return Err(BackupError::msg("cloud provider doesn't support ranged downloads"));
+                }
+                301 | 302 | 303 | 307 | 308 => {
+                    let loc = r.header("location").ok_or_else(|| BackupError::msg("redirect without location"))?;
+                    url = reaper_core::linkpreview::resolve(&url, loc);
+                }
+                404 | 410 => return Ok(None),
+                s => return Err(BackupError::msg(format!("ranged download failed (HTTP {s})"))),
+            }
+        }
+        Err(BackupError::msg("too many redirects"))
+    }
     /// Google Drive only, with the app's API key: the newest comment's time. Google may want a
     /// signed-in account for this; then it fails and the check just doesn't see comments.
     async fn newest_comment(&self, ep: &Endpoint) -> Result<Option<String>, BackupError> {

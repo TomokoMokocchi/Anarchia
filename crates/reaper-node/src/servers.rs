@@ -16,6 +16,31 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::time::timeout;
 
+/// Build a bulletin file on disk: `[u32 LE head_len][sealed head][image segment]...`. Each image's
+/// bytes are read from its own file and sealed one `BULLETIN_CHUNK` at a time, so no image (and not
+/// the whole bulletin) is ever held in memory. The image index in `head` must match `images` in
+/// order/size, so members can seek to each segment. An image whose file changed is an error (the
+/// publish is retried later).
+fn build_bulletin_file(path: &std::path::Path, head: &[u8], images: &[(server::BulletinImg, std::path::PathBuf)], key: &[u8; 32]) -> std::io::Result<()> {
+    use server::{bulletin_img_chunks, bulletin_img_seal, BULLETIN_CHUNK};
+    use std::io::{Read, Write};
+    let mut out = std::fs::File::create(path)?;
+    out.write_all(&(head.len() as u32).to_le_bytes())?;
+    out.write_all(head)?;
+    let mut buf = vec![0u8; BULLETIN_CHUNK];
+    for (img, src) in images {
+        let mut f = std::fs::File::open(src)?;
+        for j in 0..bulletin_img_chunks(img.size) {
+            let want = ((img.size - j * BULLETIN_CHUNK as u64).min(BULLETIN_CHUNK as u64)) as usize;
+            let mut got = 0;
+            while got < want { let n = f.read(&mut buf[got..want])?; if n == 0 { break; } got += n; }
+            if got != want { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "image changed while publishing")); }
+            out.write_all(&bulletin_img_seal(key, &img.id, j, &buf[..want]))?;
+        }
+    }
+    out.flush()
+}
+
 #[derive(Default)]
 pub(crate) struct ServerRuntime {
     /// When my copy of each server last changed (runtime only; pushes once after every start).
@@ -227,8 +252,23 @@ impl Node {
     async fn import_server_qr_inner(&self, s: &str) -> Result<ServerId, NodeError> {
         let q = server::QrInvite::decode(s)?;
         let reader = self.inner.cfg.backup_reader.clone().ok_or(NodeError::other("can't read cloud links in this build"))?;
-        let data = reader.fetch(&q.bulletin.0, 16 * 1024 * 1024).await?.ok_or(NodeError::other("the server's bulletin isn't there (yet): ask the host to open Anarchia"))?;
-        let f = ServerFile::from_qr(&q, &data)?;
+        let ep = &q.bulletin.0;
+        // Read only the small head (metadata); the bulletin's images stream to disk later, during
+        // normal sync, so joining never pulls a big bulletin into memory.
+        let head = {
+            let mut got = None;
+            if let Some(lead) = reader.fetch_range(ep, 0, 4).await? {
+                if lead.len() >= 4 {
+                    let hl = u32::from_le_bytes([lead[0], lead[1], lead[2], lead[3]]) as usize;
+                    if hl > 0 && hl <= server::BULLETIN_HEAD_MAX { got = reader.fetch_range(ep, 4, hl).await?; }
+                }
+            }
+            match got {
+                Some(h) => h,
+                None => reader.fetch(ep, 24 * 1024 * 1024).await?.ok_or(NodeError::other("the server's bulletin isn't there (yet): ask the host to open Anarchia"))?,
+            }
+        };
+        let f = ServerFile::from_qr(&q, &head)?;
         self.inner.clone().import_server(f)
     }
     pub fn import_server_string(&self, s: &str, passphrase: Option<&str>) -> Result<ServerId, NodeError> {
@@ -717,24 +757,31 @@ impl Inner {
         let repos = self.repo_refs_for_bulletin(id);
         // Google Drive: the comment boards members leave notices on (made once; listed below).
         self.ensure_boards(id).await;
-        let (data, key, have_ep) = {
+        let (head, key, have_ep) = {
             let mut st = self.st();
             let rekey = st.ext.server_keys.get(&id).and_then(|k| k.rekey.clone());
             let key = st.ext.server_keys.get(&id).and_then(|k| k.bulletin.as_ref().map(|b| b.1)).unwrap_or_else(|| { let mut k = [0u8; 32]; rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut k); k });
             let Some(s) = st.servers.iter().find(|s| s.file.id() == id) else { return Ok(()) };
             let mut extra = self.bulletin_extra_of(&st, id);
-            extra.images = images;
+            // Only the image INDEX goes in the sealed head; the bytes are appended below, from disk.
+            extra.images = images.iter().map(|(i, _)| i.clone()).collect();
             extra.pics = my_pic.into_iter().collect();
             extra.cards = my_card.into_iter().collect();
             extra.repos = repos;
             extra.deletes = st.ext7.get(&del_key(&id)).unwrap_or_default();
-            let data = BulletinFile::make(&self.identity, &s.file, rekey, now()).seal_with_extra(&key, &extra);
+            let head = BulletinFile::make(&self.identity, &s.file, rekey, now()).seal_with_extra(&key, &extra);
             let have = st.ext.server_keys.entry(id).or_default().bulletin.is_some();
-            (data, key, have)
+            (head, key, have)
         };
         let name = self.bulletin_name(&id);
-        // Plain text (Google Drive takes comments on it everywhere), in the server's own folder.
-        store.put_text_in(&crate::boards::folder_of(&id), &name, &data).await?;
+        // Build the bulletin ON DISK ([head_len][head][sealed image chunks]) and upload it streamed,
+        // so the host never holds the images (or the whole bulletin) in memory either.
+        let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+        let tmp = std::env::temp_dir().join(format!("anarchia-bul-{hex}.tmp"));
+        build_bulletin_file(&tmp, &head, &images, &key).map_err(|e| NodeError::other(format!("building bulletin: {e}")))?;
+        let put = store.put_file(&crate::boards::folder_of(&id), &name, &tmp).await;
+        let _ = std::fs::remove_file(&tmp);
+        put?;
         if !have_ep {
             // Commentable (Google Drive): community members leave notices on it (see `community`).
             // If I turned the master comment switch off, share it read-only instead (no notices).
@@ -796,12 +843,15 @@ impl Inner {
             }).collect()
         };
         for (id, owner, ep, key) in todo {
-            let Ok(Some(data)) = reader.fetch(&ep, 16 * 1024 * 1024).await else { continue };
-            let Some((b, extra)) = BulletinFile::open_with_extra(&key, &data, &id, &owner) else { continue };
+            let Ok(Some((b, extra, head_end))) = crate::community::pull_bulletin_head(&*reader, &ep, &key, id, owner).await else { continue };
             if let Some(r) = &b.rekey { if self.adopt_rekey(id, r) { let me2 = self.clone(); tokio::spawn(async move { me2.sync_server(id, true).await; }); } }
             let at = b.at;
+            let imgs = extra.images.clone();
             self.on_remote_meta(id, b.meta);
             self.apply_bulletin_extra(id, at, extra).await;
+            // Stream the bulletin's images straight to disk (never whole in RAM); only the ones we
+            // don't already have, a window at a time.
+            if head_end != u64::MAX && !imgs.is_empty() { self.stream_bulletin_images(id, &ep, key, &imgs, head_end).await; }
         }
     }
 
