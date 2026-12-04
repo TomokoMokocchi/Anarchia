@@ -14,12 +14,32 @@ impl Media {
     pub fn load(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<Media> {
         let mut frames = vec![];
         if bytes.starts_with(b"GIF") {
+            // We never show these bigger than ~400x300, so there is no point holding full-resolution
+            // frames: a large animated GIF would otherwise upload hundreds of full-size RGBA textures
+            // to the GPU on the UI thread, which pins memory and freezes software-GL machines (VMs).
+            // Downscale every frame and stop once a total pixel budget is spent.
+            const MAX_DIM: u32 = 512; // longest side of any frame
+            const MAX_TOTAL_PX: u64 = 48 * 1024 * 1024; // ~192 MB of texture data, hard ceiling
             let dec = GifDecoder::new(Cursor::new(bytes)).ok()?;
+            let mut spent: u64 = 0;
             for (i, f) in dec.into_frames().enumerate().take(600) {
                 let f = f.ok()?;
                 let (n, d) = f.delay().numer_denom_ms();
                 let ms = (n / d.max(1)).max(20) as u64; // browsers clamp tiny delays too
-                frames.push((tex(ctx, &format!("{name}{i}"), f.into_buffer()), Duration::from_millis(ms)));
+                let buf = f.into_buffer();
+                let (w, h) = (buf.width(), buf.height());
+                let buf = if w > MAX_DIM || h > MAX_DIM {
+                    // Scale the longest side down to MAX_DIM, keeping the aspect ratio.
+                    let scale = MAX_DIM as f32 / w.max(h) as f32;
+                    let nw = ((w as f32 * scale) as u32).max(1);
+                    let nh = ((h as f32 * scale) as u32).max(1);
+                    image::imageops::thumbnail(&buf, nw, nh)
+                } else {
+                    buf
+                };
+                spent += buf.width() as u64 * buf.height() as u64;
+                frames.push((tex(ctx, &format!("{name}{i}"), buf), Duration::from_millis(ms)));
+                if spent >= MAX_TOTAL_PX { break; }
             }
         } else {
             let img = image::load_from_memory(bytes).ok()?.to_rgba8();
