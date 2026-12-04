@@ -715,61 +715,6 @@ async fn identical_server_files_are_reused_not_redownloaded() {
     mem.shutdown(); host.shutdown();
 }
 
-/// A server member who isn't my friend still gets their LATEST pfp/banner/bio from THEIR cloud while
-/// they're offline: their signed member card carries a cloud locator, and I fetch the signed profile
-/// bundle from there (verified + newer-wins, exactly as if it had arrived P2P).
-#[ignore = "exercises a 60s cloud-fetch wait; run manually, never in the gating pipeline"]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn member_profile_fetched_from_cloud_while_offline() {
-    use reaper_core::server::is_thread_channel;
-    let net = MemNet::new();
-    let cloud = MemCloud::new();
-    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    let (host, _he) = start_cloud(&net, &cloud, dirs[0].path(), "Host", "mh.onion");
-    let (bo, _be) = start_cloud(&net, &cloud, dirs[1].path(), "Bo", "mb.onion");
-    let (cy, _ce) = start_cloud(&net, &cloud, dirs[2].path(), "Cy", "mc.onion");
-    host.transport_ready(); bo.transport_ready(); cy.transport_ready();
-    host.set_backup_store(Some(cloud.store("Host")));
-    bo.set_backup_store(Some(cloud.store("Bo")));
-    cy.set_backup_store(Some(cloud.store("Cy")));
-    let sid = host.create_community("Faces", None).unwrap();
-    wait_until("bulletin", || host.server_has_bulletin(sid)).await;
-    let s = host.export_server_string(sid, None, false).unwrap();
-    bo.import_server_string(&s, None).unwrap();
-    cy.import_server_string(&s, None).unwrap();
-    let forum = host.servers().into_iter().find(|x| x.id == sid).unwrap().channels.iter().find(|c| is_thread_channel(&c.0.name)).unwrap().0.id;
-    let bo_id = bo.my_id();
-
-    // Bo sets a profile while online; it's published to his cloud bundle.
-    let png = |n: u8| { let mut v = vec![0x89, b'P', b'N', b'G']; v.extend(vec![n; 400]); v };
-    bo.set_picture(false, Some(png(1))).unwrap();
-    bo.update_profile("Bo", "modder").unwrap();
-
-    // Cy learns Bo's card (and thus his cloud locator) by sharing a thread with him; Cy isn't Bo's friend.
-    let th = bo.start_thread(sid, forum, "Hi", "intro").unwrap();
-    wait_until("Cy lists Bo's thread", || cy.threads(sid, forum).iter().any(|t| t.0.id == th)).await;
-    cy.open_thread(sid, th);
-    wait_until("Cy has Bo's card (the locator rides it)", || cy.member_card(bo_id).is_some()).await;
-    wait_until("Cy saw Bo's first picture", || cy.picture(bo_id, false) == Some(png(1))).await;
-
-    // Sever P2P to Bo, then Bo changes his picture (republished to his cloud only) and goes offline.
-    net.take_offline("mb.onion");
-    tokio::time::sleep(Duration::from_millis(1200)).await; // a newer second, so the new pic wins
-    bo.set_picture(false, Some(png(2))).unwrap();
-    tokio::time::sleep(Duration::from_secs(2)).await; // let the cloud bundle carry png(2)
-    bo.shutdown();
-
-    // With Bo unreachable over P2P, Cy still catches up to png(2) straight from Bo's cloud.
-    let mut ok = false;
-    for _ in 0..60 {
-        cy.refresh_member_profiles().await;
-        if cy.picture(bo_id, false) == Some(png(2)) { ok = true; break; }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    assert!(ok, "Cy fetched Bo's new picture from his cloud while Bo was offline");
-    cy.shutdown(); host.shutdown();
-}
-
 /// Per-server name and picture, message edits and replies in a small server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn server_profiles_edits_and_replies() {

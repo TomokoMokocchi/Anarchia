@@ -427,7 +427,22 @@ impl Inner {
         let Some(sealed) = crate::backup::seal_container(&self.pub_profile_key(), &[plain]) else { return };
         if let Err(e) = store.put(MEMBER_CLOUD_FILE, &sealed).await { tracing::warn!("couldn't publish my member profile: {e}"); return; }
         match store.share(MEMBER_CLOUD_FILE).await {
-            Ok(ep) => { let mut st = self.st(); st.ext7.set("my_member_ep", &ep); drop(st); self.save(); }
+            Ok(ep) => {
+                // The endpoint is stable for a given cloud account, so it changes only the first time
+                // (or if the account changes). When it does, bump my card's version and clear the
+                // "already sent" set so members get a fresh card carrying the locator — otherwise a
+                // card sent before the cloud was linked (e.g. after a picture-only change, which
+                // doesn't bump the card) would never advertise where to fetch my profile.
+                let newly = { let mut st = self.st(); let changed = st.ext7.get::<reaper_core::mailbox::Endpoint>("my_member_ep").as_ref() != Some(&ep); st.ext7.set("my_member_ep", &ep); changed };
+                if newly {
+                    { let mut st = self.st(); let t = crate::node::now().max(st.ext7.get::<u64>("card_at").unwrap_or(0) + 1); st.ext7.set("card_at", &t); }
+                    self.pics.cards_sent.lock().unwrap().clear();
+                    self.save();
+                    self.clone().pic_changed(); // re-push my card/entries to friends and server members
+                } else {
+                    self.save();
+                }
+            }
             Err(e) => tracing::warn!("couldn't share my member profile: {e}"),
         }
     }
