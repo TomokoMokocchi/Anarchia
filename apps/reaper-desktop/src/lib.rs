@@ -1197,26 +1197,41 @@ impl App {
 
         // Tab strip: one draggable chip per tab (host label + ✕), then a "+" to open a new one.
         if !self.browser_tabs.is_empty() {
-            let labels: Vec<String> = self.browser_tabs.iter().map(|b| browser::tab_label(b.current().as_deref())).collect();
+            let labels: Vec<String> = self.browser_tabs.iter()
+                .map(|b| browser::tab_display(b.title().as_deref(), b.current().as_deref())).collect();
             let (active, ntabs) = (self.browser_active, self.browser_tabs.len());
             let mut set_active: Option<usize> = None;
             let mut close: Option<usize> = None;
-            let mut moved: Option<(usize, usize)> = None;
+            let mut drag_start: Option<usize> = None;
+            let mut drag_end = false;
+            let mut rects: Vec<egui::Rect> = Vec::with_capacity(ntabs);
             ui.horizontal_wrapped(|ui| {
                 for i in 0..ntabs {
-                    let id = egui::Id::new(("browser-tab-drag", i));
-                    let resp = ui.dnd_drag_source(id, i, |ui| {
-                        let _ = ui.selectable_label(i == active, egui::RichText::new(&labels[i]).small());
-                    }).response;
+                    // A plain click switches tabs; a tab only moves when the user actually drags it
+                    // (click_and_drag means a press-release-without-motion is a click, not a drag).
+                    let resp = ui.selectable_label(i == active, egui::RichText::new(&labels[i]).small())
+                        .interact(egui::Sense::click_and_drag());
+                    rects.push(resp.rect);
                     if resp.clicked() { set_active = Some(i); }
-                    if let Some(src) = resp.dnd_release_payload::<usize>() { moved = Some((*src, i)); }
+                    if resp.drag_started() { drag_start = Some(i); }
+                    if resp.drag_stopped() { drag_end = true; }
                     if ntabs > 1 && ui.add(egui::Button::new(egui::RichText::new("✕").small()).frame(false)).on_hover_text(tr("Close tab")).clicked() { close = Some(i); }
                     ui.separator();
                 }
                 if ui.add(egui::Button::new("➕").frame(false)).on_hover_text(tr("New tab")).clicked() { self.browser_open_tab = Some(self.browser_store.home.clone()); }
             });
+            if let Some(i) = drag_start { self.browser_drag = Some(i); }
+            if drag_end {
+                if let Some(from) = self.browser_drag.take() {
+                    if let Some(pos) = ui.ctx().pointer_interact_pos() {
+                        if let Some(to) = rects.iter().position(|r| r.contains(pos)) {
+                            self.reorder_browser_tab(from, to);
+                            set_active = None; // a drag reorders; it shouldn't also switch tabs
+                        }
+                    }
+                }
+            }
             if let Some(i) = set_active { self.browser_active = i; }
-            if let Some((from, to)) = moved { self.reorder_browser_tab(from, to); }
             if let Some(i) = close { self.browser_close_tab = Some(i); }
         }
 

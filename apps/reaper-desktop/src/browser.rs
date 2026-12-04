@@ -29,6 +29,21 @@ pub fn normalize_browser_input(q: &str, search: &str) -> String {
 
 /// A short label for a tab: the host of its current URL (`duckduckgo.com`, a shortened `.onion`),
 /// or "New tab" when there's nothing yet.
+/// The label shown on a tab chip: the page's own <title> when it has reported one
+/// (truncated), otherwise the host from the URL. So a YouTube tab reads "YouTube", not
+/// "www.youtube.com".
+pub fn tab_display(title: Option<&str>, url: Option<&str>) -> String {
+    if let Some(t) = title {
+        let t = t.trim();
+        if !t.is_empty() {
+            let mut s: String = t.chars().take(24).collect();
+            if t.chars().count() > 24 { s.push('…'); }
+            return s;
+        }
+    }
+    tab_label(url)
+}
+
 pub fn tab_label(url: Option<&str>) -> String {
     let Some(u) = url else { return "New tab".into() };
     let after = u.split("://").nth(1).unwrap_or(u);
@@ -159,6 +174,7 @@ mod phone {
         pub fn current(&self) -> Option<String> { None }
         pub fn take_new_tabs(&self) -> Vec<String> { Vec::new() }
         pub fn is_loading(&self) -> bool { false }
+        pub fn title(&self) -> Option<String> { None }
         pub fn take_downloads(&self) -> Vec<(String, String)> { Vec::new() }
         pub fn release_focus(&self) {}
         pub fn place(&mut self, _rect: egui::Rect, _ppp: f32) {}
@@ -186,6 +202,8 @@ mod desktop {
         got_downloads: Arc<Mutex<Vec<(String, String)>>>,
         /// True while a page is loading (drives the loading animation); cleared when the page finishes.
         loading: Arc<Mutex<bool>>,
+        /// The page's <title> (reported from the page), used for the tab label instead of the bare host.
+        title: Arc<Mutex<Option<String>>>,
         /// Visible (on-screen or parked off-screen) vs. hidden.
         shown: bool,
     }
@@ -204,6 +222,7 @@ mod desktop {
             let new_tabs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
             let got_downloads: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
             let loading: Arc<Mutex<bool>> = Arc::new(Mutex::new(true));
+            let title: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
             let dl = downloads_dir(data_dir);
 
             // Cookies persist (when enabled) so a sign-in sticks; its own dir, away from the app's.
@@ -211,16 +230,23 @@ mod desktop {
             let (cur_nav, ctx_nav, load_nav) = (current.clone(), ctx.clone(), loading.clone());
             let (tabs_new, ctx_new) = (new_tabs.clone(), ctx.clone());
             let (got_dl, ctx_dl) = (got_downloads.clone(), ctx.clone());
-            let (load_ipc, ctx_ipc) = (loading.clone(), ctx.clone());
+            let (load_ipc, title_ipc, ctx_ipc) = (loading.clone(), title.clone(), ctx.clone());
 
             let mut builder = wry::WebViewBuilder::new_with_web_context(&mut web_ctx)
                 .with_url(start_url)
                 .with_bounds(wry::Rect { position: wry::dpi::LogicalPosition::new(0, 0).into(), size: wry::dpi::LogicalSize::new(1, 1).into() })
                 .with_visible(false)
-                // Tell the app when the page has finished loading, so the loading animation can stop.
-                .with_initialization_script("window.addEventListener('load',function(){try{window.ipc.postMessage('loaded')}catch(e){}});")
+                // Report load-finished (stops the loading animation) and the page <title> (tab label),
+                // watching for later title changes too (single-page apps swap the title without a reload).
+                .with_initialization_script("(function(){function t(){try{window.ipc.postMessage('title:'+(document.title||''))}catch(e){}}window.addEventListener('load',function(){try{window.ipc.postMessage('loaded')}catch(e){}});t();try{var h=document.querySelector('head')||document.documentElement;new MutationObserver(t).observe(h,{subtree:true,childList:true,characterData:true});}catch(e){}})();")
                 .with_ipc_handler(move |req| {
-                    if req.body() == "loaded" { *load_ipc.lock().unwrap() = false; ctx_ipc.request_repaint(); }
+                    let body = req.body();
+                    if body == "loaded" { *load_ipc.lock().unwrap() = false; ctx_ipc.request_repaint(); }
+                    else if let Some(t) = body.strip_prefix("title:") {
+                        let t = t.trim();
+                        *title_ipc.lock().unwrap() = (!t.is_empty()).then(|| t.chars().take(200).collect());
+                        ctx_ipc.request_repaint();
+                    }
                 })
                 .with_download_started_handler(move |_url, path| {
                     // Save straight into Downloads (no dialog — kiosk-friendly), with a unique name so a
@@ -258,7 +284,7 @@ mod desktop {
                 }));
             }
             let view = builder.build_as_child(window).map_err(|e| format!("couldn't open the browser: {e}"))?;
-            let b = MediaBrowser { view, _ctx: web_ctx, current, new_tabs, got_downloads, loading, shown: false };
+            let b = MediaBrowser { view, _ctx: web_ctx, current, new_tabs, got_downloads, loading, title, shown: false };
             b.set_cookies(cookies);
             b.set_js(js);
             Ok(b)
@@ -267,10 +293,13 @@ mod desktop {
         pub fn load(&self, url: &str) {
             *self.current.lock().unwrap() = Some(url.to_string());
             *self.loading.lock().unwrap() = true;
+            *self.title.lock().unwrap() = None; // drop the old page's title until the new one reports
             let _ = self.view.load_url(url);
         }
         /// Whether a page is loading right now (drives the loading animation).
         pub fn is_loading(&self) -> bool { *self.loading.lock().unwrap() }
+        /// The page's <title>, if it has reported one (used for the tab label).
+        pub fn title(&self) -> Option<String> { self.title.lock().unwrap().clone() }
         /// Drain files this view downloaded (name, saved path), so the app can log them.
         pub fn take_downloads(&self) -> Vec<(String, String)> { std::mem::take(&mut *self.got_downloads.lock().unwrap()) }
         pub fn back(&self) { let _ = self.view.evaluate_script("history.back()"); }
