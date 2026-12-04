@@ -66,6 +66,12 @@ pub enum Payload {
     /// Sent before a call invite or answer: this call is on my device at `onion` (media and call
     /// signals go there, not to my other devices).
     CallDevice { call_id: [u8; 16], onion: String },
+    // ---- appended (public profile cloud) ----
+    /// Where to read my profile from my own cloud: one everyone-readable file holding my
+    /// name/bio/pronouns/avatar/banner plus a version. `key` opens it. Friends ALWAYS trust this
+    /// over any copy they cached, and it's the same file my own new devices read. P2P parts
+    /// (`Card`/`Avatar`/`Banner`/`Pronouns`) stay as the fallback when I have no cloud.
+    ProfileCloud { ep: crate::mailbox::Endpoint, key: [u8; 32] },
 }
 
 /// A server a friend is in, as they chose to show it.

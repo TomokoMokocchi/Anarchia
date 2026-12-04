@@ -41,9 +41,11 @@ const SIB_EVERY_SECS: u64 = 10;
 pub(crate) const MAIN_KEY_FILES: &str = "main_key_files";
 /// Most devices one account can have.
 pub const MAX_DEVICES: usize = 8;
-/// The cloud object (sealed with the sibling key) holding my latest profile, so a device that's been
-/// offline can catch up even when none of my other devices are online to sync over Tor.
-pub(crate) const SIB_PROFILE_FILE: &str = "acc0f00d51b0";
+/// The ONE everyone-readable object in my own cloud holding my latest profile (name/bio/pronouns/
+/// avatar/banner + version). Single source of truth: my friends read it from here, and my own
+/// newly-logged-in devices read it from here too — no second, owner-only copy. Sealed with a key
+/// derived from my identity secret, which I hand my friends so they can open it.
+pub(crate) const PROFILE_CLOUD_FILE: &str = "beac0ff1ce00";
 
 /// My whole identity profile in one versioned object: name/bio/avatar/banner, pronouns and card
 /// styling, with a monotonic `at`. Lets a stale device adopt a newer profile while an older copy can
@@ -83,6 +85,10 @@ enum SibMsg {
     /// My profile, versioned (name/bio/avatar/banner + pronouns + card): adopted only if newer, so a
     /// stale device can't clobber a fresher profile. Supersedes `Profile`.
     ProfileAt(Box<ProfileSnapshot>),
+    /// A friend's profile (pfp/banner/name/bio + their card styling + pronouns) changed on one of my
+    /// devices: carry it to my others, so a friend's new picture reaches all my devices, not just the
+    /// one that received it.
+    ContactProfile { id: PublicId, profile: Box<Profile>, card: Option<reaper_core::protocol::CardInfo>, pronouns: String },
     /// A server (new to the other device, or its settings/members/key changed). Messages separately.
     Server { file: Box<ServerFile>, layout: Option<Layout>, keys: Option<ServerKeys>, left: bool, muted: bool },
     ServerMsgs { id: ServerId, msgs: Vec<ServerMsg> },
@@ -132,6 +138,10 @@ struct SibSync {
     /// Deleted-DM ids (tombstones) this sibling has already been told about.
     #[serde(default)]
     tombs: HashSet<[u8; 16]>,
+    /// Per-contact profile digest (pfp/banner/name/bio + card + pronouns) this sibling has, so a
+    /// friend's profile *change* reaches it, not just the friend's first appearance.
+    #[serde(default)]
+    cprof: HashMap<PublicId, [u8; 32]>,
 }
 /// My settings without what's per device (folders, audio devices, status): what my devices share.
 pub(crate) fn settings_digest(s: &reaper_core::settings::Settings) -> [u8; 32] {
@@ -156,6 +166,7 @@ fn profile_digest(p: &Profile) -> [u8; 32] { *blake3::hash(&postcard::to_allocve
 
 /// Everything `st` has, as a sibling would have it right after linking.
 fn snapshot(st: &State) -> SibSync {
+    let fpron: HashMap<PublicId, String> = st.ext7.get("fpronouns").unwrap_or_default();
     SibSync {
         contacts: st.contacts.values().map(|c| (c.id, c.request)).collect(),
         msgs: st.messages.iter().map(|m| m.id).collect(),
@@ -168,6 +179,12 @@ fn snapshot(st: &State) -> SibSync {
         // A freshly linked device gets a full snapshot that already excludes deleted DMs, so it needs
         // no DeleteDm for deletes that happened before it existed.
         tombs: st.ext.tombstones.values().flat_map(|v| v.iter().map(|(id, _)| *id)).collect(),
+        // It also got every contact's profile/card/pronouns in the link bundle, so seed the digests.
+        cprof: st.contacts.values().map(|c| {
+            let card = st.ext.cards.get(&c.id).cloned();
+            let pron = fpron.get(&c.id).cloned().unwrap_or_default();
+            (c.id, *blake3::hash(&postcard::to_allocvec(&(&c.profile, &card, &pron)).unwrap_or_default()).as_bytes())
+        }).collect(),
     }
 }
 
@@ -362,24 +379,107 @@ impl Inner {
         self.clone().pic_changed();
         true
     }
-    fn sib_profile_key(sk: &[u8; 32]) -> [u8; 32] { *blake3::keyed_hash(sk, b"reaper-sib-profile").as_bytes() }
-    /// Put my latest profile in the cloud (sealed with the sibling key) so my other devices can catch
-    /// up even when none of them are online at the same time. No-op without cloud or a sibling key.
-    pub(crate) async fn publish_sib_profile(self: &Arc<Self>) {
-        let Some(store) = self.store.read().unwrap().clone() else { return };
-        let Some(sk) = self.sib_key() else { return };
-        let snap = { let st = self.st(); self.profile_snapshot(&st) };
-        let plain = match postcard::to_allocvec(&snap) { Ok(b) => b, Err(_) => return };
-        let Some(sealed) = crate::backup::seal_container(&Self::sib_profile_key(&sk), &[plain]) else { return };
-        if let Err(e) = store.put(SIB_PROFILE_FILE, &sealed).await { tracing::warn!("couldn't publish my profile to the cloud: {e}"); }
+    /// The key that opens my public profile file. Derived from my identity secret, so it's identical
+    /// on every device I own (they share the secret) and I never have to store or sync it. One-way, so
+    /// handing it to a friend reveals nothing about my identity secret — and my pfp/banner/bio/pronouns
+    /// are friend-public anyway.
+    pub(crate) fn pub_profile_key(&self) -> [u8; 32] {
+        *blake3::keyed_hash(&self.st().identity_secret, b"reaper-public-profile-v1").as_bytes()
     }
-    /// Read the profile my devices left in the cloud and adopt it if it's newer than mine.
-    pub(crate) async fn pull_sib_profile(self: &Arc<Self>) {
+    /// Publish my profile to the one everyone-readable file in my own cloud and return its share
+    /// endpoint (so I can advertise where to read it). Overwrites in place — friends keep the same
+    /// endpoint and just see newer content on their next read. No-op (None) without a cloud.
+    pub(crate) async fn publish_profile_cloud(self: &Arc<Self>) -> Option<reaper_core::mailbox::Endpoint> {
+        if !self.st().settings.mailbox_enabled { return None; } // master cloud switch off: nothing of mine goes up
+        let store = self.store.read().unwrap().clone()?;
+        let snap = { let st = self.st(); self.profile_snapshot(&st) };
+        let plain = postcard::to_allocvec(&snap).ok()?;
+        let sealed = crate::backup::seal_container(&self.pub_profile_key(), &[plain])?;
+        if let Err(e) = store.put(PROFILE_CLOUD_FILE, &sealed).await { tracing::warn!("couldn't publish my profile to the cloud: {e}"); return None; }
+        let ep = match store.share(PROFILE_CLOUD_FILE).await { Ok(ep) => ep, Err(e) => { tracing::warn!("couldn't share my profile file: {e}"); return None } };
+        { let mut st = self.st(); st.ext7.set("my_profile_ep", &ep); }
+        self.save();
+        Some(ep)
+    }
+    /// Publish my profile and tell every friend where to read it from my cloud (so they always fetch my
+    /// latest, never a copy they cached). Mirrors how I advertise my shared outbox.
+    pub(crate) async fn advertise_profile_cloud(self: &Arc<Self>) {
+        let Some(ep) = self.publish_profile_cloud().await else { return };
+        let key = self.pub_profile_key();
+        let ids = { let st = self.st(); self.profile_targets_pub(&st) };
+        for id in ids { let _ = self.send_durable(id, Payload::ProfileCloud { ep: ep.clone(), key }, None); }
+    }
+    /// One of my own devices catching up: read my profile from my cloud and adopt it if it's newer.
+    /// This is the same file my friends read — no separate owner-only copy.
+    pub(crate) async fn pull_profile_cloud(self: &Arc<Self>) {
         let Some(store) = self.store.read().unwrap().clone() else { return };
-        let Some(sk) = self.sib_key() else { return };
-        let sealed = match store.get(SIB_PROFILE_FILE).await { Ok(Some(b)) => b, _ => return };
-        let Some(plain) = crate::backup::open_container(&Self::sib_profile_key(&sk), &sealed).and_then(|v| v.into_iter().next()) else { return };
-        if let Ok(snap) = postcard::from_bytes::<ProfileSnapshot>(&plain) { if self.clone().adopt_profile(snap) { tracing::info!("profile caught up from the cloud"); } }
+        let sealed = match store.get(PROFILE_CLOUD_FILE).await { Ok(Some(b)) => b, _ => return };
+        let Some(plain) = crate::backup::open_container(&self.pub_profile_key(), &sealed).and_then(|v| v.into_iter().next()) else { return };
+        if let Ok(snap) = postcard::from_bytes::<ProfileSnapshot>(&plain) { if self.clone().adopt_profile(snap) { tracing::info!("my profile caught up from my cloud"); } }
+    }
+    /// A friend told me where their profile lives in their cloud (`Payload::ProfileCloud`). Remember the
+    /// locator, then fetch it right away.
+    pub(crate) fn note_friend_profile_cloud(self: &Arc<Self>, id: PublicId, ep: reaper_core::mailbox::Endpoint, key: [u8; 32]) {
+        {
+            let mut st = self.st();
+            let mut m: HashMap<PublicId, (reaper_core::mailbox::Endpoint, [u8; 32])> = st.ext7.get("fprof_ep").unwrap_or_default();
+            m.insert(id, (ep, key)); st.ext7.set("fprof_ep", &m);
+            // Force a re-read next pass even if the bytes look the same as before.
+            let mut dg: HashMap<PublicId, [u8; 32]> = st.ext7.get("fprof_dig").unwrap_or_default();
+            dg.remove(&id); st.ext7.set("fprof_dig", &dg);
+        }
+        self.save();
+        { let i = self.clone(); tokio::spawn(async move { i.fetch_friend_profiles(Some(vec![id])).await; }); }
+    }
+    /// Read friends' profiles straight from THEIR clouds and always trust what's there over my cached
+    /// copy — their storage is the source of truth for their profile (P2P is only the fallback).
+    /// `only` = just these friends; None = everyone who advertised a profile cloud.
+    pub(crate) async fn fetch_friend_profiles(self: &Arc<Self>, only: Option<Vec<PublicId>>) {
+        let Some(reader) = self.cfg.backup_reader.clone() else { return };
+        let targets: Vec<(PublicId, reaper_core::mailbox::Endpoint, [u8; 32])> = {
+            let st = self.st();
+            if !st.settings.mailbox_enabled { return; } // same gate as poll_pass: honor the master cloud switch
+            let m: HashMap<PublicId, (reaper_core::mailbox::Endpoint, [u8; 32])> = st.ext7.get("fprof_ep").unwrap_or_default();
+            m.into_iter()
+                .filter(|(id, _)| st.contacts.get(id).map_or(false, |c| !c.blocked && c.accepted()) && only.as_ref().map_or(true, |o| o.contains(id)))
+                .map(|(id, (ep, key))| (id, ep, key)).collect()
+        };
+        for (id, ep, key) in targets {
+            let data = match reader.fetch(&ep, crate::backup::MAX_BACKUP_FILE).await {
+                Ok(Some(d)) => d,
+                Ok(None) => continue,
+                Err(e) => { tracing::warn!("couldn't read a friend's profile from their cloud: {e}"); continue }
+            };
+            let digest = *blake3::hash(&data).as_bytes();
+            if { let st = self.st(); st.ext7.get::<HashMap<PublicId, [u8; 32]>>("fprof_dig").unwrap_or_default().get(&id) == Some(&digest) } { continue; }
+            let Some(plain) = crate::backup::open_container(&key, &data).and_then(|v| v.into_iter().next()) else { continue };
+            let Ok(snap) = postcard::from_bytes::<ProfileSnapshot>(&plain) else { continue };
+            self.clone().apply_friend_profile(id, snap);
+            { let mut st = self.st(); let mut dg: HashMap<PublicId, [u8; 32]> = st.ext7.get("fprof_dig").unwrap_or_default(); dg.insert(id, digest); st.ext7.set("fprof_dig", &dg); }
+            self.save();
+        }
+    }
+    /// Apply a friend's authoritative profile (read from their cloud): name/bio/card styling, avatar,
+    /// banner and pronouns. Always trusted — it's their own storage. My other devices pick it up through
+    /// the ordinary sibling profile diff.
+    fn apply_friend_profile(self: &Arc<Self>, id: PublicId, snap: ProfileSnapshot) {
+        let valid = |b: &Vec<u8>| b.len() <= reaper_core::protocol::MAX_CARD_IMAGE
+            && Profile { username: "x".into(), avatar: Some(b.clone()), ..Default::default() }.validate().is_ok();
+        {
+            let mut st = self.st();
+            let Some(c) = st.contacts.get_mut(&id) else { return };
+            let name: String = snap.profile.username.trim().chars().take(64).collect();
+            if !name.is_empty() { c.profile.username = name; }
+            c.profile.bio = snap.profile.bio.chars().take(500).collect();
+            c.profile.avatar = snap.profile.avatar.filter(|b| valid(b));
+            c.profile.banner = snap.profile.banner.filter(|b| valid(b));
+            st.ext.cards.insert(id, snap.card.clean());
+            let pron: String = snap.pronouns.trim().chars().take(40).collect();
+            let mut m: HashMap<PublicId, String> = st.ext7.get("fpronouns").unwrap_or_default();
+            m.insert(id, pron); st.ext7.set("fpronouns", &m);
+        }
+        self.save();
+        self.emit(Event::ContactUpdated(id));
     }
     /// The account's sibling key (made when the first extra device is linked).
     pub(crate) fn ensure_sib_key(&self) -> [u8; 32] {
@@ -606,6 +706,7 @@ impl Inner {
                 let key = sync_key(dev);
                 let mut have: SibSync = st.ext7.get(&key).unwrap_or_default();
                 let mut out = vec![];
+                let fpron: HashMap<PublicId, String> = st.ext7.get("fpronouns").unwrap_or_default();
                 for c in st.contacts.values() {
                     match have.contacts.get(&c.id) {
                         None => {
@@ -619,6 +720,14 @@ impl Inner {
                         _ => {}
                     }
                     have.contacts.insert(c.id, c.request);
+                    // A friend's profile (pfp/banner/name/bio + card + pronouns), re-sent when it changes.
+                    let card = st.ext.cards.get(&c.id).cloned();
+                    let pron = fpron.get(&c.id).cloned().unwrap_or_default();
+                    let dig = *blake3::hash(&postcard::to_allocvec(&(&c.profile, &card, &pron)).unwrap_or_default()).as_bytes();
+                    if have.cprof.get(&c.id) != Some(&dig) {
+                        have.cprof.insert(c.id, dig);
+                        out.push(SibMsg::ContactProfile { id: c.id, profile: Box::new(c.profile.clone()), card, pronouns: pron });
+                    }
                 }
                 for m in st.messages.iter() {
                     if have.msgs.contains(&m.id) { continue; }
@@ -892,6 +1001,26 @@ impl Inner {
                     c.request = state;
                     let mut have: SibSync = st.ext7.get(&key).unwrap_or_default();
                     have.contacts.insert(id, state);
+                    st.ext7.set(&key, &have);
+                }
+                self.save();
+                self.emit(Event::ContactUpdated(id));
+            }
+            SibMsg::ContactProfile { id, profile, card, pronouns } => {
+                {
+                    let mut st = self.st();
+                    let Some(c) = st.contacts.get_mut(&id) else { return }; // not a contact here yet
+                    c.profile = *profile;
+                    match card { Some(ci) => { st.ext.cards.insert(id, ci); } None => { st.ext.cards.remove(&id); } }
+                    let mut m: HashMap<PublicId, String> = st.ext7.get("fpronouns").unwrap_or_default();
+                    if pronouns.trim().is_empty() { m.remove(&id); } else { m.insert(id, pronouns); }
+                    st.ext7.set("fpronouns", &m);
+                    // Mark it as in step with this sibling so I don't echo it straight back.
+                    let card = st.ext.cards.get(&id).cloned();
+                    let pron = m.get(&id).cloned().unwrap_or_default();
+                    let dig = *blake3::hash(&postcard::to_allocvec(&(&st.contacts[&id].profile, &card, &pron)).unwrap_or_default()).as_bytes();
+                    let mut have: SibSync = st.ext7.get(&key).unwrap_or_default();
+                    have.cprof.insert(id, dig);
                     st.ext7.set(&key, &have);
                 }
                 self.save();

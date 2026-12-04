@@ -56,6 +56,7 @@ const Q_PRONOUNS: MsgId = [0xC4; 16];
 const Q_AVATAR: MsgId = [0xC2; 16];
 const Q_BANNER: MsgId = [0xC3; 16];
 pub(crate) const Q_SERVERS: MsgId = [0xC5; 16];
+const Q_PROFILE_CLOUD: MsgId = [0xC6; 16];
 /// How far back catch-up sync looks for missing messages.
 const CATCHUP_DAYS: u64 = 14;
 
@@ -729,7 +730,7 @@ impl Node {
         for id in ids { let _ = i.send_parts(id, true, false, false); }
         // Server members who aren't friends get it with server data.
         i.clone().pic_changed();
-        { let i = i.clone(); tokio::spawn(async move { i.publish_sib_profile().await; }); }
+        { let i = i.clone(); tokio::spawn(async move { i.advertise_profile_cloud().await; }); }
     }
     /// Set (or remove) my profile picture (`banner = false`) or banner. PNG/JPEG/GIF/WebP, at most `MAX_CARD_IMAGE`.
     /// Friends get it over Tor, or from my cloud outbox if they're one of my backup friends.
@@ -745,7 +746,7 @@ impl Node {
         // Server members who aren't friends get it with server data.
         i.clone().pic_changed();
         for id in ids { let _ = i.send_parts(id, false, !banner, banner); }
-        { let i = i.clone(); tokio::spawn(async move { i.publish_sib_profile().await; }); }
+        { let i = i.clone(); tokio::spawn(async move { i.advertise_profile_cloud().await; }); }
         Ok(())
     }
     /// Picture bytes: `id` = a friend or me; `banner` picks the banner instead of the avatar.
@@ -838,7 +839,7 @@ impl Node {
         for id in ids { let _ = i.send_parts(id, true, false, false); }
         i.clone().update_my_server_entries();
         i.clone().pic_changed();
-        { let i = i.clone(); tokio::spawn(async move { i.publish_sib_profile().await; }); }
+        { let i = i.clone(); tokio::spawn(async move { i.advertise_profile_cloud().await; }); }
         Ok(())
     }
 
@@ -852,7 +853,7 @@ impl Node {
         let s = s.map(|s| self.inner.cloud_for_this_device(s));
         *self.inner.store.write().unwrap() = s;
         self.inner.gifs_pulled.store(false, std::sync::atomic::Ordering::SeqCst); // a (new) cloud: see what GIFs it has
-        if linked { let i = self.inner.clone(); tokio::spawn(async move { i.backup_everyone().await; i.pull_sib_profile().await; }); }
+        if linked { let i = self.inner.clone(); tokio::spawn(async move { i.backup_everyone().await; i.advertise_profile_cloud().await; i.pull_profile_cloud().await; i.fetch_friend_profiles(None).await; }); }
     }
     pub fn has_backup_store(&self) -> bool { self.inner.store.read().unwrap().is_some() }
     pub fn cloud_link(&self) -> Option<CloudLink> { self.inner.st().cloud.clone() }
@@ -1023,7 +1024,7 @@ impl Inner {
             self.send_replacing(to, Payload::Card { username: pu.username.clone(), bio: pu.bio.clone(), info }, Q_CARD)?;
             self.send_replacing(to, Payload::Profile(pu), Q_PROFILE)?; // for older versions
         }
-        if card { let _ = self.send_pronouns(to); }
+        if card { let _ = self.send_pronouns(to); let _ = self.send_profile_cloud_locator(to); }
         if avatar { self.send_replacing(to, Payload::Avatar(av), Q_AVATAR)?; }
         if banner { self.send_replacing(to, Payload::Banner(bn), Q_BANNER)?; }
         Ok(())
@@ -1031,6 +1032,12 @@ impl Inner {
     pub(crate) fn send_pronouns(self: &Arc<Self>, to: PublicId) -> Result<(), NodeError> {
         let p: String = self.st().ext7.get("pronouns").unwrap_or_default();
         self.send_replacing(to, Payload::Pronouns(p), Q_PRONOUNS)
+    }
+    /// Tell one friend where to read my profile from my cloud, if I've published it. Sent alongside my
+    /// card so a new or reconnecting friend learns the locator; the content itself lives in my cloud.
+    pub(crate) fn send_profile_cloud_locator(self: &Arc<Self>, to: PublicId) -> Result<(), NodeError> {
+        let Some(ep) = self.st().ext7.get::<reaper_core::mailbox::Endpoint>("my_profile_ep") else { return Ok(()) };
+        self.send_replacing(to, Payload::ProfileCloud { ep, key: self.pub_profile_key() }, Q_PROFILE_CLOUD)
     }
     pub(crate) fn profile_targets_pub(&self, st: &State) -> Vec<PublicId> { self.profile_targets(st) }
     pub(crate) fn send_replacing_pub(self: &Arc<Self>, to: PublicId, p: Payload, mark: MsgId) -> Result<(), NodeError> { self.send_replacing(to, p, mark) }
@@ -1730,6 +1737,12 @@ impl Inner {
                 self.save();
                 self.emit(Event::ContactUpdated(id));
             }
+            Payload::ProfileCloud { ep, key } => {
+                // Where to read this friend's profile from THEIR cloud. Remember it and fetch now; from
+                // here on their cloud is the source of truth for their profile (P2P stays the fallback).
+                if ep.provider.len() > 32 || ep.locator.len() > 512 { return; }
+                self.note_friend_profile_cloud(id, ep, key);
+            }
             Payload::Call(sig) => self.on_call_signal(id, sig),
             Payload::CallDevice { call_id, onion } => self.on_call_device(id, call_id, onion),
             Payload::Ack { .. } => {}
@@ -1916,7 +1929,7 @@ impl Inner {
             }
             if t.saturating_sub(last_hb) >= HEARTBEAT_SECS { last_hb = t; self.heartbeat().await; }
             self.voice_tick();
-            if t.saturating_sub(last_sweep) >= 60 { last_sweep = t; self.sweep_files(); self.sweep_messages(); let i = self.clone(); tokio::spawn(async move { i.backup_everyone().await; i.pull_sib_profile().await; }); }
+            if t.saturating_sub(last_sweep) >= 60 { last_sweep = t; self.sweep_files(); self.sweep_messages(); let i = self.clone(); tokio::spawn(async move { i.backup_everyone().await; i.pull_profile_cloud().await; i.fetch_friend_profiles(None).await; }); }
             if t.saturating_sub(last_srv) >= if self.fast() { 1 } else { 20 } { last_srv = t; let i = self.clone(); tokio::spawn(async move { i.sync_all_servers(false).await; i.ensure_bulletins().await; i.poll_bulletins().await; }); }
             { let i = self.clone(); tokio::spawn(async move { i.community_tick().await; }); }
             if !self.repos_busy.swap(true, Ordering::SeqCst) { let i = self.clone(); tokio::spawn(async move { i.repos_tick(t).await; i.repos_busy.store(false, Ordering::SeqCst); }); }
