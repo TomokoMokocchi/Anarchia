@@ -961,10 +961,10 @@ impl App {
         match target {
             None => self.toast(tr("Open a chat, channel or thread to upload files there.").to_string()),
             Some(Ok(id)) => { for p in dropped { self.send_file(node, id, p); } }
-            Some(Err((s, c))) if dropped.len() == 1 => { self.srv_file = Some((s, c, dropped[0].clone())); self.modal = Modal::PostFile; }
+            Some(Err((s, c))) if dropped.len() == 1 => { self.srv_file = Some((s, c, dropped[0].clone())); self.srv_file_cloud = true; self.modal = Modal::PostFile; }
             Some(Err((s, c))) => {
                 let (n, flash) = (node.clone(), self.flash.clone());
-                self.rt.spawn(async move { for p in dropped { if let Err(e) = n.post_server_file(s, c, &p, "").await { *flash.lock().unwrap() = format!("{}: {e}", p.display()); } } });
+                self.rt.spawn(async move { for p in dropped { if let Err(e) = n.post_server_file(s, c, &p, "", false).await { *flash.lock().unwrap() = format!("{}: {e}", p.display()); } } });
             }
         }
     }

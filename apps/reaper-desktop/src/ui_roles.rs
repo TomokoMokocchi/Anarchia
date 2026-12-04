@@ -326,26 +326,40 @@ impl App {
     pub fn pick_server_file(&mut self, _node: &Node, sid: ServerId, ch: ChannelId) {
         if let Some(p) = crate::platform::FileDialog::new().set_title(tr("Attach a file")).pick_file() {
             self.srv_file = Some((sid, ch, p));
+            self.srv_file_cloud = true;
             self.modal = Modal::PostFile;
         }
     }
     pub fn post_file_modal(&mut self, ctx: &egui::Context, node: &Node) {
         let Some((sid, ch, path)) = self.srv_file.clone() else { self.modal = Modal::None; return };
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let cloud = node.goes_in_bulletin(sid, ch, &path);
+        let slot = node.server_cloud_slot(sid, ch, &path); // Some((used, max)) if this image/GIF can go in my cloud
+        let can_cloud = matches!(slot, Some((u, m)) if u < m);
         let mut open = true;
         egui::Window::new(tr("Post a file")).open(&mut open).collapsible(false).default_width(420.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).fit(ctx).show(ctx, |ui| {
             ui.label(egui::RichText::new(format!("📎 {}  ({})", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), fmt_size(size))).strong());
             ui.add(egui::TextEdit::singleline(&mut self.srv_caption).hint_text(tr("Add a message (optional)")).desired_width(f32::INFINITY));
-            ui.label(egui::RichText::new(if cloud {
-                tr("This image also goes in your server's cloud bulletin, so members get it without connecting to you. The bulletin keeps your 5 newest images; older ones come from your device.")
-            } else {
-                tr("The file stays on this device. People who want it download it from you over Tor while you're online (your upload limit applies).")
-            }).small().color(DIM));
+            match slot {
+                Some((used, max)) if used < max => {
+                    ui.checkbox(&mut self.srv_file_cloud, tr("Store this in your server's cloud storage"));
+                    ui.label(egui::RichText::new(if self.srv_file_cloud {
+                        format!("{} — {}/{} {}. {}", tr("Goes in your cloud"), used, max, tr("cloud slots used"), tr("Members get it from your cloud without connecting to you, even while you're offline."))
+                    } else {
+                        tr("Stays on this device. Members download it from you over Tor while you're online (your upload limit applies).").to_string()
+                    }).small().color(DIM));
+                }
+                Some((used, max)) => {
+                    ui.label(egui::RichText::new(format!("{} ({}/{}). {}", tr("Your server's cloud storage is full"), used, max, tr("This stays on your device and members download it from you over Tor while you're online."))).small().color(DIM));
+                }
+                None => {
+                    ui.label(egui::RichText::new(tr("The file stays on this device. People who want it download it from you over Tor while you're online (your upload limit applies).")).small().color(DIM));
+                }
+            }
             if ui.add(egui::Button::new(egui::RichText::new(tr("Post")).color(Color32::WHITE)).fill(accent())).clicked() {
+                let cloud = can_cloud && self.srv_file_cloud;
                 let (n, flash, caption) = (node.clone(), self.flash.clone(), std::mem::take(&mut self.srv_caption));
                 let p = path.clone();
-                self.rt.spawn(async move { if let Err(e) = n.post_server_file(sid, ch, &p, &caption).await { *flash.lock().unwrap() = format!("{}: {e}", p.display()); } });
+                self.rt.spawn(async move { if let Err(e) = n.post_server_file(sid, ch, &p, &caption, cloud).await { *flash.lock().unwrap() = format!("{}: {e}", p.display()); } });
                 self.srv_file = None; self.modal = Modal::None;
             }
         });
@@ -368,8 +382,8 @@ impl App {
         // (Not the host's images in a community's normal channels: those come with the cloud bulletin.)
         let me = node.my_id();
         let _ = me;
-        // Already in someone's cloud (posted with the older "upload to my cloud"): everyone,
-        // the poster included, gets it from there.
+        // Posted straight into the poster's cloud (the host's "store in cloud" choice, up to 5
+        // images/GIFs): everyone, the poster included, fetches it from there even while they're offline.
         let in_cloud = a.cloud.is_some();
         let from_bulletin = !in_cloud && author != node.my_id() && self.server(sid).map_or(false, |s| s.is_community && s.owner == author) && image && a.size <= reaper_core::server::BULLETIN_IMAGE_MAX;
         if path.is_none() && in_cloud && image && a.size <= 8 * 1024 * 1024 && !node.is_downloading(&a.id) && self.auto_fetched.insert(a.id) { node.download_server_att(sid, author, a.clone()); }

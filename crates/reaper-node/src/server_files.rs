@@ -22,14 +22,24 @@ impl Node {
     /// Post a file in a server channel/thread. Files stay on this device and go P2P to whoever
     /// downloads them; the one exception is the host's images / small GIFs in a community's normal
     /// channels, which also ride in the host's cloud bulletin (the newest few).
-    pub async fn post_server_file(&self, id: ServerId, ch: ChannelId, path: &Path, caption: &str) -> Result<(), NodeError> {
+    pub async fn post_server_file(&self, id: ServerId, ch: ChannelId, path: &Path, caption: &str, cloud: bool) -> Result<(), NodeError> {
         let i = &self.inner;
         let md = std::fs::metadata(path)?;
         if !md.is_file() { return Err(NodeError::other("that's not a file")); }
         let mut key = [0u8; 32];
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut key);
         let name: String = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into()).chars().take(120).collect();
-        let a = ServerAtt { id: crate::node::rand_id(), name, size: md.len(), mime: crate::files::mime_for(path).into(), key, cloud: None };
+        let mut a = ServerAtt { id: crate::node::rand_id(), name, size: md.len(), mime: crate::files::mime_for(path).into(), key, cloud: None };
+        // Host chose "store in my cloud" for an image/GIF in a community: upload the whole file
+        // (encrypted) so members fetch it from there even while I'm offline. Falls back to P2P if the
+        // upload fails or the cap is reached, so the post always goes out.
+        if cloud && i.cloud_att_allowed(id, ch, path) {
+            match i.upload_server_att(id, &a, path).await {
+                Ok(Some(ep)) => a.cloud = Some(ep),
+                Ok(None) => {}
+                Err(e) => tracing::warn!("cloud upload for {}: {e} (keeping it P2P)", a.name),
+            }
+        }
         i.st().ext6.local_atts.insert(a.id, (id, path.to_path_buf(), a.clone()));
         i.save();
         let body = if caption.trim().is_empty() { a.line() } else { format!("{}\n{}", caption.trim(), a.line()) };
@@ -39,6 +49,17 @@ impl Node {
     pub fn goes_in_bulletin(&self, id: ServerId, ch: ChannelId, path: &Path) -> bool {
         let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
         crate::files::mime_for(path).starts_with("image/") && size <= reaper_core::server::BULLETIN_IMAGE_MAX && self.inner.is_host_channel(id, &ch)
+    }
+    /// For the post dialog: if this image/GIF is eligible to be stored in the host's cloud (a
+    /// community normal channel I host, cloud linked, under the size cap), returns how many of the
+    /// cloud slots are already used and the max. `None` = not an eligible cloud candidate (P2P only).
+    pub fn server_cloud_slot(&self, id: ServerId, ch: ChannelId, path: &Path) -> Option<(usize, usize)> {
+        let i = &self.inner;
+        if i.store.read().unwrap().is_none() { return None; }
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
+        let img = crate::files::mime_for(path).starts_with("image/");
+        if !(img && size <= reaper_core::server::SERVER_CLOUD_MAX && i.is_host_channel(id, &ch)) { return None; }
+        Some((i.cloud_atts_in(id), reaper_core::server::SERVER_CLOUD_ATTS))
     }
 
     /// Where a server attachment is on this device (mine, or downloaded).
@@ -82,6 +103,37 @@ impl Inner {
     pub(crate) fn is_host_channel(&self, id: ServerId, ch: &ChannelId) -> bool {
         let me = self.identity.public();
         self.st().servers.iter().any(|s| s.file.id() == id && s.file.is_community() && s.file.meta.owner == me && s.file.channels().iter().any(|c| &c.id == ch && !reaper_core::server::is_thread_channel(&c.name) && !reaper_core::server::is_voice_channel(&c.name)))
+    }
+    /// How many of my posted attachments in this community currently live in my cloud (distinct ids).
+    pub(crate) fn cloud_atts_in(&self, id: ServerId) -> usize {
+        let me = self.identity.public();
+        let st = self.st();
+        let Some(s) = st.servers.iter().find(|s| s.file.id() == id) else { return 0 };
+        let mut ids = std::collections::HashSet::new();
+        for m in s.file.messages.iter().filter(|m| m.author == me) {
+            for a in ServerAtt::split(&m.body).1.into_iter().filter(|a| a.cloud.is_some()) { ids.insert(a.id); }
+        }
+        ids.len()
+    }
+    /// May I still put this image/GIF in my cloud? (Cloud linked, eligible file, host channel, under the cap.)
+    pub(crate) fn cloud_att_allowed(&self, id: ServerId, ch: ChannelId, path: &Path) -> bool {
+        if self.store.read().unwrap().is_none() { return false; }
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(u64::MAX);
+        crate::files::mime_for(path).starts_with("image/")
+            && size <= reaper_core::server::SERVER_CLOUD_MAX
+            && self.is_host_channel(id, &ch)
+            && self.cloud_atts_in(id) < reaper_core::server::SERVER_CLOUD_ATTS
+    }
+    /// Upload one attachment (whole file, sealed with its own key) to my cloud, in the server's folder.
+    /// Returns the shared endpoint members download from, or `None` if cloud isn't linked.
+    async fn upload_server_att(self: &Arc<Self>, id: ServerId, a: &ServerAtt, path: &Path) -> Result<Option<reaper_core::mailbox::Endpoint>, NodeError> {
+        let Some(store) = self.store.read().unwrap().clone() else { return Ok(None) };
+        let data = std::fs::read(path)?;
+        if data.len() as u64 != a.size { return Err(NodeError::other("the file changed while posting")); }
+        let sealed = a.seal_file(&data);
+        let name = format!("att-{}", a.id.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        store.put_text_in(&crate::boards::folder_of(&id), &name, &sealed).await?;
+        Ok(Some(store.share(&name).await?))
     }
     /// Host: the newest images posted in my community's normal channels, read from disk, for the bulletin.
     pub(crate) fn bulletin_images(&self, id: ServerId) -> Vec<([u8; 16], Vec<u8>)> {

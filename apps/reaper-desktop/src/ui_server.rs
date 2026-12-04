@@ -420,7 +420,7 @@ impl App {
             self.compose_bar(ui);
             egui::Frame::none().fill(ACTIVE).rounding(8.0).inner_margin(egui::Margin::symmetric(10.0, 8.0)).show(ui, |ui| { ui.horizontal(|ui| {
                 if ui.button("📎").on_hover_text(tr("Attach a file")).clicked() { self.pick_server_file(node, sid, chan.id); }
-                if let Some(p) = self.gif_button(ui, node, "srv-gif") { self.srv_file = Some((sid, chan.id, p)); self.modal = crate::Modal::PostFile; }
+                if let Some(p) = self.gif_button(ui, node, "srv-gif") { self.srv_file = Some((sid, chan.id, p)); self.srv_file_cloud = true; self.modal = crate::Modal::PostFile; }
                 // Enter sends, Shift+Enter starts a new line (taken before the box sees it).
                 let send = ui.ctx().memory(|m| m.has_focus(egui::Id::new("srv-input"))) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                 let r = ui.add(egui::TextEdit::multiline(&mut self.input).id(egui::Id::new("srv-input")).desired_rows(1).hint_text(if group { trf("Message {group}", &[("group", &crate::ui_home::group_title(&s.name))]) } else { trf("Message #{channel}", &[("channel", &chan.name)]) }).frame(false).desired_width(f32::INFINITY));

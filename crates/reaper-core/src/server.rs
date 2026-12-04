@@ -477,6 +477,12 @@ pub const BOARDS_MAX: usize = 320;
 pub const BOARDS_START: usize = 10;
 pub const BULLETIN_IMAGES: usize = 5;
 pub const BULLETIN_IMAGE_MAX: u64 = 2 * 1024 * 1024;
+/// A community host may store up to this many of their posted images/GIFs in their own cloud (as a
+/// per-post choice). Past this, new posts stay on the host's device (P2P) by default.
+pub const SERVER_CLOUD_ATTS: usize = 5;
+/// Largest image/GIF a host can put in their cloud this way (bulletin-embedded images are capped
+/// much smaller at `BULLETIN_IMAGE_MAX`; a standalone cloud blob can be bigger, e.g. an animated GIF).
+pub const SERVER_CLOUD_MAX: u64 = 25 * 1024 * 1024;
 /// A bulletin extra from before `images` existed.
 #[derive(Deserialize)]
 struct BulletinExtraV1 { tickets: Vec<MemberTicket>, msgs: Vec<ServerMsg>, mailboxes: Vec<MailboxLink>, layout: Option<Layout> }

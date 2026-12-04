@@ -615,7 +615,7 @@ async fn announcements_fall_back_to_paced_p2p_when_the_cloud_is_down() {
     let mut paths = vec![];
     for n in 0..6u8 { let p = img_dir.path().join(format!("pic{n}.png")); std::fs::write(&p, vec![n; 1000 + n as usize]).unwrap(); paths.push(p); }
     // (A second apart: messages are timestamped to the second.)
-    for p in &paths { nodes[0].0.post_server_file(sid, ann, p, "").await.unwrap(); tokio::time::sleep(Duration::from_millis(1100)).await; }
+    for p in &paths { nodes[0].0.post_server_file(sid, ann, p, "", false).await.unwrap(); tokio::time::sleep(Duration::from_millis(1100)).await; }
     let att_of = |i: usize, name: &str| nodes[i].0.server_messages(sid, ann).iter().flat_map(|m| reaper_core::server::ServerAtt::split(&m.body).1).find(|a| a.name == name);
     wait_until("members got the newest image from the cloud", || (1..k).all(|i| att_of(i, "pic5.png").map_or(false, |a| nodes[i].0.server_att_path(&a.id).is_some()))).await;
     // Someone joining now only finds the 5 newest in the bulletin (older ones come from the host's device).
@@ -773,7 +773,7 @@ async fn server_files_download_from_the_poster() {
     let src = dirs[0].path().join("cat.gif");
     let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
     std::fs::write(&src, &data).unwrap();
-    h.post_server_file(sid, ch, &src, "look").await.unwrap();
+    h.post_server_file(sid, ch, &src, "look", false).await.unwrap();
     let att = || b.server_messages(sid, ch).iter().flat_map(|m| reaper_core::server::ServerAtt::split(&m.body).1).next();
     wait_until("Bo has the message", || att().is_some()).await;
     let a = att().unwrap();
