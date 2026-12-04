@@ -171,6 +171,20 @@ impl App {
                     }
                     if ui.small_button("📜").on_hover_text(tr("Tor log: connection events and errors")).clicked() { self.show_tor_log = !self.show_tor_log; }
                 });
+                // Storage: what my downloads use and what's free, with a click to manage it. Throttled
+                // (the downloads folder is walked, not per frame).
+                {
+                    let t = ui.input(|i| i.time);
+                    let id = egui::Id::new("storage-line");
+                    let cached: Option<(f64, u64, Option<u64>)> = ui.ctx().data(|d| d.get_temp(id));
+                    let (used, free) = match cached { Some((at, u, f)) if t - at < 10.0 => (u, f), _ => { let (u, f) = (node.downloads_size(), node.free_space()); ui.ctx().data_mut(|d| d.insert_temp(id, (t, u, f))); (u, f) } };
+                    if let Some(f) = free {
+                        let small = node.is_small_device();
+                        let txt = format!("💾 {} · {} {}", widgets::human_size(used), widgets::human_size(f), tr("free"));
+                        let r = ui.add(egui::Label::new(egui::RichText::new(txt).small().color(if small { DND } else { MUTED })).sense(Sense::click())).on_hover_text(tr("Storage used by downloads, and free space. Click to manage."));
+                        if r.clicked() { self.show_settings = true; self.settings_tab = crate::ui_settings::STab::Storage; self.settings_page_open = true; }
+                    }
+                }
                 ui.horizontal(|ui| {
                     let me = node.my_id();
                     let name = self.my_name.clone();

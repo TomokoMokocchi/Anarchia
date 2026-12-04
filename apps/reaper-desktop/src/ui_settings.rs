@@ -562,6 +562,38 @@ impl App {
             if ui.add(egui::Slider::new(&mut mb, 0..=2048).logarithmic(true).custom_formatter(|x, _| if x < 1.0 { tr("never").into() } else { format!("{x:.0} MB") }).text(label)).changed() { *v = mb as u64 * MB; }
         }
         ui.label(egui::RichText::new(tr("Bigger files show a Download button; you can download them while the sender is online.")).small().color(DIM));
+
+        ui.add_space(10.0);
+        ui.label(egui::RichText::new(tr("DELETE OLD MESSAGES & FILES")).small().strong().color(MUTED));
+        ui.label(egui::RichText::new(tr("Clear messages and downloaded files after a while, or keep them forever — your choice.")).small().color(MUTED));
+        {
+            let del = &mut self.settings.auto_delete;
+            let mut keep_msgs = del.messages_after_days.is_none();
+            let mut mdays = del.messages_after_days.unwrap_or(365);
+            ui.horizontal(|ui| {
+                ui.add_enabled(!keep_msgs, egui::Slider::new(&mut mdays, 1..=3650).logarithmic(true).text(tr("delete messages after (days)")));
+                ui.checkbox(&mut keep_msgs, tr("Keep forever"));
+            });
+            del.messages_after_days = if keep_msgs { None } else { Some(mdays) };
+            let mut keep_files = del.attachments_after_days.is_none();
+            let mut fdays = del.attachments_after_days.unwrap_or(1825);
+            ui.horizontal(|ui| {
+                ui.add_enabled(!keep_files, egui::Slider::new(&mut fdays, 1..=3650).logarithmic(true).text(tr("delete downloaded files after (days)")));
+                ui.checkbox(&mut keep_files, tr("Keep forever"));
+            });
+            del.attachments_after_days = if keep_files { None } else { Some(fdays) };
+        }
+
+        ui.add_space(10.0);
+        ui.label(egui::RichText::new(tr("STORAGE")).small().strong().color(MUTED));
+        let dl = node.downloads_size();
+        ui.label(egui::RichText::new(match node.free_space() {
+            Some(f) => trf("Downloads use {used} · {free} free on this drive", &[("used", &human_size(dl)), ("free", &human_size(f))]),
+            None => trf("Downloads use {used}", &[("used", &human_size(dl))]),
+        }).small());
+        if node.is_small_device() { ui.label(egui::RichText::new(tr("Low free space: the cap and auto-delete above are set to save room. Raise them any time.")).small().color(DND)); }
+        if ui.button(tr("Clear all downloaded files")).clicked() { let freed = node.clear_downloads(); self.toast(trf("Freed {n} of downloads", &[("n", &human_size(freed))])); }
+
         ui.add_space(10.0);
         ui.label(egui::RichText::new(tr("IMAGE CACHE")).small().strong().color(MUTED));
         ui.label(egui::RichText::new(tr("Pasted images and images you receive are kept in a cache and deleted after this many days.")).small().color(MUTED));

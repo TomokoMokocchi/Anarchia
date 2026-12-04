@@ -281,13 +281,33 @@ impl App {
                         if ui.button(tr("Choose…")).clicked() {
                             if let Some(p) = crate::platform::FileDialog::new().add_filter(tr("Images"), &["png", "jpg", "jpeg", "webp", "gif"]).pick_file() {
                                 match prepare_picture(&p, banner) {
-                                    Ok(b) => match node.set_picture(banner, Some(b)) { Ok(()) => { self.refresh_my_pics(node); self.profile_msg = tr("Saved and sent to your friends.").into(); } Err(e) => self.profile_msg = e.to_string() },
+                                    Ok(b) => match node.set_picture(banner, Some(b)) {
+                                        Ok(()) => {
+                                            self.refresh_my_pics(node);
+                                            self.profile_msg = tr("Saved and sent to your friends.").into();
+                                            // Small device: offer to free the source image if it's in downloads.
+                                            if node.is_small_device() && in_downloads(node, &p) { ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("erase-pic"), p.clone())); }
+                                        }
+                                        Err(e) => self.profile_msg = e.to_string(),
+                                    },
                                     Err(e) => self.profile_msg = e,
                                 }
                             }
                         }
                         let has = if banner { self.my_banner_key.is_some() } else { self.my_avatar_key.is_some() };
                         if has && ui.button(tr("Remove")).clicked() { let _ = node.set_picture(banner, None); self.refresh_my_pics(node); }
+                    });
+                }
+                // Small device: having just set a picture from a downloaded file, offer to delete that
+                // source to save space (or keep it).
+                let erase_id = egui::Id::new("erase-pic");
+                if let Some(path) = ui.ctx().data(|d| d.get_temp::<std::path::PathBuf>(erase_id)) {
+                    egui::Frame::none().fill(RAIL).rounding(6.0).inner_margin(8.0).show(ui, |ui| {
+                        ui.label(egui::RichText::new(trf("Free up space by erasing \"{name}\" from your downloads?", &[("name", &path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())])).small());
+                        ui.horizontal(|ui| {
+                            if ui.button(tr("Erase it")).clicked() { let _ = std::fs::remove_file(&path); ui.ctx().data_mut(|d| d.remove::<std::path::PathBuf>(erase_id)); }
+                            if ui.button(tr("Keep it")).clicked() { ui.ctx().data_mut(|d| d.remove::<std::path::PathBuf>(erase_id)); }
+                        });
                     });
                 }
                 ui.add_space(8.0);
@@ -325,6 +345,12 @@ impl App {
         self.my_banner_key = node.picture(me, true).map(|b| reaper_node::image_key(&b));
         self.pics.retain(|(id, _), _| *id != me);
     }
+}
+
+/// Is this file inside my downloads folder? (So erasing it just reclaims a downloaded copy.)
+fn in_downloads(node: &Node, p: &std::path::Path) -> bool {
+    let dl = node.settings().attachments_dir;
+    match (p.canonicalize(), dl.canonicalize()) { (Ok(p), Ok(d)) => p.starts_with(d), _ => false }
 }
 
 fn tr_font(i: u8) -> &'static str {
