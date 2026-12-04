@@ -49,6 +49,8 @@ use theme::*;
 #[derive(PartialEq, Clone, Copy, Debug)] pub enum View { Friends, Blocked, Cloud, Browser, Dm(PublicId), Server(ServerId, ChannelId) }
 /// Phones (narrow screens): one screen at a time.
 #[derive(PartialEq, Clone, Copy, Debug)] pub enum Pane { Nav, Chat, Members }
+/// Which browser slide-over list is open (none, bookmarks, history or downloads).
+#[derive(PartialEq, Clone, Copy, Debug)] pub enum BrowserPanel { None, Bookmarks, History, Downloads }
 /// Narrower than this (in points) = phone layout.
 pub const COMPACT_W: f32 = 600.0;
 /// Phone layout right now.
@@ -139,6 +141,12 @@ pub struct App {
     pub browser_rect: Option<egui::Rect>,
     pub browser_url: String, pub browser_cookies: bool, pub browser_js: bool,
     pub browser_proxy: Arc<Mutex<Option<u16>>>,
+    /// Saved bookmarks / history / downloads + the search-engine choice and history toggles.
+    pub browser_store: browser::BrowserStore,
+    /// Which slide-over list is open (bookmarks / history / downloads), and the drag-reorder source tab.
+    pub browser_panel: BrowserPanel, pub browser_drag: Option<usize>,
+    /// Last URL recorded to history (so a repaint doesn't log the same page twice).
+    pub browser_last_visit: Option<String>,
     pub show_tor_log: bool, pub log_all: bool,
     pub incoming: Incoming,
     pub be: Option<Backend>,
@@ -496,6 +504,7 @@ impl App {
     fn fresh(cc: &eframe::CreationContext, rt: Arc<tokio::runtime::Runtime>) -> Self {
         let dir = data_dir();
         let prefs = prefs::Prefs::load(&dir);
+        let browser_store = browser::BrowserStore::load(&dir);
         i18n::set_lang(&prefs.language);
         i18n::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, prefs.appearance.accent, prefs.appearance.ui_scale);
@@ -516,6 +525,7 @@ impl App {
             browser_tabs: Vec::new(), browser_active: 0, browser_open_tab: None, browser_close_tab: None,
             browser_rect: None, browser_url: String::new(), browser_cookies: true, browser_js: true,
             browser_proxy: Arc::new(Mutex::new(None)),
+            browser_store, browser_panel: BrowserPanel::None, browser_drag: None, browser_last_visit: None,
             show_tor_log: false, log_all: false, incoming: Incoming::default(), be: None,
             view: View::Friends, tab: Tab::Online, search: String::new(), input: String::new(),
             contacts: vec![], servers: vec![], chat: vec![], dirty: true, last_refresh: Instant::now(),
@@ -1166,44 +1176,101 @@ impl App {
     /// The media browser tab's toolbar (tabs, address bar, bookmarks, cookie/JS toggles). The web
     /// views themselves are native child windows placed over the area this leaves empty (see
     /// `place_browser`); only the active tab shows, the others play on off-screen.
+    /// Move a browser tab from one position to another (drag-to-reorder), keeping the active tab
+    /// pointing at the same page.
+    fn reorder_browser_tab(&mut self, from: usize, to: usize) {
+        if from == to || from >= self.browser_tabs.len() || to >= self.browser_tabs.len() { return; }
+        let b = self.browser_tabs.remove(from);
+        self.browser_tabs.insert(to, b);
+        let a = self.browser_active;
+        self.browser_active = if a == from { to }
+            else if from < a && a <= to { a - 1 }
+            else if to <= a && a < from { a + 1 }
+            else { a };
+    }
+
     fn browser_view(&mut self, ui: &mut egui::Ui) {
         let have_proxy = self.browser_proxy.lock().unwrap().is_some();
         // Address shown = whatever the active view last navigated to (falls back to the typed text).
         if let Some(b) = self.browser_active() { if let Some(u) = b.current() { if !ui.memory(|m| m.has_focus(egui::Id::new("browser-addr"))) { self.browser_url = u; } } }
-        // Tab strip: one chip per tab (host label + ✕), then a "+" to open a new one.
+        let loading = self.browser_active().map_or(false, |b| b.is_loading());
+
+        // Tab strip: one draggable chip per tab (host label + ✕), then a "+" to open a new one.
         if !self.browser_tabs.is_empty() {
+            let labels: Vec<String> = self.browser_tabs.iter().map(|b| browser::tab_label(b.current().as_deref())).collect();
+            let (active, ntabs) = (self.browser_active, self.browser_tabs.len());
+            let mut set_active: Option<usize> = None;
+            let mut close: Option<usize> = None;
+            let mut moved: Option<(usize, usize)> = None;
             ui.horizontal_wrapped(|ui| {
-                let active = self.browser_active;
-                for i in 0..self.browser_tabs.len() {
-                    let label = browser::tab_label(self.browser_tabs[i].current().as_deref());
-                    let chip = ui.selectable_label(i == active, egui::RichText::new(label).small());
-                    if chip.clicked() { self.browser_active = i; }
-                    if self.browser_tabs.len() > 1 && ui.add(egui::Button::new(egui::RichText::new("✕").small()).frame(false)).on_hover_text(tr("Close tab")).clicked() {
-                        self.browser_close_tab = Some(i);
-                    }
+                for i in 0..ntabs {
+                    let id = egui::Id::new(("browser-tab-drag", i));
+                    let resp = ui.dnd_drag_source(id, i, |ui| {
+                        let _ = ui.selectable_label(i == active, egui::RichText::new(&labels[i]).small());
+                    }).response;
+                    if resp.clicked() { set_active = Some(i); }
+                    if let Some(src) = resp.dnd_release_payload::<usize>() { moved = Some((*src, i)); }
+                    if ntabs > 1 && ui.add(egui::Button::new(egui::RichText::new("✕").small()).frame(false)).on_hover_text(tr("Close tab")).clicked() { close = Some(i); }
                     ui.separator();
                 }
-                if ui.add(egui::Button::new("➕").frame(false)).on_hover_text(tr("New tab")).clicked() {
-                    self.browser_open_tab = Some(browser::HOME_URL.to_string());
-                }
+                if ui.add(egui::Button::new("➕").frame(false)).on_hover_text(tr("New tab")).clicked() { self.browser_open_tab = Some(self.browser_store.home.clone()); }
             });
+            if let Some(i) = set_active { self.browser_active = i; }
+            if let Some((from, to)) = moved { self.reorder_browser_tab(from, to); }
+            if let Some(i) = close { self.browser_close_tab = Some(i); }
         }
+
+        // Nav row: back / forward / reload, a loading spinner, the address-and-search bar, a ★ bookmark.
         ui.horizontal(|ui| {
             if ui.add(egui::Button::new("⬅").frame(false)).on_hover_text(tr("Back")).clicked() { if let Some(b) = self.browser_active() { b.back(); } }
             if ui.add(egui::Button::new("➡").frame(false)).on_hover_text(tr("Forward")).clicked() { if let Some(b) = self.browser_active() { b.forward(); } }
             if ui.add(egui::Button::new("⟳").frame(false)).on_hover_text(tr("Reload")).clicked() { if let Some(b) = self.browser_active() { b.reload(); } }
+            if loading { ui.add(egui::Spinner::new().size(16.0)).on_hover_text(tr("Loading…")); }
+            let cur = self.browser_active().and_then(|b| b.current());
+            let marked = cur.as_deref().map_or(false, |u| self.browser_store.is_bookmarked(u));
+            let star = if marked { "★" } else { "☆" };
+            if ui.add(egui::Button::new(star).frame(false)).on_hover_text(if marked { tr("Remove bookmark") } else { tr("Bookmark this page") }).clicked() {
+                if let Some(u) = cur { if marked { self.browser_store.remove_bookmark(&u); } else { self.browser_store.add_bookmark(&u); } self.browser_store.save(&self.data_dir); }
+            }
             let go = ui.button(tr("Go")).clicked();
-            let r = ui.add(egui::TextEdit::singleline(&mut self.browser_url).id(egui::Id::new("browser-addr")).desired_width(ui.available_width() - 4.0).hint_text(tr("Search DuckDuckGo or type a web / .onion address")));
+            let r = ui.add(egui::TextEdit::singleline(&mut self.browser_url).id(egui::Id::new("browser-addr")).desired_width(ui.available_width() - 4.0).hint_text(tr("Search or type a web / .onion address")));
             if (go || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))) && !self.browser_url.trim().is_empty() {
                 let q = self.browser_url.trim().to_string();
-                let url = browser::normalize_browser_input(&q);
+                let url = browser::normalize_browser_input(&q, &self.browser_store.search);
                 if let Some(b) = self.browser_active() { b.load(&url); } else { self.browser_open_tab = Some(url); }
             }
         });
-        ui.horizontal(|ui| {
+
+        // Bookmarks bar + list/history/downloads toggles + search-engine menu + privacy toggles.
+        let mut load_url: Option<String> = None;
+        ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(tr("Bookmarks:")).small().color(theme::DIM));
-            if ui.button("🦆 DuckDuckGo").clicked() { if let Some(b) = self.browser_active() { b.load(browser::DUCKDUCKGO_URL); } }
-            if ui.button("🔦 Torch (onion)").on_hover_text(tr("An onion search engine, reachable only over Tor.")).clicked() { if let Some(b) = self.browser_active() { b.load(browser::TORCH_URL); } }
+            if self.browser_store.bookmarks.is_empty() { ui.label(egui::RichText::new(tr("(none yet — tap ☆)")).small().color(theme::DIM)); }
+            for bm in self.browser_store.bookmarks.clone() {
+                if ui.button(egui::RichText::new(&bm.title).small()).on_hover_text(&bm.url).clicked() { load_url = Some(bm.url.clone()); }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(self.browser_panel == BrowserPanel::Bookmarks, format!("🔖 {}", tr("Bookmarks"))).clicked() { self.browser_panel = if self.browser_panel == BrowserPanel::Bookmarks { BrowserPanel::None } else { BrowserPanel::Bookmarks }; }
+            if ui.selectable_label(self.browser_panel == BrowserPanel::History, format!("🕘 {}", tr("History"))).clicked() { self.browser_panel = if self.browser_panel == BrowserPanel::History { BrowserPanel::None } else { BrowserPanel::History }; }
+            if ui.selectable_label(self.browser_panel == BrowserPanel::Downloads, format!("⬇ {}", tr("Downloads"))).clicked() { self.browser_panel = if self.browser_panel == BrowserPanel::Downloads { BrowserPanel::None } else { BrowserPanel::Downloads }; }
+            ui.separator();
+            // Search engine picker.
+            let cur_engine = browser::SEARCH_ENGINES.iter().find(|e| e.2 == self.browser_store.search).map(|e| e.0).unwrap_or("Custom");
+            ui.menu_button(format!("🔍 {}", cur_engine), |ui| {
+                for (name, home, search) in browser::SEARCH_ENGINES {
+                    if ui.selectable_label(self.browser_store.search == *search, *name).clicked() {
+                        self.browser_store.search = (*search).into();
+                        self.browser_store.home = (*home).into();
+                        self.browser_store.save(&self.data_dir);
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+                ui.label(egui::RichText::new(tr("Custom (use %s for the query):")).small().color(theme::DIM));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.browser_store.search).desired_width(240.0).hint_text("https://example.com/search?q=%s"));
+                if r.lost_focus() { self.browser_store.save(&self.data_dir); }
+            });
             ui.separator();
             if ui.checkbox(&mut self.browser_cookies, tr("Cookies")).changed() { for b in &self.browser_tabs { b.set_cookies(self.browser_cookies); } }
             if ui.checkbox(&mut self.browser_js, tr("JavaScript")).changed() { for b in &self.browser_tabs { b.set_js(self.browser_js); } }
@@ -1211,17 +1278,73 @@ impl App {
                 ui.label(egui::RichText::new(format!("🧅 {}", tr("Everything here goes through Tor"))).small().color(theme::GREEN));
             });
         });
+        if let Some(u) = load_url { if let Some(b) = self.browser_active() { b.load(&u); } else { self.browser_open_tab = Some(u); } }
+
         ui.label(egui::RichText::new(tr("Right-click an image to save it to your Downloads, then set it as your profile picture.")).small().color(theme::DIM));
         ui.add_space(4.0);
-        // The rest of the panel is where the native web view sits. Reserve it and remember the rect.
+
+        // The rest of the panel is either an open list (bookmarks / history / downloads) or the area
+        // the native web view sits over.
         let rect = ui.available_rect_before_wrap();
-        ui.allocate_rect(rect, egui::Sense::hover());
         self.browser_rect = Some(rect);
-        if !have_proxy {
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, tr("Connecting to Tor… the browser opens once Tor is ready."), egui::FontId::proportional(15.0), theme::DIM);
-        } else if self.browser_tabs.is_empty() {
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, tr("Starting the browser…"), egui::FontId::proportional(15.0), theme::DIM);
+        if self.browser_panel != BrowserPanel::None {
+            self.browser_list(ui); // the web view is parked while a list is open (see place_browser)
+        } else {
+            ui.allocate_rect(rect, egui::Sense::hover());
+            if !have_proxy {
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, tr("Connecting to Tor… the browser opens once Tor is ready."), egui::FontId::proportional(15.0), theme::DIM);
+            } else if self.browser_tabs.is_empty() {
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, tr("Starting the browser…"), egui::FontId::proportional(15.0), theme::DIM);
+            }
         }
+    }
+
+    /// The open bookmarks / history / downloads list (shown in place of the web view).
+    fn browser_list(&mut self, ui: &mut egui::Ui) {
+        let mut load_url: Option<String> = None;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            match self.browser_panel {
+                BrowserPanel::Bookmarks => {
+                    if self.browser_store.bookmarks.is_empty() { ui.label(egui::RichText::new(tr("No bookmarks yet. Tap ☆ in the address bar to save the page you're on.")).color(theme::DIM)); }
+                    let mut remove: Option<String> = None;
+                    for bm in self.browser_store.bookmarks.clone() {
+                        ui.horizontal(|ui| {
+                            if ui.add(egui::Button::new("✕").frame(false)).on_hover_text(tr("Remove")).clicked() { remove = Some(bm.url.clone()); }
+                            if ui.link(&bm.title).clicked() { load_url = Some(bm.url.clone()); }
+                            ui.label(egui::RichText::new(&bm.url).small().color(theme::DIM));
+                        });
+                    }
+                    if let Some(u) = remove { self.browser_store.remove_bookmark(&u); self.browser_store.save(&self.data_dir); }
+                }
+                BrowserPanel::History => {
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut self.browser_store.keep_history, tr("Remember history")).changed() { self.browser_store.save(&self.data_dir); }
+                        if ui.button(tr("Clear history")).clicked() { self.browser_store.history.clear(); self.browser_last_visit = None; self.browser_store.save(&self.data_dir); }
+                    });
+                    ui.separator();
+                    if self.browser_store.history.is_empty() { ui.label(egui::RichText::new(tr("Nothing here yet.")).color(theme::DIM)); }
+                    for v in self.browser_store.history.iter().rev().take(500).cloned().collect::<Vec<_>>() {
+                        if ui.link(egui::RichText::new(&v.url).small()).clicked() { load_url = Some(v.url.clone()); }
+                    }
+                }
+                BrowserPanel::Downloads => {
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut self.browser_store.keep_downloads, tr("Remember downloads")).changed() { self.browser_store.save(&self.data_dir); }
+                        if ui.button(tr("Clear list")).clicked() { self.browser_store.downloads.clear(); self.browser_store.save(&self.data_dir); }
+                    });
+                    ui.separator();
+                    if self.browser_store.downloads.is_empty() { ui.label(egui::RichText::new(tr("No downloads yet. Right-click an image and Save it.")).color(theme::DIM)); }
+                    for d in self.browser_store.downloads.iter().rev().take(500).cloned().collect::<Vec<_>>() {
+                        ui.horizontal(|ui| {
+                            ui.label(&d.name);
+                            ui.label(egui::RichText::new(&d.path).small().color(theme::DIM));
+                        });
+                    }
+                }
+                BrowserPanel::None => {}
+            }
+        });
+        if let Some(u) = load_url { self.browser_panel = BrowserPanel::None; if let Some(b) = self.browser_active() { b.load(&u); } else { self.browser_open_tab = Some(u); } }
     }
 
     /// Build / move the media-browser web views to match the tabs. The active tab sits over the
@@ -1232,9 +1355,15 @@ impl App {
         let port = *self.browser_proxy.lock().unwrap();
         // Open the first tab the first time the browser is shown and Tor's proxy is ready.
         if on_tab && self.browser_tabs.is_empty() && self.browser_open_tab.is_none() && port.is_some() {
-            let start = if self.browser_url.trim().is_empty() { browser::HOME_URL.to_string() } else { browser::normalize_browser_input(self.browser_url.trim()) };
+            let start = if self.browser_url.trim().is_empty() { self.browser_store.home.clone() } else { browser::normalize_browser_input(self.browser_url.trim(), &self.browser_store.search) };
             self.browser_open_tab = Some(start);
         }
+        // Record the page I'm on (history) and log any files I downloaded.
+        let cur = self.browser_active().and_then(|b| b.current());
+        if let Some(u) = cur { if self.browser_last_visit.as_deref() != Some(u.as_str()) { self.browser_last_visit = Some(u.clone()); self.browser_store.record_visit(&u); self.browser_store.save(&self.data_dir); } }
+        let mut got: Vec<(String, String)> = vec![];
+        for b in &self.browser_tabs { got.extend(b.take_downloads()); }
+        if !got.is_empty() { for (n, p) in got { self.browser_store.record_download(n, p); } self.browser_store.save(&self.data_dir); }
         // New-tab requests: the + button / address bar (browser_open_tab) and links the active tab
         // asked to open in a new window.
         let mut to_open: Vec<String> = self.browser_open_tab.take().into_iter().collect();
@@ -1256,6 +1385,7 @@ impl App {
         }
         let overlay = self.modal != Modal::None || self.pop.is_some() || self.show_settings || self.fullscreen.is_some()
             || self.confirm_delete.is_some() || self.safety_for.is_some() || self.backup_confirm.is_some() || self.show_tor_log
+            || self.browser_panel != BrowserPanel::None // a list is open over the view's area
             || ctx.memory(|m| m.any_popup_open());
         let show = self.browser_rect.filter(|_| on_tab && !overlay);
         let active = self.browser_active;

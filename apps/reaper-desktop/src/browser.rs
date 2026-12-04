@@ -8,24 +8,23 @@
 //! Like the embedded player (`embed.rs`) it's a native child web view placed over an egui rect; it's
 //! desktop-only (phones use the system browser), so the phone build gets a stub.
 
-/// Start page and the two bookmarks.
-pub const HOME_URL: &str = "https://duckduckgo.com/";
+/// The two starter bookmarks / default engines.
 pub const DUCKDUCKGO_URL: &str = "https://duckduckgo.com/";
 // Torch, one of the oldest onion search engines (v3 address). Only reachable over Tor.
 pub const TORCH_URL: &str = "http://torchdeedp3i2jigzjdmfpn5ttjhthh5wbmda2rr3jvqjg5p77c54dqd.onion/";
 
 /// Turn what the user typed in the address bar into a URL: keep a full URL as-is, treat a bare host
-/// as a site (`.onion` over http, everything else https), and send anything else to a DuckDuckGo
-/// search. Keeps the browser usable as both an address bar and a search box.
-pub fn normalize_browser_input(q: &str) -> String {
+/// as a site (`.onion` over http, everything else https), and send anything else to a search on the
+/// user's chosen engine (`search` = a template with `%s`). Keeps the bar usable as address and search.
+pub fn normalize_browser_input(q: &str, search: &str) -> String {
     let q = q.trim();
     if q.starts_with("http://") || q.starts_with("https://") { return q.to_string(); }
     let host = q.split('/').next().unwrap_or(q);
     let looks_host = !q.contains(' ') && host.contains('.');
     if host.ends_with(".onion") { return format!("http://{q}"); }
     if looks_host { return format!("https://{q}"); }
-    let enc: String = q.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
-    format!("https://duckduckgo.com/?q={enc}")
+    let tmpl = if search.contains("%s") { search } else { SEARCH_ENGINES[0].2 };
+    tmpl.replace("%s", &enc(q))
 }
 
 /// A short label for a tab: the host of its current URL (`duckduckgo.com`, a shortened `.onion`),
@@ -51,6 +50,99 @@ pub fn downloads_dir(data_dir: &std::path::Path) -> std::path::PathBuf {
     dir
 }
 
+fn yes() -> bool { true }
+fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
+
+/// A saved bookmark (title + address).
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+pub struct Bookmark { pub title: String, pub url: String }
+/// A page the user visited (address + when), for the back-through-time history list.
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+pub struct Visit { pub url: String, pub at: u64 }
+/// A file the user downloaded (name + where it landed + when).
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+pub struct Download { pub name: String, pub path: String, pub at: u64 }
+
+const HISTORY_MAX: usize = 1000;
+const DOWNLOADS_MAX: usize = 500;
+
+/// Built-in search engines: (name, start page, search template with `%s` for the query). The user
+/// can pick one of these or enter their own template (any URL with a `%s` where the query goes).
+pub const SEARCH_ENGINES: &[(&str, &str, &str)] = &[
+    ("DuckDuckGo", "https://duckduckgo.com/", "https://duckduckgo.com/?q=%s"),
+    ("Startpage", "https://www.startpage.com/", "https://www.startpage.com/sp/search?query=%s"),
+    ("Brave Search", "https://search.brave.com/", "https://search.brave.com/search?q=%s"),
+    ("SearXNG (searx.be)", "https://searx.be/", "https://searx.be/search?q=%s"),
+    ("Torch (onion)", TORCH_URL, "http://torchdeedp3i2jigzjdmfpn5ttjhthh5wbmda2rr3jvqjg5p77c54dqd.onion/search?query=%s"),
+];
+fn ddg_search() -> String { SEARCH_ENGINES[0].2.into() }
+fn ddg_home() -> String { SEARCH_ENGINES[0].1.into() }
+
+/// Percent-encode a search query for a URL.
+fn enc(q: &str) -> String {
+    q.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// The browser's own saved data: bookmarks, history and downloads, plus the two "remember this"
+/// toggles. Plain JSON next to the UI prefs (no more sensitive than the web-view cache already there).
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+pub struct BrowserStore {
+    #[serde(default)] pub bookmarks: Vec<Bookmark>,
+    #[serde(default)] pub history: Vec<Visit>,
+    #[serde(default)] pub downloads: Vec<Download>,
+    /// Record pages I visit. On by default; off = don't log, and the list stays empty.
+    #[serde(default = "yes")] pub keep_history: bool,
+    /// Record files I download. On by default.
+    #[serde(default = "yes")] pub keep_downloads: bool,
+    /// The chosen search engine's query template (a URL with `%s` for the query).
+    #[serde(default = "ddg_search")] pub search: String,
+    /// The chosen search engine's start page (used for Home / new tabs).
+    #[serde(default = "ddg_home")] pub home: String,
+}
+
+impl Default for BrowserStore {
+    fn default() -> Self {
+        BrowserStore {
+            bookmarks: vec![
+                Bookmark { title: "DuckDuckGo".into(), url: DUCKDUCKGO_URL.into() },
+                Bookmark { title: "Torch (onion)".into(), url: TORCH_URL.into() },
+            ],
+            history: vec![], downloads: vec![], keep_history: true, keep_downloads: true,
+            search: ddg_search(), home: ddg_home(),
+        }
+    }
+}
+
+impl BrowserStore {
+    pub fn load(dir: &std::path::Path) -> BrowserStore { std::fs::read(dir.join("browser.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() }
+    pub fn save(&self, dir: &std::path::Path) {
+        let _ = std::fs::create_dir_all(dir);
+        if let Ok(b) = serde_json::to_vec_pretty(self) { let _ = std::fs::write(dir.join("browser.json"), b); }
+    }
+    pub fn is_bookmarked(&self, url: &str) -> bool { self.bookmarks.iter().any(|b| b.url == url) }
+    /// Add the current page as a bookmark (ignored if already saved). Title = the page's host.
+    pub fn add_bookmark(&mut self, url: &str) {
+        if url.trim().is_empty() || self.is_bookmarked(url) { return; }
+        self.bookmarks.push(Bookmark { title: tab_label(Some(url)), url: url.to_string() });
+    }
+    pub fn remove_bookmark(&mut self, url: &str) { self.bookmarks.retain(|b| b.url != url); }
+    /// Remember a visit (no-op when history is off, or the same page as last time, e.g. a repaint).
+    pub fn record_visit(&mut self, url: &str) {
+        if !self.keep_history || url.trim().is_empty() || url == "about:blank" { return; }
+        if self.history.last().map(|v| v.url.as_str()) == Some(url) { return; }
+        self.history.push(Visit { url: url.to_string(), at: now() });
+        let n = self.history.len();
+        if n > HISTORY_MAX { self.history.drain(0..n - HISTORY_MAX); }
+    }
+    /// Remember a download (no-op when download history is off).
+    pub fn record_download(&mut self, name: String, path: String) {
+        if !self.keep_downloads { return; }
+        self.downloads.push(Download { name, path, at: now() });
+        let n = self.downloads.len();
+        if n > DOWNLOADS_MAX { self.downloads.drain(0..n - DOWNLOADS_MAX); }
+    }
+}
+
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub use self::phone::*;
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -66,6 +158,8 @@ mod phone {
         pub fn set_cookies(&self, _on: bool) {} pub fn set_js(&self, _on: bool) {}
         pub fn current(&self) -> Option<String> { None }
         pub fn take_new_tabs(&self) -> Vec<String> { Vec::new() }
+        pub fn is_loading(&self) -> bool { false }
+        pub fn take_downloads(&self) -> Vec<(String, String)> { Vec::new() }
         pub fn place(&mut self, _rect: egui::Rect, _ppp: f32) {}
         pub fn park(&mut self) {}
     }
@@ -86,6 +180,10 @@ mod desktop {
         current: Arc<Mutex<Option<String>>>,
         /// Links that asked to open in a new window/tab; the app drains these and opens real tabs.
         new_tabs: Arc<Mutex<Vec<String>>>,
+        /// Files this view downloaded (name, saved path); the app drains these into the history list.
+        got_downloads: Arc<Mutex<Vec<(String, String)>>>,
+        /// True while a page is loading (drives the loading animation); cleared when the page finishes.
+        loading: Arc<Mutex<bool>>,
         /// Visible (on-screen or parked off-screen) vs. hidden.
         shown: bool,
     }
@@ -102,17 +200,26 @@ mod desktop {
         ) -> Result<MediaBrowser, String> {
             let current: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(Some(start_url.to_string())));
             let new_tabs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let got_downloads: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+            let loading: Arc<Mutex<bool>> = Arc::new(Mutex::new(true));
             let dl = downloads_dir(data_dir);
 
             // Cookies persist (when enabled) so a sign-in sticks; its own dir, away from the app's.
             let mut web_ctx = Box::new(wry::WebContext::new(Some(data_dir.join("media-browser"))));
-            let (cur_nav, ctx_nav) = (current.clone(), ctx.clone());
+            let (cur_nav, ctx_nav, load_nav) = (current.clone(), ctx.clone(), loading.clone());
             let (tabs_new, ctx_new) = (new_tabs.clone(), ctx.clone());
+            let (got_dl, ctx_dl) = (got_downloads.clone(), ctx.clone());
+            let (load_ipc, ctx_ipc) = (loading.clone(), ctx.clone());
 
             let mut builder = wry::WebViewBuilder::new_with_web_context(&mut web_ctx)
                 .with_url(start_url)
                 .with_bounds(wry::Rect { position: wry::dpi::LogicalPosition::new(0, 0).into(), size: wry::dpi::LogicalSize::new(1, 1).into() })
                 .with_visible(false)
+                // Tell the app when the page has finished loading, so the loading animation can stop.
+                .with_initialization_script("window.addEventListener('load',function(){try{window.ipc.postMessage('loaded')}catch(e){}});")
+                .with_ipc_handler(move |req| {
+                    if req.body() == "loaded" { *load_ipc.lock().unwrap() = false; ctx_ipc.request_repaint(); }
+                })
                 .with_download_started_handler(move |_url, path| {
                     // Save straight into Downloads (no dialog — kiosk-friendly), with a unique name so a
                     // second "Save image" never clobbers the first. This is how right-click > Save Image
@@ -123,11 +230,16 @@ mod desktop {
                     let mut dest = dl.join(&raw);
                     let mut n = 1;
                     while dest.exists() { dest = dl.join(format!("{stem} ({n}){ext}")); n += 1; }
+                    let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| raw.clone());
+                    let full = dest.to_string_lossy().into_owned();
                     *path = dest;
+                    got_dl.lock().unwrap().push((name, full));
+                    ctx_dl.request_repaint();
                     true
                 })
                 .with_navigation_handler(move |url| {
                     *cur_nav.lock().unwrap() = Some(url);
+                    *load_nav.lock().unwrap() = true; // a new page started: show the loading animation
                     ctx_nav.request_repaint();
                     true
                 })
@@ -144,7 +256,7 @@ mod desktop {
                 }));
             }
             let view = builder.build_as_child(window).map_err(|e| format!("couldn't open the browser: {e}"))?;
-            let b = MediaBrowser { view, _ctx: web_ctx, current, new_tabs, shown: false };
+            let b = MediaBrowser { view, _ctx: web_ctx, current, new_tabs, got_downloads, loading, shown: false };
             b.set_cookies(cookies);
             b.set_js(js);
             Ok(b)
@@ -152,8 +264,13 @@ mod desktop {
 
         pub fn load(&self, url: &str) {
             *self.current.lock().unwrap() = Some(url.to_string());
+            *self.loading.lock().unwrap() = true;
             let _ = self.view.load_url(url);
         }
+        /// Whether a page is loading right now (drives the loading animation).
+        pub fn is_loading(&self) -> bool { *self.loading.lock().unwrap() }
+        /// Drain files this view downloaded (name, saved path), so the app can log them.
+        pub fn take_downloads(&self) -> Vec<(String, String)> { std::mem::take(&mut *self.got_downloads.lock().unwrap()) }
         pub fn back(&self) { let _ = self.view.evaluate_script("history.back()"); }
         pub fn forward(&self) { let _ = self.view.evaluate_script("history.forward()"); }
         pub fn reload(&self) { let _ = self.view.evaluate_script("location.reload()"); }

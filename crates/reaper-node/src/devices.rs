@@ -47,6 +47,12 @@ pub const MAX_DEVICES: usize = 8;
 /// derived from my identity secret, which I hand my friends so they can open it.
 pub(crate) const PROFILE_CLOUD_FILE: &str = "beac0ff1ce00";
 
+/// A second everyone-readable object in my cloud, holding my SIGNED member profile bundle (my
+/// `MemberCard` + default `MemberPic`). Server members who aren't my friends read it from here so
+/// they can get my latest pfp/banner/bio while I'm offline; the parts are signed, so they flow
+/// through the ordinary member-card/pic paths. Sealed with the same public-profile key.
+pub(crate) const MEMBER_CLOUD_FILE: &str = "beefca5dca5d";
+
 /// My whole identity profile in one versioned object: name/bio/avatar/banner, pronouns and card
 /// styling, with a monotonic `at`. Lets a stale device adopt a newer profile while an older copy can
 /// never clobber a newer one — both over Tor (`SibMsg::ProfileAt`) and through the cloud.
@@ -404,10 +410,77 @@ impl Inner {
     /// Publish my profile and tell every friend where to read it from my cloud (so they always fetch my
     /// latest, never a copy they cached). Mirrors how I advertise my shared outbox.
     pub(crate) async fn advertise_profile_cloud(self: &Arc<Self>) {
+        self.publish_member_cloud().await; // keep the signed member bundle in step with my profile
         let Some(ep) = self.publish_profile_cloud().await else { return };
         let key = self.pub_profile_key();
         let ids = { let st = self.st(); self.profile_targets_pub(&st) };
         for id in ids { let _ = self.send_durable(id, Payload::ProfileCloud { ep: ep.clone(), key }, None); }
+    }
+    /// Publish my SIGNED member profile bundle (card + default pic) to `MEMBER_CLOUD_FILE` and remember
+    /// its share endpoint in `my_member_ep`, so my member card can advertise where members fetch it.
+    pub(crate) async fn publish_member_cloud(self: &Arc<Self>) {
+        if !self.st().settings.mailbox_enabled { return; } // master cloud switch off: nothing goes up
+        let Some(store) = self.store.read().unwrap().clone() else { return };
+        let bundle = reaper_core::server::MemberProfileBundle { card: self.my_member_card_base(None), pic: self.my_default_member_pic() };
+        if bundle.card.is_none() && bundle.pic.is_none() { return; }
+        let Some(plain) = postcard::to_allocvec(&bundle).ok() else { return };
+        let Some(sealed) = crate::backup::seal_container(&self.pub_profile_key(), &[plain]) else { return };
+        if let Err(e) = store.put(MEMBER_CLOUD_FILE, &sealed).await { tracing::warn!("couldn't publish my member profile: {e}"); return; }
+        match store.share(MEMBER_CLOUD_FILE).await {
+            Ok(ep) => { let mut st = self.st(); st.ext7.set("my_member_ep", &ep); drop(st); self.save(); }
+            Err(e) => tracing::warn!("couldn't share my member profile: {e}"),
+        }
+    }
+    /// A member's signed card told me where their cloud profile lives. Remember the locator (or forget
+    /// it if they advertised none); the 60s sweep fetches it — the case that matters is catching up
+    /// while the member is offline, since an online member's card/pic already arrived P2P. Skipped for
+    /// my friends — their profile comes through the friend cloud path instead.
+    pub(crate) fn note_member_profile_cloud(&self, id: PublicId, cloud: Option<(reaper_core::mailbox::Endpoint, [u8; 32])>) {
+        if id == self.identity.public() { return; }
+        {
+            let mut st = self.st();
+            if st.contacts.get(&id).map_or(false, |c| c.accepted()) { return; } // a friend: handled elsewhere
+            let mut m: HashMap<PublicId, (reaper_core::mailbox::Endpoint, [u8; 32])> = st.ext7.get("mprof_ep").unwrap_or_default();
+            match &cloud {
+                Some((ep, key)) => { if m.get(&id).map(|(e, k)| (e, k)) == Some((ep, key)) { return; } m.insert(id, (ep.clone(), *key)); }
+                None => { if m.remove(&id).is_none() { return; } }
+            }
+            st.ext7.set("mprof_ep", &m);
+            let mut dg: HashMap<PublicId, [u8; 32]> = st.ext7.get("mprof_dig").unwrap_or_default();
+            dg.remove(&id); st.ext7.set("mprof_dig", &dg);
+        }
+        self.save();
+    }
+    /// Read server members' signed profile bundles straight from THEIR clouds and run the card + pic
+    /// through the ordinary member paths (verify + newer-wins), so a member who isn't my friend still
+    /// updates their pfp/banner/bio while they're offline. `only` = just these members; None = all.
+    pub(crate) async fn fetch_member_profiles(self: &Arc<Self>, only: Option<Vec<PublicId>>) {
+        let Some(reader) = self.cfg.backup_reader.clone() else { return };
+        let targets: Vec<(PublicId, reaper_core::mailbox::Endpoint, [u8; 32])> = {
+            let st = self.st();
+            if !st.settings.mailbox_enabled { return; }
+            let m: HashMap<PublicId, (reaper_core::mailbox::Endpoint, [u8; 32])> = st.ext7.get("mprof_ep").unwrap_or_default();
+            m.into_iter()
+                .filter(|(id, _)| !st.contacts.get(id).map_or(false, |c| c.accepted()) && only.as_ref().map_or(true, |o| o.contains(id)))
+                .map(|(id, (ep, key))| (id, ep, key)).collect()
+        };
+        for (id, ep, key) in targets {
+            let data = match reader.fetch(&ep, crate::backup::MAX_BACKUP_FILE).await {
+                Ok(Some(d)) => d,
+                Ok(None) => continue,
+                Err(e) => { tracing::warn!("couldn't read a member's profile from their cloud: {e}"); continue }
+            };
+            let digest = *blake3::hash(&data).as_bytes();
+            if { let st = self.st(); st.ext7.get::<HashMap<PublicId, [u8; 32]>>("mprof_dig").unwrap_or_default().get(&id) == Some(&digest) } { continue; }
+            let Some(plain) = crate::backup::open_container(&key, &data).and_then(|v| v.into_iter().next()) else { continue };
+            let Ok(bundle) = postcard::from_bytes::<reaper_core::server::MemberProfileBundle>(&plain) else { continue };
+            let mut changed = false;
+            if let Some(c) = bundle.card { if c.member == id { changed |= self.take_member_card(c); } }
+            if let Some(p) = bundle.pic { if p.member == id { changed |= self.take_member_pic(p); } }
+            { let mut st = self.st(); let mut dg: HashMap<PublicId, [u8; 32]> = st.ext7.get("mprof_dig").unwrap_or_default(); dg.insert(id, digest); st.ext7.set("mprof_dig", &dg); }
+            self.save();
+            if changed { self.emit(Event::ContactUpdated(id)); }
+        }
     }
     /// One of my own devices catching up: read my profile from my cloud and adopt it if it's newer.
     /// This is the same file my friends read — no separate owner-only copy.

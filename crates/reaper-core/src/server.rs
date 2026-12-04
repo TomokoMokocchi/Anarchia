@@ -174,12 +174,26 @@ pub const PEEK_MSGS: usize = 30;
 /// A member's profile card for people who aren't their friends: name font and colour, status
 /// text, banner (empty = none). Signed by them; newest `at` wins.
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
-pub struct MemberCard { pub member: PublicId, pub at: u64, pub card: crate::protocol::CardInfo, pub bio: String, pub pronouns: String, pub banner: Vec<u8>, pub sig: Vec<u8> }
-fn card_bytes(member: &PublicId, at: u64, card: &crate::protocol::CardInfo, bio: &str, pronouns: &str, banner: &[u8]) -> Vec<u8> { postcard::to_allocvec(&(b"anarchia-member-card", member, at, card, bio, pronouns, blake3::hash(banner).as_bytes())).unwrap() }
-impl MemberCard {
-    pub fn new(me: &Identity, at: u64, card: crate::protocol::CardInfo, bio: String, pronouns: String, banner: Vec<u8>) -> MemberCard { let sig = me.sign(&card_bytes(&me.public(), at, &card, &bio, &pronouns, &banner)); MemberCard { member: me.public(), at, card, bio, pronouns, banner, sig } }
-    pub fn verify(&self) -> bool { self.banner.len() <= crate::protocol::MAX_CARD_IMAGE && self.card.status_text.len() <= 512 && self.bio.len() <= 4096 && self.pronouns.len() <= 160 && self.member.verify(&card_bytes(&self.member, self.at, &self.card, &self.bio, &self.pronouns, &self.banner), &self.sig).is_ok() }
+pub struct MemberCard {
+    pub member: PublicId, pub at: u64, pub card: crate::protocol::CardInfo, pub bio: String, pub pronouns: String, pub banner: Vec<u8>,
+    /// Where this member's full profile bundle lives in their own cloud (share endpoint + the key
+    /// that opens it), so other members can fetch their latest pfp/banner/bio while they're offline.
+    /// Signed, so it can't be forged; `None` = they have no cloud (P2P only).
+    #[serde(default)]
+    pub cloud: Option<(crate::mailbox::Endpoint, [u8; 32])>,
+    pub sig: Vec<u8>,
 }
+fn card_bytes(member: &PublicId, at: u64, card: &crate::protocol::CardInfo, bio: &str, pronouns: &str, banner: &[u8], cloud: &Option<(crate::mailbox::Endpoint, [u8; 32])>) -> Vec<u8> { postcard::to_allocvec(&(b"anarchia-member-card", member, at, card, bio, pronouns, blake3::hash(banner).as_bytes(), cloud)).unwrap() }
+impl MemberCard {
+    pub fn new(me: &Identity, at: u64, card: crate::protocol::CardInfo, bio: String, pronouns: String, banner: Vec<u8>, cloud: Option<(crate::mailbox::Endpoint, [u8; 32])>) -> MemberCard { let sig = me.sign(&card_bytes(&me.public(), at, &card, &bio, &pronouns, &banner, &cloud)); MemberCard { member: me.public(), at, card, bio, pronouns, banner, cloud, sig } }
+    pub fn verify(&self) -> bool { self.banner.len() <= crate::protocol::MAX_CARD_IMAGE && self.card.status_text.len() <= 512 && self.bio.len() <= 4096 && self.pronouns.len() <= 160 && self.member.verify(&card_bytes(&self.member, self.at, &self.card, &self.bio, &self.pronouns, &self.banner, &self.cloud), &self.sig).is_ok() }
+}
+
+/// A member's self-published profile bundle, sealed in their cloud with their public-profile key.
+/// Both parts are individually signed by the member, so a fetcher runs them through the ordinary
+/// `take_member_card` / `take_member_pic` paths (verify + newer-wins) exactly as if they arrived P2P.
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+pub struct MemberProfileBundle { pub card: Option<MemberCard>, pub pic: Option<MemberPic> }
 
 /// A member's profile picture, signed by them, so it can travel through anyone (P2P, the host's
 /// bulletin, member files) without being forged. Empty `pic` = they removed it.

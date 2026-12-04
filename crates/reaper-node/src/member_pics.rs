@@ -46,6 +46,10 @@ impl Node {
     }
     /// A server member's About Me (people who aren't friends).
     pub fn member_bio(&self, id: PublicId) -> Option<String> { self.inner.read_card_pub(&id).map(|c| c.bio).filter(|b| !b.trim().is_empty()) }
+    /// Fetch server members' profiles from their own clouds right now (the UI can call this when a
+    /// member list / profile opens), so an offline member's pfp/banner/bio still show up to date. The
+    /// background sweep does the same every minute.
+    pub async fn refresh_member_profiles(&self) { self.inner.clone().fetch_member_profiles(None).await; }
     /// Image key of a server member's banner (people who aren't friends).
     pub fn member_banner_key(&self, id: PublicId) -> Option<u64> { self.inner.member_card_entry(&id).and_then(|e| e.2) }
     /// Image key of a server member's picture (None = none known), for people who aren't friends.
@@ -145,9 +149,10 @@ impl Inner {
     }
     pub(crate) fn read_card_pub(&self, id: &PublicId) -> Option<MemberCard> { self.read_card(id) }
     pub(crate) fn member_banner(&self, id: &PublicId) -> Option<Vec<u8>> { self.read_card(id).map(|c| c.banner).filter(|b| !b.is_empty()) }
-    /// A card arrived: keep it if it's newer.
+    /// A card arrived: keep it if it's newer, and remember where its owner's cloud profile lives.
     pub(crate) fn take_member_card(&self, c: MemberCard) -> bool {
         if c.member == self.identity.public() || !c.verify() { return false; }
+        self.note_member_profile_cloud(c.member, c.cloud.clone());
         if self.read_card(&c.member).map_or(false, |x| x.at >= c.at) { return false; }
         let path = self.card_path(&c.member);
         if let Some(d) = path.parent() { let _ = std::fs::create_dir_all(d); }
@@ -156,14 +161,28 @@ impl Inner {
         self.pics.cards.lock().unwrap().insert(c.member, e);
         true
     }
-    /// My card, signed (None if I never set anything).
-    pub(crate) fn my_member_card(&self) -> Option<MemberCard> {
+    /// My default picture (my usual one, server=None), signed — the one that goes in my cloud bundle.
+    pub(crate) fn my_default_member_pic(&self) -> Option<MemberPic> {
+        let st = self.st();
+        let at = st.ext6.my_pic_at;
+        if at == 0 && st.profile.avatar.is_none() { return None; }
+        Some(MemberPic::new(&self.identity, None, at.max(1), st.profile.avatar.clone().unwrap_or_default()))
+    }
+    /// My card without a cloud locator (used inside the cloud bundle, and as the base for the P2P
+    /// card). `None` if I never set anything.
+    pub(crate) fn my_member_card_base(&self, cloud: Option<(reaper_core::mailbox::Endpoint, [u8; 32])>) -> Option<MemberCard> {
         let st = self.st();
         let at: u64 = st.ext7.get("card_at").unwrap_or(0);
         let at = if at == 0 { st.ext.my_card.updated } else { at };
         if at == 0 && st.profile.banner.is_none() { return None; }
         let pronouns: String = st.ext7.get("pronouns").unwrap_or_default();
-        Some(MemberCard::new(&self.identity, at.max(1), st.ext.my_card.clone(), st.profile.bio.clone(), pronouns, st.profile.banner.clone().unwrap_or_default()))
+        Some(MemberCard::new(&self.identity, at.max(1), st.ext.my_card.clone(), st.profile.bio.clone(), pronouns, st.profile.banner.clone().unwrap_or_default(), cloud))
+    }
+    /// My card as sent to server members: carries my cloud profile locator (if I have one) so members
+    /// can fetch my latest profile from my cloud while I'm offline. `None` if I never set anything.
+    pub(crate) fn my_member_card(&self) -> Option<MemberCard> {
+        let cloud = self.st().ext7.get::<reaper_core::mailbox::Endpoint>("my_member_ep").map(|ep| (ep, self.pub_profile_key()));
+        self.my_member_card_base(cloud)
     }
     /// My card for `to` in server `id`, unless they already got this one from me this run.
     pub(crate) fn card_for(&self, id: ServerId, to: PublicId) -> Option<MemberCard> {

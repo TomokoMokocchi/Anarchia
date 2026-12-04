@@ -862,7 +862,7 @@ impl Node {
         let s = s.map(|s| self.inner.cloud_for_this_device(s));
         *self.inner.store.write().unwrap() = s;
         self.inner.gifs_pulled.store(false, std::sync::atomic::Ordering::SeqCst); // a (new) cloud: see what GIFs it has
-        if linked { let i = self.inner.clone(); tokio::spawn(async move { i.backup_everyone().await; i.advertise_profile_cloud().await; i.pull_profile_cloud().await; i.fetch_friend_profiles(None).await; }); }
+        if linked { let i = self.inner.clone(); tokio::spawn(async move { i.backup_everyone().await; i.advertise_profile_cloud().await; i.pull_profile_cloud().await; i.fetch_friend_profiles(None).await; i.fetch_member_profiles(None).await; }); }
     }
     pub fn has_backup_store(&self) -> bool { self.inner.store.read().unwrap().is_some() }
     pub fn cloud_link(&self) -> Option<CloudLink> { self.inner.st().cloud.clone() }
@@ -1938,7 +1938,7 @@ impl Inner {
             }
             if t.saturating_sub(last_hb) >= HEARTBEAT_SECS { last_hb = t; self.heartbeat().await; }
             self.voice_tick();
-            if t.saturating_sub(last_sweep) >= 60 { last_sweep = t; self.sweep_files(); self.sweep_messages(); self.clone().sweep_ephemeral(); let i = self.clone(); tokio::spawn(async move { i.backup_everyone().await; i.pull_profile_cloud().await; i.fetch_friend_profiles(None).await; }); }
+            if t.saturating_sub(last_sweep) >= 60 { last_sweep = t; self.sweep_files(); self.sweep_messages(); self.clone().sweep_ephemeral(); let i = self.clone(); tokio::spawn(async move { i.backup_everyone().await; i.pull_profile_cloud().await; i.fetch_friend_profiles(None).await; i.fetch_member_profiles(None).await; }); }
             if t.saturating_sub(last_srv) >= if self.fast() { 1 } else { 20 } { last_srv = t; let i = self.clone(); tokio::spawn(async move { i.sync_all_servers(false).await; i.ensure_bulletins().await; i.poll_bulletins().await; }); }
             { let i = self.clone(); tokio::spawn(async move { i.community_tick().await; }); }
             if !self.repos_busy.swap(true, Ordering::SeqCst) { let i = self.clone(); tokio::spawn(async move { i.repos_tick(t).await; i.repos_busy.store(false, Ordering::SeqCst); }); }
