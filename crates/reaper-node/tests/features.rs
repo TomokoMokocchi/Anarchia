@@ -642,6 +642,46 @@ async fn announcements_fall_back_to_paced_p2p_when_the_cloud_is_down() {
     for (x, _) in &nodes { x.shutdown(); }
 }
 
+/// A community host's image stored in the server cloud (the 5-slot choice) must be downloadable by
+/// members even while the host is OFFLINE. Regression: the cloud upload used a non-hex file name
+/// ("att-<id>"), which the cloud rejects (hex-only), so the upload silently fell back to P2P and
+/// `a.cloud` was never set - members could only get it while the host was online.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_cloud_image_downloads_while_host_offline() {
+    use reaper_core::server::is_thread_channel;
+    let net = MemNet::new();
+    let cloud = MemCloud::new();
+    let hdir = tempfile::tempdir().unwrap();
+    let mdir = tempfile::tempdir().unwrap();
+    let (host, _he) = start_cloud(&net, &cloud, hdir.path(), "Host", "host.onion");
+    let (mem, _me) = start_cloud(&net, &cloud, mdir.path(), "Mem", "mem.onion");
+    host.transport_ready(); mem.transport_ready();
+    host.set_backup_store(Some(cloud.store("Host")));
+    let host_id = host.my_id();
+    let sid = host.create_community("Pics", None).unwrap();
+    wait_until("bulletin published", || host.server_has_bulletin(sid)).await;
+    mem.import_server_string(&host.export_server_string(sid, None, false).unwrap(), None).unwrap();
+    let ann = host.servers().into_iter().find(|x| x.id == sid).unwrap().channels.iter().find(|c| !is_thread_channel(&c.0.name)).unwrap().0.id;
+
+    // A >2 MB image: too big for the bulletin (BULLETIN_IMAGE_MAX), so the ONLY way a member can get
+    // it is the host's cloud. Posted with cloud = true (the host's "store in my cloud" choice).
+    let img_dir = tempfile::tempdir().unwrap();
+    let p = img_dir.path().join("big.png");
+    std::fs::write(&p, vec![7u8; 3 * 1024 * 1024]).unwrap();
+    host.post_server_file(sid, ann, &p, "", true).await.unwrap();
+
+    // The member learns about it (the message body rides the bulletin) and sees it IS cloud-backed.
+    let att_of = || mem.server_messages(sid, ann).iter().flat_map(|m| reaper_core::server::ServerAtt::split(&m.body).1).find(|a| a.name == "big.png");
+    wait_until("member sees the cloud attachment", || att_of().map_or(false, |a| a.cloud.is_some())).await;
+
+    // Host offline: the file can only come from the host's cloud now.
+    host.shutdown();
+    let a = att_of().unwrap();
+    mem.download_server_att(sid, host_id, a.clone());
+    wait_until("member downloaded the host's image from the cloud with the host offline", || mem.server_att_path(&a.id).is_some()).await;
+    mem.shutdown();
+}
+
 /// Per-server name and picture, message edits and replies in a small server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn server_profiles_edits_and_replies() {

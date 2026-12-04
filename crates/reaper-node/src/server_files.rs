@@ -131,7 +131,10 @@ impl Inner {
         let data = std::fs::read(path)?;
         if data.len() as u64 != a.size { return Err(NodeError::other("the file changed while posting")); }
         let sealed = a.seal_file(&data);
-        let name = format!("att-{}", a.id.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        // Cloud file names must be HEX ONLY (both MemStore and reaper-cloud reject anything else) - a
+        // non-hex name like "att-<id>" makes `put` fail, the upload is silently kept P2P, and members
+        // can't fetch the image while the host is offline. The attachment id is already 32 hex chars.
+        let name = a.id.iter().map(|b| format!("{b:02x}")).collect::<String>();
         store.put_text_in(&crate::boards::folder_of(&id), &name, &sealed).await?;
         Ok(Some(store.share(&name).await?))
     }
