@@ -10,7 +10,15 @@ use tokio::sync::mpsc::UnboundedReceiver;
 struct Peer { node: Node, _ev: UnboundedReceiver<Event> }
 
 /// Files in the cloud apart from friend inboxes (those tests look at outbox files).
-fn outbox_files(cloud: &MemCloud) -> Vec<Vec<u8>> { cloud.all_bytes().into_iter().filter(|b| b.as_slice() != b"anarchia friend inbox").collect() }
+/// The backup outbox files in the cloud (they start with the container marker; the cloud also
+/// holds other files now: the friend inbox, the public profile files, comment boards...).
+fn outbox_files(cloud: &MemCloud) -> Vec<Vec<u8>> {
+    // (Same container format, but not an outbox: each person's public profile file.)
+    // (Outbox names are 32 hex characters; the fixed-name public profile files are shorter.)
+    cloud.all_named().into_iter().filter(|(k, b)| b.starts_with(b"RPRBK1") && k.rsplit('/').next().map_or(false, |n| n.len() == 32)).map(|(_, b)| b).collect()
+}
+/// The GIF library's files in the cloud: big, and stored as base64 text.
+fn gif_files(cloud: &MemCloud) -> Vec<Vec<u8>> { cloud.all_bytes().into_iter().filter(|b| b.len() > 3000 && b.iter().all(|c| c.is_ascii_alphanumeric() || b"+/=".contains(c))).collect() }
 
 /// Each person has their own drive (`MemStore`); anyone with a link can read (`MemCloud` as reader).
 fn start(net: &Arc<MemNet>, cloud: &Arc<MemCloud>, dir: &Path, name: &str, onion: &str) -> Peer {
@@ -140,7 +148,8 @@ async fn only_text_goes_to_the_cloud_and_file_is_opaque() {
     wait_until("uploaded", || a.node.messages(bid).iter().any(|m| m.backed_up)).await;
     assert!(a.node.contacts()[0].queued >= 3, "receipt + profile + text all queued for Tor");
 
-    let files = outbox_files(&cloud);
+    // Alice's outbox (Bob keeps one of his own too).
+    let files: Vec<Vec<u8>> = cloud.files_of("Alice").into_iter().filter(|(n, b)| b.starts_with(b"RPRBK1") && n.len() == 32).map(|(_, b)| b).collect();
     assert_eq!(files.len(), 1);
     assert!(!files[0].windows(6).any(|w| w == b"secret"), "plaintext never in the file");
     assert_eq!(files[0].len() % (16 * 1024), 0, "padded to a size bucket");
@@ -463,7 +472,7 @@ async fn gif_library_lives_in_the_cloud() {
     wait_until("both GIFs are in the cloud", || a.node.gifs().iter().all(|g| g.in_cloud)).await;
     tokio::time::sleep(Duration::from_millis(500)).await; // and the index
     // In the cloud: base64 text, and nothing readable (no GIF in the clear).
-    let files: Vec<Vec<u8>> = cloud.all_bytes().into_iter().filter(|b| b.len() > 3000).collect();
+    let files: Vec<Vec<u8>> = gif_files(&cloud);
     assert!(files.len() >= 2, "both GIFs uploaded");
     for f in cloud.all_bytes() {
         assert!(!f.windows(6).any(|w| w == b"GIF89a"), "GIFs are never in the cloud in the clear");
@@ -484,10 +493,10 @@ async fn gif_library_lives_in_the_cloud() {
     assert_eq!(std::fs::read(back.path.unwrap()).unwrap(), gif(1), "byte for byte");
     assert_eq!(back.name, "party parrot");
     // Removing one takes it out of the cloud too.
-    let before = cloud.all_bytes().into_iter().filter(|b| b.len() > 3000).count();
+    let before = gif_files(&cloud).len();
     n2.remove_gif(&id1);
     assert_eq!(n2.gifs().len(), 1);
-    wait_until("gone from the cloud", || cloud.all_bytes().into_iter().filter(|b| b.len() > 3000).count() == before - 1).await;
+    wait_until("gone from the cloud", || gif_files(&cloud).len() == before - 1).await;
     n2.shutdown();
 }
 
@@ -500,7 +509,7 @@ async fn gif_cloud_limit() {
     let a = start(&net, &cloud, da.path(), "Gil", "gl1.onion");
     let gif = |n: u8| { let mut v = b"GIF89a".to_vec(); v.extend([n; 3000]); v };
     for n in 1..=3 { a.node.import_gif(&format!("g{n}"), &gif(n)).unwrap(); }
-    let big = || cloud.all_bytes().into_iter().filter(|b| b.len() > 3000).count();
+    let big = || gif_files(&cloud).len();
     wait_until("all three up", || big() >= 3).await;
     let mut s = a.node.cloud_sync();
     s.gifs_max = 1;

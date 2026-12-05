@@ -223,6 +223,10 @@ pub mod mem {
         pub fn store(self: &Arc<Self>, owner: &str) -> Arc<MemStore> { Arc::new(MemStore { cloud: self.clone(), owner: owner.into() }) }
         pub fn file_count(&self) -> usize { self.files.lock().unwrap().len() }
         pub fn all_bytes(&self) -> Vec<Vec<u8>> { self.files.lock().unwrap().values().cloned().collect() }
+        /// Every file: ("owner/name", bytes).
+        pub fn all_named(&self) -> Vec<(String, Vec<u8>)> { self.files.lock().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())).collect() }
+        /// One owner's files: (name, bytes).
+        pub fn files_of(&self, owner: &str) -> Vec<(String, Vec<u8>)> { let p = format!("{owner}/"); self.files.lock().unwrap().iter().filter_map(|(k, v)| k.strip_prefix(&p).map(|n| (n.to_string(), v.clone()))).collect() }
         /// How many comments a shared file (by its link) has right now.
         pub fn comments_on_file(&self, locator: &str) -> usize {
             let Some(path) = self.shared.lock().unwrap().get(locator).cloned() else { return 0 };
