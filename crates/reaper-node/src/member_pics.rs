@@ -181,7 +181,10 @@ impl Inner {
     /// My card as sent to server members: carries my cloud profile locator (if I have one) so members
     /// can fetch my latest profile from my cloud while I'm offline. `None` if I never set anything.
     pub(crate) fn my_member_card(&self) -> Option<MemberCard> {
-        let cloud = self.st().ext7.get::<reaper_core::mailbox::Endpoint>("my_member_ep").map(|ep| (ep, self.pub_profile_key()));
+        // (Two statements: a `self.st()` guard lives to the end of its statement, and the key needs
+        // the state lock too - in one line this deadlocked every bulletin publish and froze the app.)
+        let ep = self.st().ext7.get::<reaper_core::mailbox::Endpoint>("my_member_ep");
+        let cloud = ep.map(|ep| (ep, self.pub_profile_key()));
         self.my_member_card_base(cloud)
     }
     /// My card for `to` in server `id`, unless they already got this one from me this run.
