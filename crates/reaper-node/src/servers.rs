@@ -53,6 +53,11 @@ pub(crate) struct ServerRuntime {
     publishing: Mutex<HashMap<ServerId, bool>>,
     /// When each bulletin was last uploaded (republishes are spaced out).
     published_at: Mutex<HashMap<ServerId, std::time::Instant>>,
+    /// My attachments whose own cloud upload is under way: they stay out of the bulletin meanwhile
+    /// (otherwise the same image went up twice over Tor - inside the bulletin AND as its own file).
+    pub(crate) cloud_pending: Mutex<HashSet<[u8; 16]>>,
+    /// Bulletins whose next upload skips the 15 s spacing (a post's cloud locator just arrived).
+    pub(crate) publish_soon: Mutex<HashSet<ServerId>>,
     /// Last time I read each server's bulletin.
     pub(crate) polled: Mutex<HashMap<ServerId, u64>>,
 }
@@ -743,7 +748,8 @@ impl Inner {
             // Not more than one upload every 15 s per bulletin: a post, its cloud re-sign, a join and
             // the minute tick used to each re-upload the whole bulletin back to back. Whatever asks in
             // the meantime is merged into the next one (the `publishing` flag above).
-            let gap = if self.fast() { std::time::Duration::ZERO } else { std::time::Duration::from_secs(15) };
+            let soon = self.servers_rt.publish_soon.lock().unwrap().remove(&id);
+            let gap = if self.fast() || soon { std::time::Duration::ZERO } else { std::time::Duration::from_secs(15) };
             let wait = self.servers_rt.published_at.lock().unwrap().get(&id).map(|t| gap.saturating_sub(t.elapsed()));
             if let Some(w) = wait.filter(|w| !w.is_zero()) { tokio::time::sleep(w).await; }
             let r = self.publish_bulletin_once(id).await;

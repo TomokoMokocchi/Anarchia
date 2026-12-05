@@ -46,11 +46,13 @@ impl Node {
     pub async fn post_server_file(&self, id: ServerId, ch: ChannelId, path: &Path, caption: &str, cloud: bool) -> Result<bool, NodeError> {
         let a = self.build_server_att(id, path).await?;
         let body = if caption.trim().is_empty() { a.line() } else { format!("{}\n{}", caption.trim(), a.line()) };
-        let mid = self.post(id, ch, &body)?;
         // Post appears instantly over P2P; the cloud upload (many slow Tor round-trips) runs in the
         // background and attaches its locator to this message when done (see spawn_cloud_atts). Blocking
         // the post on it is what made "Post" look like it did nothing.
         let want = cloud && self.inner.cloud_att_allowed(id, ch, path);
+        // Marked before posting: the post republishes the bulletin, which must not carry this image too.
+        if want { self.inner.servers_rt.cloud_pending.lock().unwrap().insert(a.id); }
+        let mid = match self.post(id, ch, &body) { Ok(m) => m, Err(e) => { self.inner.servers_rt.cloud_pending.lock().unwrap().remove(&a.id); return Err(e); } };
         if want { self.inner.clone().spawn_cloud_atts(id, mid, vec![(a.id, path.to_path_buf())]); }
         Ok(want)
     }
@@ -71,7 +73,11 @@ impl Node {
         if !caption.trim().is_empty() { body.push_str(caption.trim()); }
         for l in lines { if !body.is_empty() { body.push('\n'); } body.push_str(&l); }
         if body.is_empty() { return Ok(false); }
-        let mid = self.post(id, ch, &body)?;
+        { let mut p = self.inner.servers_rt.cloud_pending.lock().unwrap(); for (aid, _) in &to_cloud { p.insert(*aid); } }
+        let mid = match self.post(id, ch, &body) {
+            Ok(m) => m,
+            Err(e) => { let mut p = self.inner.servers_rt.cloud_pending.lock().unwrap(); for (aid, _) in &to_cloud { p.remove(aid); } return Err(e); }
+        };
         let want = !to_cloud.is_empty();
         if want { self.inner.clone().spawn_cloud_atts(id, mid, to_cloud); }
         Ok(want)
@@ -216,6 +222,7 @@ impl Inner {
     pub(crate) fn spawn_cloud_atts(self: std::sync::Arc<Self>, id: ServerId, mid: [u8; 16], atts: Vec<([u8; 16], PathBuf)>) {
         tokio::spawn(async move {
             let mut eps: std::collections::HashMap<[u8; 16], reaper_core::mailbox::Endpoint> = std::collections::HashMap::new();
+            let ids: Vec<[u8; 16]> = atts.iter().map(|x| x.0).collect();
             for (aid, path) in atts {
                 let a = self.st().ext6.local_atts.get(&aid).map(|x| x.2.clone());
                 let Some(a) = a else { continue };
@@ -225,7 +232,11 @@ impl Inner {
                     Err(e) => tracing::warn!("cloud upload for server file {}: {e} (it stays P2P)", a.name),
                 }
             }
+            // Done (uploaded or failed): a failed one rides the bulletin again, like any P2P image.
+            let failed = ids.iter().any(|a| !eps.contains_key(a));
+            { let mut p = self.servers_rt.cloud_pending.lock().unwrap(); for a in &ids { p.remove(a); } }
             if !eps.is_empty() { self.attach_cloud_to_msg(id, mid, eps).await; }
+            else if failed { let _ = self.publish_bulletin(id).await; }
         });
     }
 
@@ -249,7 +260,9 @@ impl Inner {
         }
         self.save();
         self.emit(Event::Server(id));
-        // Re-publish my bulletin so offline/online members pick up the cloud locator from it.
+        // Re-publish my bulletin so offline/online members pick up the cloud locator from it - right
+        // away, not after the usual spacing (once per post, so it can't turn into a storm).
+        self.servers_rt.publish_soon.lock().unwrap().insert(id);
         let _ = self.publish_bulletin(id).await;
     }
     /// Host: the newest images posted in my community's normal channels, read from disk, for the bulletin.
@@ -259,6 +272,7 @@ impl Inner {
     pub(crate) fn bulletin_images(&self, id: ServerId) -> Vec<(reaper_core::server::BulletinImg, PathBuf)> {
         use reaper_core::server::{BulletinImg, BULLETIN_IMAGES, BULLETIN_IMAGE_MAX};
         let me = self.identity.public();
+        let pending = self.servers_rt.cloud_pending.lock().unwrap().clone();
         let st = self.st();
         let Some(s) = st.servers.iter().find(|s| s.file.id() == id && s.file.is_community() && s.file.meta.owner == me) else { return vec![] };
         let normal: Vec<ChannelId> = s.file.channels().iter().filter(|c| !reaper_core::server::is_thread_channel(&c.name) && !reaper_core::server::is_voice_channel(&c.name)).map(|c| c.id).collect();
@@ -266,7 +280,7 @@ impl Inner {
             .flat_map(|m| ServerAtt::split(&m.body).1)
             // An image that has its own cloud file is fetched from there (streamed): it doesn't ride
             // the bulletin, so republishing the bulletin doesn't upload the image again every time.
-            .filter(|a| a.mime.starts_with("image/") && a.size <= BULLETIN_IMAGE_MAX && a.cloud.is_none())
+            .filter(|a| a.mime.starts_with("image/") && a.size <= BULLETIN_IMAGE_MAX && a.cloud.is_none() && !pending.contains(&a.id))
             .filter_map(|a| st.ext6.local_atts.get(&a.id).and_then(|x| {
                 // Only if the file is still on disk at the indexed size (the publisher will re-check).
                 let p = x.1.clone();

@@ -342,10 +342,15 @@ impl CloudStore {
                     let url = format!("https://www.googleapis.com/upload/drive/v3/files/{id}?uploadType=media");
                     let r = self.call(|| HttpRequest::new("PATCH", url.clone()).header("Content-Type", mime).body(data.to_vec()), MAX_JSON).await?;
                     if r.ok() {
-                        if mime != "application/octet-stream" {
+                        // The file's type, once (remembered): every bulletin re-upload used to pay
+                        // one more Tor round trip for it.
+                        let key = format!("mime:{id}:{mime}");
+                        if mime != "application/octet-stream" && self.file_id(&key).is_none() {
                             let meta = format!("https://www.googleapis.com/drive/v3/files/{id}?fields=id");
                             let body = json!({ "mimeType": mime }).to_string();
-                            let _ = self.call(|| HttpRequest::new("PATCH", meta.clone()).header("Content-Type", "application/json").body(body.clone()), MAX_JSON).await;
+                            if let Ok(m) = self.call(|| HttpRequest::new("PATCH", meta.clone()).header("Content-Type", "application/json").body(body.clone()), MAX_JSON).await {
+                                if m.ok() { self.secret.lock().unwrap().files.insert(key, "1".into()); self.persist(); }
+                            }
                         }
                         return Ok(());
                     }
