@@ -169,6 +169,9 @@ pub struct CloudStore {
     on_update: OnUpdate,
     /// Google Drive: files already moved into the Anarchia folder this run.
     tidied: std::sync::atomic::AtomicBool,
+    /// Google Drive: one upload at a time per file name, so two tasks writing a NEW file at once
+    /// don't both find nothing and both create it (duplicates, then lookups pick either).
+    names: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl CloudStore {
@@ -177,7 +180,7 @@ impl CloudStore {
         let p = Provider::from_id(&link.provider)?;
         let secret: Secret = serde_json::from_slice(&link.secret).ok()?;
         let http = meter::Metered::wrap(http, meter::Kind::Account);
-        Some(Arc::new(CloudStore { p, keys, http, label: link.account_label.clone(), secret: Mutex::new(secret), on_update, tidied: Default::default() }))
+        Some(Arc::new(CloudStore { p, keys, http, label: link.account_label.clone(), secret: Mutex::new(secret), on_update, tidied: Default::default(), names: Default::default() }))
     }
     pub fn provider_kind(&self) -> Provider { self.p }
 
@@ -279,7 +282,9 @@ impl CloudStore {
         let enc: String = q.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
         let url = format!("https://www.googleapis.com/drive/v3/files?q={enc}&fields=files(id)&spaces=drive");
         let r = self.call(|| HttpRequest::new("GET", url.clone()), MAX_JSON).await.ok()?;
-        let found = if r.ok() { json_of(&r)["files"].as_array().and_then(|a| a.first()).and_then(|f| f["id"].as_str()).map(String::from) } else { None };
+        // The lookup failed (not "nothing found"): don't make another folder; try again next time.
+        if !r.ok() { return None; }
+        let found = json_of(&r)["files"].as_array().and_then(|a| a.first()).and_then(|f| f["id"].as_str()).map(String::from);
         let id = match found {
             Some(id) => id,
             None => {
@@ -326,6 +331,8 @@ impl CloudStore {
         match self.p {
             Provider::ICloud => self.ck_put(name, data).await,
             Provider::GoogleDrive => {
+                let lock = self.names.lock().unwrap().entry(name.to_string()).or_default().clone();
+                let _one = lock.lock().await;
                 self.gdrive_tidy().await;
                 // A file of its own folder (a server's): that subfolder of "Anarchia".
                 let parent = match folder { Some(f) => self.gdrive_subfolder(f).await, None => self.gdrive_folder().await };

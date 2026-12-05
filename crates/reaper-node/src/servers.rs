@@ -51,6 +51,8 @@ pub(crate) struct ServerRuntime {
     change_seq: Mutex<HashMap<ServerId, u64>>,
     /// Bulletins being uploaded (true = changed again meanwhile).
     publishing: Mutex<HashMap<ServerId, bool>>,
+    /// When each bulletin was last uploaded (republishes are spaced out).
+    published_at: Mutex<HashMap<ServerId, std::time::Instant>>,
     /// Last time I read each server's bulletin.
     pub(crate) polled: Mutex<HashMap<ServerId, u64>>,
 }
@@ -738,7 +740,14 @@ impl Inner {
             p.insert(id, false);
         }
         loop {
+            // Not more than one upload every 15 s per bulletin: a post, its cloud re-sign, a join and
+            // the minute tick used to each re-upload the whole bulletin back to back. Whatever asks in
+            // the meantime is merged into the next one (the `publishing` flag above).
+            let gap = if self.fast() { std::time::Duration::ZERO } else { std::time::Duration::from_secs(15) };
+            let wait = self.servers_rt.published_at.lock().unwrap().get(&id).map(|t| gap.saturating_sub(t.elapsed()));
+            if let Some(w) = wait.filter(|w| !w.is_zero()) { tokio::time::sleep(w).await; }
             let r = self.publish_bulletin_once(id).await;
+            self.servers_rt.published_at.lock().unwrap().insert(id, std::time::Instant::now());
             let mut p = self.servers_rt.publishing.lock().unwrap();
             if r.is_ok() && p.get(&id) == Some(&true) { p.insert(id, false); continue; }
             p.remove(&id);
@@ -778,7 +787,13 @@ impl Inner {
         // so the host never holds the images (or the whole bulletin) in memory either.
         let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
         let tmp = std::env::temp_dir().join(format!("anarchia-bul-{hex}.tmp"));
-        build_bulletin_file(&tmp, &head, &images, &key).map_err(|e| NodeError::other(format!("building bulletin: {e}")))?;
+        {
+            // (Sealing images is CPU and disk work: off the async workers, which also carry Tor.)
+            let (t2, h2, i2) = (tmp.clone(), head.clone(), images.clone());
+            tokio::task::spawn_blocking(move || build_bulletin_file(&t2, &h2, &i2, &key)).await
+                .map_err(|e| NodeError::other(format!("building bulletin: {e}")))?
+                .map_err(|e| NodeError::other(format!("building bulletin: {e}")))?;
+        }
         let put = store.put_file(&crate::boards::folder_of(&id), &name, &tmp).await;
         let _ = std::fs::remove_file(&tmp);
         put?;

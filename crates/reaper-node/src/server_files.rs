@@ -198,7 +198,12 @@ impl Inner {
         // Build the sealed, chunked blob ON DISK and upload it streamed, so a large file is never
         // held whole in memory on either end (members stream it back the same way, chunk by chunk).
         let tmp = std::env::temp_dir().join(format!("anarchia-att-{name}.tmp"));
-        build_cloud_att_file(&tmp, a, path).map_err(|e| NodeError::other(format!("preparing the upload: {e}")))?;
+        {
+            let (t2, a2, p2) = (tmp.clone(), a.clone(), path.to_path_buf());
+            tokio::task::spawn_blocking(move || build_cloud_att_file(&t2, &a2, &p2)).await
+                .map_err(|e| NodeError::other(format!("preparing the upload: {e}")))?
+                .map_err(|e| NodeError::other(format!("preparing the upload: {e}")))?;
+        }
         let put = store.put_file(&crate::boards::folder_of(&id), &name, &tmp).await;
         let _ = std::fs::remove_file(&tmp);
         put?;
@@ -259,7 +264,9 @@ impl Inner {
         let normal: Vec<ChannelId> = s.file.channels().iter().filter(|c| !reaper_core::server::is_thread_channel(&c.name) && !reaper_core::server::is_voice_channel(&c.name)).map(|c| c.id).collect();
         s.file.messages.iter().rev().filter(|m| m.author == me && normal.contains(&m.channel))
             .flat_map(|m| ServerAtt::split(&m.body).1)
-            .filter(|a| a.mime.starts_with("image/") && a.size <= BULLETIN_IMAGE_MAX)
+            // An image that has its own cloud file is fetched from there (streamed): it doesn't ride
+            // the bulletin, so republishing the bulletin doesn't upload the image again every time.
+            .filter(|a| a.mime.starts_with("image/") && a.size <= BULLETIN_IMAGE_MAX && a.cloud.is_none())
             .filter_map(|a| st.ext6.local_atts.get(&a.id).and_then(|x| {
                 // Only if the file is still on disk at the indexed size (the publisher will re-check).
                 let p = x.1.clone();

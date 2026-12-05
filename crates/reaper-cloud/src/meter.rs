@@ -107,6 +107,14 @@ async fn wait_for_slot(kind: Kind) -> u32 {
     }
 }
 
+/// At most this many requests in flight at once, per kind, whatever the per-minute limit says
+/// ("no limit" included). Without it a burst (a post with images, a republish, comment reads) fired
+/// every request at the same moment, which exhausted Tor circuits and memory and hung the app.
+const IN_FLIGHT_ACCOUNT: usize = 4;
+const IN_FLIGHT_PUBLIC: usize = 6;
+static SLOTS_ACCOUNT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(IN_FLIGHT_ACCOUNT);
+static SLOTS_PUBLIC: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(IN_FLIGHT_PUBLIC);
+
 /// `Http` that logs (and limits) every request through it.
 pub struct Metered { inner: Arc<dyn Http>, kind: Kind }
 impl Metered { pub fn wrap(inner: Arc<dyn Http>, kind: Kind) -> Arc<dyn Http> { Arc::new(Metered { inner, kind }) } }
@@ -115,7 +123,10 @@ impl Metered { pub fn wrap(inner: Arc<dyn Http>, kind: Kind) -> Arc<dyn Http> { 
 impl Http for Metered {
     async fn send(&self, req: HttpRequest, max_body: usize) -> Result<HttpResponse, BackupError> {
         let (what, host, path) = describe(&req.method, &req.url);
-        let waited_ms = wait_for_slot(self.kind).await;
+        let w = Instant::now();
+        let _slot = match self.kind { Kind::Account => SLOTS_ACCOUNT.acquire().await, Kind::Public => SLOTS_PUBLIC.acquire().await };
+        let _ = wait_for_slot(self.kind).await;
+        let waited_ms = w.elapsed().as_millis().min(u32::MAX as u128) as u32;
         let at_ms = now_ms();
         let t = Instant::now();
         let sent = req.body.len() as u64;

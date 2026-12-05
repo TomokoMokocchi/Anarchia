@@ -64,7 +64,9 @@ impl Node {
     }
     /// Requests per minute to my own cloud account and for reading shared files (0 = no limit).
     /// The app hands them to the cloud code (they're kept here so they come back on every start).
-    pub fn cloud_limits(&self) -> (u32, u32) { self.inner.st().ext7.get(LIMITS).unwrap_or((0, 0)) }
+    /// Not set yet: 120 a minute for my account, 240 for reading shared files (a sane ceiling; the
+    /// Cloud screen can raise it or set "no limit", which is still capped to a few requests at once).
+    pub fn cloud_limits(&self) -> (u32, u32) { self.inner.st().ext7.get(LIMITS).unwrap_or((120, 240)) }
     pub fn set_cloud_limits(&self, account: u32, public: u32) { self.inner.st().ext7.set(LIMITS, &(account, public)); self.inner.save(); }
 
     pub fn cloud_action(&self, a: CloudAction) {

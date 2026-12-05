@@ -457,10 +457,14 @@ impl App {
                                 }
                             }
                             self.local_video_cards(ui, m.id, &m.body, &m.previews);
+                            // Already in my cloud outbox (they'll get it from there): "sent", not "waiting
+                            // to send". Display only; delivery itself is unchanged.
+                            let in_cloud = m.backed_up && m.state == MsgState::Queued;
                             if m.outgoing && msgs.last().map(|l| l.id) == Some(m.id) {
-                                let (t, col) = if m.backed_up && matches!(m.state, MsgState::Queued | MsgState::Sent) { (tr("in your cloud outbox"), accent()) } else { state_label(m.state) };
-                                ui.label(egui::RichText::new(t).small().color(col));
-                            } else if m.outgoing && m.state == MsgState::Queued { ui.label(egui::RichText::new(tr("waiting to send")).small().color(IDLE)); }
+                                let (t, col) = if in_cloud { (tr("sent"), DIM) } else { state_label(m.state) };
+                                let r = ui.label(egui::RichText::new(t).small().color(col));
+                                if in_cloud { r.on_hover_text(tr("Waiting in your cloud outbox: they get it from there, or over Tor when you're both online.")); }
+                            } else if m.outgoing && m.state == MsgState::Queued && !in_cloud { ui.label(egui::RichText::new(tr("waiting to send")).small().color(IDLE)); }
                         });
                     });
                 }); });

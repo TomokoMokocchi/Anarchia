@@ -235,7 +235,7 @@ mod desktop {
             let (cur_nav, ctx_nav, load_nav) = (current.clone(), ctx.clone(), loading.clone());
             let (tabs_new, ctx_new) = (new_tabs.clone(), ctx.clone());
             let (got_dl, ctx_dl) = (got_downloads.clone(), ctx.clone());
-            let (load_ipc, title_ipc, focus_ipc, ctx_ipc) = (loading.clone(), title.clone(), wants_focus.clone(), ctx.clone());
+            let (load_ipc, title_ipc, focus_ipc, ctx_ipc, cur_ipc) = (loading.clone(), title.clone(), wants_focus.clone(), ctx.clone(), current.clone());
 
             let mut builder = wry::WebViewBuilder::new_with_web_context(&mut web_ctx)
                 .with_url(start_url)
@@ -243,11 +243,21 @@ mod desktop {
                 .with_visible(false)
                 // Report load-finished (stops the loading animation) and the page <title> (tab label),
                 // watching for later title changes too (single-page apps swap the title without a reload).
-                .with_initialization_script("(function(){function t(){try{window.ipc.postMessage('title:'+(document.title||''))}catch(e){}}function f(){try{window.ipc.postMessage('focus')}catch(e){}}window.addEventListener('load',function(){try{window.ipc.postMessage('loaded')}catch(e){}t();});document.addEventListener('DOMContentLoaded',t);document.addEventListener('mousedown',f,true);window.addEventListener('focus',f,true);t();try{var h=document.querySelector('head')||document.documentElement;new MutationObserver(t).observe(h,{subtree:true,childList:true,characterData:true});}catch(e){}})();")
+                .with_initialization_script("(function(){function t(){try{window.ipc.postMessage('title:'+(document.title||''))}catch(e){}}function f(){try{window.ipc.postMessage('focus')}catch(e){}}window.addEventListener('load',function(){try{window.ipc.postMessage('loaded')}catch(e){}t();});document.addEventListener('DOMContentLoaded',t);document.addEventListener('mousedown',f,true);window.addEventListener('focus',f,true);t();try{var h=document.querySelector('head')||document.documentElement;new MutationObserver(t).observe(h,{subtree:true,childList:true,characterData:true});}catch(e){}if(window.top!==window)return;var lu='',lt='';function u(){try{var x=location.href;if(x!==lu){lu=x;window.ipc.postMessage('url:'+x);}var y=document.title||'';if(y!==lt){lt=y;t();}}catch(e){}}try{['pushState','replaceState'].forEach(function(k){var o=history[k];history[k]=function(){var r=o.apply(this,arguments);setTimeout(u,0);setTimeout(u,300);return r;};});}catch(e){}window.addEventListener('popstate',u);window.addEventListener('hashchange',u);setInterval(u,1000);u();})();")
+
                 .with_ipc_handler(move |req| {
                     let body = req.body();
                     if body == "loaded" { *load_ipc.lock().unwrap() = false; ctx_ipc.request_repaint(); }
                     else if body == "focus" { *focus_ipc.lock().unwrap() = true; ctx_ipc.request_repaint(); }
+                    // The page changed its URL without loading (single-page apps: YouTube switching
+                    // videos, history.pushState, back/forward): keep the address bar in step.
+                    else if let Some(u) = body.strip_prefix("url:") {
+                        let u = u.trim();
+                        if (u.starts_with("https://") || u.starts_with("http://")) && u.len() <= 4096 {
+                            let mut c = cur_ipc.lock().unwrap();
+                            if c.as_deref() != Some(u) { *c = Some(u.to_string()); ctx_ipc.request_repaint(); }
+                        }
+                    }
                     else if let Some(t) = body.strip_prefix("title:") {
                         let t = t.trim();
                         *title_ipc.lock().unwrap() = (!t.is_empty()).then(|| t.chars().take(200).collect());
