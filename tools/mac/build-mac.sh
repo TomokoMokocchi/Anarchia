@@ -38,7 +38,15 @@ codesign --force --deep --sign - "$APP"
 echo "== dmg"
 DMG="$OUT/Anarchia.dmg"
 STAGE=$(mktemp -d); cp -R "$APP" "$STAGE/"; ln -s /Applications "$STAGE/Applications"
-rm -f "$DMG"; hdiutil create -volname Anarchia -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
+# hdiutil fails now and then on build Macs ("Resource busy" while the image is attached by a
+# background service): that's what failed whole builds of unchanged code. Retry, and show why.
+rm -f "$DMG"
+for i in 1 2 3 4 5; do
+  if hdiutil create -volname Anarchia -srcfolder "$STAGE" -ov -format UDZO "$DMG"; then break; fi
+  echo "hdiutil failed (try $i of 5), retrying"
+  [ "$i" = 5 ] && exit 1
+  rm -f "$DMG"; sleep $((i * 5))
+done
 echo "Done: $DMG (open it and drag Anarchia to Applications)."
 echo "Not signed with an Apple developer ID: the first time, right-click Anarchia > Open (or allow it in"
 echo "System Settings > Privacy & Security), since macOS doesn't know who made it."
