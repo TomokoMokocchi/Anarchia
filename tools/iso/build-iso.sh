@@ -58,6 +58,10 @@ PKGS=(
   # WiFi + GPU firmware (non-free-firmware): without GPU firmware, KMS fails and X finds no screen;
   # the full WiFi set so most adapters come up as a device (so the picker can actually offer them).
   firmware-linux-free firmware-misc-nonfree firmware-linux-nonfree firmware-amd-graphics
+  # Trixie split NVIDIA (nouveau GSP) and Intel (i915/xe) GPU firmware out of firmware-misc-nonfree,
+  # and firmware-linux-nonfree doesn't pull them in. Without them those GPUs fall back to the
+  # firmware framebuffer (simpledrm): one fixed resolution that nothing can change.
+  firmware-nvidia-graphics firmware-intel-graphics firmware-intel-misc
   firmware-iwlwifi firmware-realtek firmware-atheros firmware-brcm80211
   firmware-ti-connectivity firmware-libertas firmware-zd1211 firmware-mediatek
   xserver-xorg-core xserver-xorg-legacy xserver-xorg-video-all xserver-xorg-input-libinput

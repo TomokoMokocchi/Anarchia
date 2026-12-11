@@ -189,8 +189,14 @@ mod media_tests {
         assert_eq!(j.pop(), Playout::Frame(vec![2]));
         assert_eq!(j.pop(), Playout::NotReady);               // underrun
         for s in [4u64, 5, 6] { j.push(s, vec![s as u8]); }   // seq 3 never arrives
-        assert_eq!(j.pop(), Playout::Lost);                   // -> Opus PLC
+        // After running dry the buffer re-primes and resumes at the first frame it has: the gap was
+        // already heard as silence, so no concealment frame for 3 (see 8a1239a, choppy voice fix).
         assert_eq!(j.pop(), Playout::Frame(vec![4]));
+        assert_eq!(j.pop(), Playout::Frame(vec![5]));
+        j.push(8, vec![8]); j.push(9, vec![9]); j.push(10, vec![10]); // 7 lost mid-stream
+        assert_eq!(j.pop(), Playout::Frame(vec![6]));
+        assert_eq!(j.pop(), Playout::Lost);                   // -> Opus PLC
+        assert_eq!(j.pop(), Playout::Frame(vec![8]));
         j.push(1, vec![]); assert_eq!(j.late_dropped, 1);
         for s in 10u64..30 { j.push(s, vec![s as u8]); }      // burst after a stall
         assert!(j.skipped > 0);                               // stayed live, no 2 s delay

@@ -419,20 +419,29 @@ impl App {
         let _ = me;
         // Posted straight into the poster's cloud (the host's "store in cloud" choice, up to 5
         // images/GIFs): everyone, the poster included, fetches it from there even while they're offline.
-        let in_cloud = a.cloud.is_some();
+        let in_cloud = a.cloud_ready().is_some();
+        // Still uploading to the poster's cloud: wait for it (the post updates itself), never dial them.
+        let uploading = a.cloud_pending();
         // A community host's small image rides the host's cloud bulletin for free: give the bulletin a
         // few seconds to deliver it before fetching it ourselves (cloud/P2P). Everything else (cloud
         // files, and any file on a peer's device) we fetch straight away.
-        let bulletin_candidate = !in_cloud && author != node.my_id() && self.server(sid).map_or(false, |s| s.is_community && s.owner == author) && image && a.size <= reaper_core::server::BULLETIN_IMAGE_MAX;
+        let bulletin_candidate = a.cloud.is_none() && author != node.my_id() && self.server(sid).map_or(false, |s| s.is_community && s.owner == author) && image && a.size <= reaper_core::server::BULLETIN_IMAGE_MAX;
         let grace = bulletin_candidate && self.att_seen.entry(a.id).or_insert_with(std::time::Instant::now).elapsed() < std::time::Duration::from_secs(6);
         let from_bulletin = bulletin_candidate && grace;
         // Auto-download anything (any type) that's under the user's per-type auto-download limit, the
         // moment its channel is on screen - no 20 s wait, and not images-only any more.
-        if path.is_none() && !grace && node.auto_download_ok(&a.mime, a.size) && !node.is_downloading(&a.id) && self.auto_fetched.insert(a.id) {
+        if path.is_none() && !grace && !uploading && node.auto_download_ok(&a.mime, a.size) && !node.is_downloading(&a.id) && self.auto_fetched.insert(a.id) {
             node.download_server_att(sid, author, a.clone());
             self.tag_ephemeral_here(node, a.id);
         }
-        if path.is_none() && image && !from_bulletin && a.size <= 8 * 1024 * 1024 && !node.is_downloading(&a.id) && self.auto_fetched.insert(a.id) { node.download_server_att(sid, author, a.clone()); self.tag_ephemeral_here(node, a.id); }
+        if path.is_none() && image && !from_bulletin && !uploading && a.size <= 8 * 1024 * 1024 && !node.is_downloading(&a.id) && self.auto_fetched.insert(a.id) { node.download_server_att(sid, author, a.clone()); self.tag_ephemeral_here(node, a.id); }
+        // The post arrived before its cloud copy was ready, so the first try went P2P and failed (the
+        // poster's device unreachable). Now the cloud locator is here: try once more, from the cloud,
+        // by itself - the old P2P error otherwise stayed on screen next to "in the poster's cloud".
+        if in_cloud && path.is_none() && node.server_att_error(&a.id).is_some() && !node.is_downloading(&a.id) && self.auto_fetched_cloud.insert(a.id) {
+            node.download_server_att(sid, author, a.clone());
+            self.tag_ephemeral_here(node, a.id);
+        }
         if let (true, Some(p)) = (image, path.as_ref()) {
             if let Some(img) = self.images.get(&ctx, p) {
                 let max_w = ui.available_width().min(400.0);
@@ -455,8 +464,8 @@ impl App {
                 ui.label(egui::RichText::new("📄").size(22.0));
                 ui.vertical(|ui| {
                     ui.label(egui::RichText::new(&a.name).strong().color(BRIGHT));
-                    if let Some(err) = node.server_att_error(&a.id).filter(|_| path.is_none()) { ui.label(egui::RichText::new(format!("{}: {err}", tr("Download failed"))).small().color(DND)); }
-                    ui.label(egui::RichText::new(format!("{} · {}", fmt_size(a.size), if from_bulletin { tr("arrives with the server's cloud update") } else if a.cloud.is_some() { tr("in the poster's cloud") } else { tr("on the poster's device") })).small().color(DIM));
+                    if let Some(err) = node.server_att_error(&a.id).filter(|_| path.is_none() && !uploading) { ui.label(egui::RichText::new(format!("{}: {err}", tr("Download failed"))).small().color(DND)); }
+                    ui.label(egui::RichText::new(format!("{} · {}", fmt_size(a.size), if from_bulletin { tr("arrives with the server's cloud update") } else if uploading { tr("uploading to the poster's cloud…") } else if in_cloud { tr("in the poster's cloud") } else { tr("on the poster's device") })).small().color(DIM));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(p) = &path {
@@ -464,7 +473,7 @@ impl App {
                         if ui.button(tr("Show in folder")).clicked() { crate::ui_chat::show_in_folder(p); }
                     } else if let Some((got, total)) = node.file_progress(&a.id) {
                         ui.add(egui::ProgressBar::new(got as f32 / total.max(1) as f32).desired_width(120.0).show_percentage());
-                    } else if node.is_downloading(&a.id) { ui.spinner(); }
+                    } else if node.is_downloading(&a.id) || uploading { ui.spinner(); }
                     else if ui.button(if node.server_att_error(&a.id).is_some() { tr("Retry") } else { tr("Download") }).clicked() { node.download_server_att(sid, author, a.clone()); }
                 });
             });

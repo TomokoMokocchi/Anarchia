@@ -38,6 +38,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(120); // 4 missed heartbeats
 const FRIEND_IDLE_SECS: u64 = 120;
 /// A friend's cloud message file is read this often while I'm not connected to them.
 const FRIEND_POLL_SECS: u64 = 300;
+/// How often profiles are re-read from the cloud (friends I'm not connected to, server members).
+const PROFILE_READ_SECS: u64 = 900;
 pub(crate) const DIAL_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_TEXT: usize = 32 * 1024;
 /// ext7: people who asked to be my friend and said they have a cloud (their profile shows early).
@@ -980,7 +982,10 @@ impl Inner {
     // During the first few seconds after launch the engine replays catch-up (messages that arrived
     // while we were closed). Those are not "new" — suppress their notifications so reopening the app
     // doesn't re-pop old pings as if they just came in.
-    pub(crate) fn in_startup_grace(&self) -> bool { now().saturating_sub(self.started_at) < 8 }
+    /// A message replayed as catch-up right after launch: sent before this run started, arriving in its
+    /// first seconds. (Only those: something actually sent after launch still notifies - the old
+    /// "no notifications at all for 8 s" also swallowed real new messages and pings.)
+    pub(crate) fn startup_catchup(&self, sent_at: u64) -> bool { now().saturating_sub(self.started_at) < 8 && sent_at < self.started_at }
     /// Tests run the background loop fast; slow timers follow.
     pub(crate) fn fast(&self) -> bool { self.cfg.tick.map_or(false, |t| t < Duration::from_secs(1)) }
     pub(crate) fn my_name(&self) -> String { self.st().profile.username.clone() }
@@ -1526,8 +1531,8 @@ impl Inner {
         }
     }
 
-    fn notify_dm(&self, id: PublicId, body: &str, ping: bool) {
-        if self.in_startup_grace() { return; }
+    fn notify_dm(&self, id: PublicId, body: &str, ping: bool, sent_at: u64) {
+        if self.startup_catchup(sent_at) { return; }
         let (muted, name) = { let st = self.st(); st.contacts.get(&id).map(|c| (c.muted, c.display_name())).unwrap_or((true, String::new())) };
         if !muted || ping { self.emit(Event::Notify { title: name, body: body.chars().take(140).collect(), ping }); }
     }
@@ -1565,7 +1570,7 @@ impl Inner {
                         true
                     }
                 };
-                if fresh { self.save(); self.emit(Event::Message(id, mid)); self.notify_dm(id, &body, ping); }
+                if fresh { self.save(); self.emit(Event::Message(id, mid)); self.notify_dm(id, &body, ping, sent_at); }
             }
             Payload::Attachment { msg_id, offer, sent_at } => {
                 let fresh = {
@@ -1580,7 +1585,7 @@ impl Inner {
                 if fresh {
                     self.save();
                     self.emit(Event::Message(id, msg_id));
-                    self.notify_dm(id, &format!("📎 {}", offer.safe_name()), false);
+                    self.notify_dm(id, &format!("📎 {}", offer.safe_name()), false, sent_at);
                     self.maybe_auto_download(id, msg_id, offer.id);
                 }
             }
@@ -1913,7 +1918,7 @@ impl Inner {
     async fn maintenance(self: Arc<Self>) {
         let mut tick = tokio::time::interval(self.cfg.tick.unwrap_or(Duration::from_secs(5)));
         let mut sd = self.shutdown.subscribe();
-        let (mut last_hb, mut last_sweep, mut last_srv) = (0u64, 0u64, 0u64);
+        let (mut last_hb, mut last_sweep, mut last_srv, mut last_prof) = (0u64, 0u64, 0u64, 0u64);
         loop {
             tokio::select! { _ = tick.tick() => {}, _ = sd.wait_for(|v| *v) => break }
             let t = now();
@@ -1938,8 +1943,23 @@ impl Inner {
             }
             if t.saturating_sub(last_hb) >= HEARTBEAT_SECS { last_hb = t; self.heartbeat().await; }
             self.voice_tick();
-            if t.saturating_sub(last_sweep) >= 60 { last_sweep = t; self.sweep_files(); self.sweep_messages(); self.clone().sweep_ephemeral(); let i = self.clone(); tokio::spawn(async move { i.backup_everyone().await; i.pull_profile_cloud().await; i.fetch_friend_profiles(None).await; i.fetch_member_profiles(None).await; }); }
-            if t.saturating_sub(last_srv) >= if self.fast() { 1 } else { 20 } { last_srv = t; let i = self.clone(); tokio::spawn(async move { i.sync_all_servers(false).await; i.ensure_bulletins().await; i.poll_bulletins().await; }); }
+            if t.saturating_sub(last_sweep) >= 60 { last_sweep = t; self.sweep_files(); self.sweep_messages(); self.clone().sweep_ephemeral(); let i = self.clone(); tokio::spawn(async move { i.backup_everyone().await; }); }
+            // Profiles from the cloud: once at start, then every 15 minutes - not every minute. Friends
+            // I'm connected to send profile changes over Tor themselves, so only the others are read;
+            // my own file only matters when I have other devices that may have changed it.
+            // (Not before Tor is up: those reads would just fail, and then wait the full 15 minutes.)
+            if !self.transport.onion().is_empty() && t.saturating_sub(last_prof) >= if self.fast() { 60 } else { PROFILE_READ_SECS } {
+                last_prof = t;
+                let i = self.clone();
+                tokio::spawn(async move {
+                    if i.my_devices().devs.len() > 1 { i.pull_profile_cloud().await; }
+                    let ids: Vec<PublicId> = i.st().contacts.keys().copied().collect();
+                    let away: Vec<PublicId> = ids.into_iter().filter(|id| i.conn_for(*id).is_none()).collect();
+                    if !away.is_empty() { i.fetch_friend_profiles(Some(away)).await; }
+                    i.fetch_member_profiles(None).await;
+                });
+            }
+            if t.saturating_sub(last_srv) >= if self.fast() { 1 } else { 20 } { last_srv = t; let i = self.clone(); i.resume_cloud_atts(); tokio::spawn(async move { i.sync_all_servers(false).await; i.ensure_bulletins().await; i.poll_bulletins().await; }); }
             { let i = self.clone(); tokio::spawn(async move { i.community_tick().await; }); }
             if !self.repos_busy.swap(true, Ordering::SeqCst) { let i = self.clone(); tokio::spawn(async move { i.repos_tick(t).await; i.repos_busy.store(false, Ordering::SeqCst); }); }
             self.backup_pass().await;

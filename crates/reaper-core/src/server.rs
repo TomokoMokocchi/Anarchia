@@ -316,6 +316,18 @@ impl ServerAtt {
     pub fn open_file(&self, data: &[u8]) -> Option<Vec<u8>> { open_blob(&self.key, data) }
 }
 
+/// The cloud "endpoint" of a host's store-in-cloud attachment whose upload is still running. The post
+/// goes out at once with this; members wait for the real cloud copy instead of dialing the poster's
+/// device, and the host swaps in the real endpoint (or, if the upload failed, none) when it's done.
+pub const CLOUD_PENDING: &str = "pending";
+impl ServerAtt {
+    /// Going to the poster's cloud, not there yet.
+    pub fn cloud_pending(&self) -> bool { self.cloud.as_ref().map_or(false, |e| e.provider == CLOUD_PENDING) }
+    /// Where to download it from the cloud (None = not in the cloud, or still uploading).
+    pub fn cloud_ready(&self) -> Option<&crate::mailbox::Endpoint> { self.cloud.as_ref().filter(|e| e.provider != CLOUD_PENDING) }
+    pub fn pending_endpoint() -> crate::mailbox::Endpoint { crate::mailbox::Endpoint { provider: CLOUD_PENDING.into(), locator: String::new() } }
+}
+
 /// True if `new_body` is the SAME message as `old_body` (same attachments, in order, and same caption)
 /// but with a cloud endpoint now set on an attachment that previously had none — i.e. a host's
 /// background cloud upload has finished. Lets a member replace its P2P-only copy with the
@@ -328,8 +340,12 @@ pub fn att_cloud_upgrade(old_body: &str, new_body: &str) -> bool {
     for (o, n) in oa.iter().zip(na.iter()) {
         if o.id != n.id { return false; }
         match (&o.cloud, &n.cloud) {
-            (None, Some(_)) => upgraded = true,     // newly in the cloud: the upgrade we allow
             (a, b) if a == b => {}                   // unchanged
+            // Newly in the cloud (straight away, or after "uploading"): the upgrade we allow.
+            (None, Some(e)) if e.provider != CLOUD_PENDING => upgraded = true,
+            (Some(p), Some(e)) if p.provider == CLOUD_PENDING && e.provider != CLOUD_PENDING => upgraded = true,
+            // The upload failed: the file is on the poster's device only from now on.
+            (Some(p), None) if p.provider == CLOUD_PENDING => upgraded = true,
             _ => return false,                       // any other cloud change is not an upgrade
         }
     }
@@ -1706,5 +1722,28 @@ mod anarchy_tests {
         f.merge(vec![ServerMsg::new(&bob, "Bob", sys, &anarchy_rename_body(cat, "Fun & games"), 503)]);
         assert_eq!(f.layout().categories[0].name, "Fun & games", "Bo renames his own");
         assert!(anarchy_undeletable(&cat_post.body));
+    }
+}
+
+#[cfg(test)]
+mod cloud_pending_tests {
+    use super::*;
+    fn att(cloud: Option<crate::mailbox::Endpoint>) -> String {
+        ServerAtt { id: [7; 16], name: "a.gif".into(), size: 10, mime: "image/gif".into(), key: [1; 32], cloud }.line()
+    }
+    fn real() -> Option<crate::mailbox::Endpoint> { Some(crate::mailbox::Endpoint { provider: "gdrive".into(), locator: "X".into() }) }
+    #[test]
+    fn pending_upgrades_to_the_cloud_or_back_to_p2p_only() {
+        let pending = att(Some(ServerAtt::pending_endpoint()));
+        assert!(att_cloud_upgrade(&att(None), &att(real())), "P2P-only -> cloud");
+        assert!(att_cloud_upgrade(&pending, &att(real())), "uploading -> cloud");
+        assert!(att_cloud_upgrade(&pending, &att(None)), "uploading -> failed (P2P only)");
+        assert!(!att_cloud_upgrade(&att(None), &pending), "never back to 'uploading'");
+        assert!(!att_cloud_upgrade(&att(real()), &att(None)), "a cloud copy isn't dropped");
+        assert!(!att_cloud_upgrade(&att(real()), &pending));
+        let (_, a) = ServerAtt::split(&pending);
+        assert!(a[0].cloud_pending() && a[0].cloud_ready().is_none());
+        let (_, a) = ServerAtt::split(&att(real()));
+        assert!(!a[0].cloud_pending() && a[0].cloud_ready().is_some());
     }
 }

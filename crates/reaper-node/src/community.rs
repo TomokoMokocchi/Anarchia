@@ -1612,8 +1612,11 @@ impl Inner {
             if let Err(e) = self.upload_mailbox(id).await { tracing::warn!("member file: {e}"); self.feed_dirty(id); }
         }
         // Everyone's member files, now and then (the owner too: that's how the bulletin learns threads).
-        let every = if self.fast() { 1 } else { FEED_READ_SECS };
-        let due: Vec<ServerId> = { let fr = self.threads.feeds_read.lock().unwrap(); self.st().servers.iter().filter(|s| !s.left && s.file.is_community()).map(|s| s.file.id()).filter(|id| fr.get(id).map_or(true, |at| t.saturating_sub(*at) >= every)).collect() };
+        // Every 5 minutes for the server on screen; every 15 for the rest (nobody's looking at them,
+        // and opening one reads its files right away).
+        let on_screen = self.threads.viewing.lock().unwrap().map(|v| v.0);
+        let every = |id: &ServerId| if self.fast() { 1 } else if on_screen == Some(*id) { FEED_READ_SECS } else { FEED_READ_SECS * 3 };
+        let due: Vec<ServerId> = { let fr = self.threads.feeds_read.lock().unwrap(); self.st().servers.iter().filter(|s| !s.left && s.file.is_community()).map(|s| s.file.id()).filter(|id| fr.get(id).map_or(true, |at| t.saturating_sub(*at) >= every(id))).collect() };
         for id in due { let i = self.clone(); tokio::spawn(async move { i.read_mailboxes(id).await; }); }
         let owned: Vec<ServerId> = self.st().servers.iter().filter(|s| !s.left && s.file.is_community() && s.file.meta.owner == me).map(|s| s.file.id()).collect();
         // Host: keep members in sync over P2P too (settings, roles, my picture, announcements,

@@ -185,7 +185,7 @@ pub struct App {
     pub srv_export: String, pub new_channel: String, pub new_channel_voice: bool,
     pub home_icon: Option<egui::TextureHandle>, pub keyboard_shown: bool, pub exp: account_ui::ExportState, pub imp: account_ui::ImportState, pub picking: Option<account_ui::PickFor>, pub bg_saved: Instant, pub settings_page_open: bool, pub insets: platform::Insets, pub insets_at: Instant, pub pane: Pane, pub pane_view: Option<View>, pub keyboard_off_since: Option<Instant>, pub invite_pick: std::collections::HashSet<reaper_core::identity::PublicId>, pub signin_req: Option<String>, pub signin_sticky: bool, pub web_cmd: Arc<Mutex<Option<Option<String>>>>, pub signin_view: Option<embed::SignInView>, pub signin_done_for: String, pub qr_join: Arc<Mutex<Option<Result<ServerId, String>>>>, pub link_info: Arc<Mutex<Option<(String, String, tokio::sync::mpsc::UnboundedSender<String>)>>>, pub link_paste: String, pub inbox_pings_only: bool, pub group_tex: HashMap<(reaper_core::identity::PublicId, u8), (u64, egui::TextureHandle)>, pub att_seen: HashMap<[u8; 16], Instant>, pub notice_skip: std::collections::HashSet<ServerId>, pub notice_busy: Arc<Mutex<Option<String>>>, pub ping_busy: Arc<Mutex<Option<(reaper_node::PingRetry, String, bool)>>>, pub cloud_nag_done: bool, pub cloud_nag_never: bool, pub offer_comments: bool, pub comment_offer_never: bool, pub sp_name: String, pub sp_pic: Option<Vec<u8>>, pub reply_to: Option<([u8; 16], String, String)>, pub editing: Option<[u8; 16]>, pub thread_lock_kind: u8, pub thread_pass: String, pub unlock_pass: String,
     pub srv_tab: u8, pub role_edit: Option<reaper_core::server::Role>, pub cat_name: String, pub collapsed_cats: std::collections::HashSet<[u8; 8]>,
-    pub srv_file: Option<(ServerId, reaper_core::server::ChannelId, PathBuf)>, pub srv_file_cloud: bool, pub srv_caption: String, pub auto_fetched: std::collections::HashSet<[u8; 16]>,
+    pub srv_file: Option<(ServerId, reaper_core::server::ChannelId, PathBuf)>, pub srv_file_cloud: bool, pub srv_caption: String, pub auto_fetched: std::collections::HashSet<[u8; 16]>, pub auto_fetched_cloud: std::collections::HashSet<[u8; 16]>,
     /// Images/GIFs queued in the server composer to send together (up to 5) with the typed message.
     pub srv_tray: Vec<PathBuf>,
     // cloud backup
@@ -303,6 +303,16 @@ pub fn display_modes() -> Vec<(String, bool)> {
     v.dedup_by(|a, b| a.0 == b.0);
     v
 }
+/// The screen runs on the firmware's framebuffer (no real GPU driver loaded): its resolution is the
+/// one the computer started with and can't be changed from here.
+pub fn display_fixed() -> bool {
+    let Ok(rd) = std::fs::read_dir("/sys/class/drm") else { return false };
+    let drivers: Vec<String> = rd.flatten()
+        .filter(|e| { let n = e.file_name().to_string_lossy().to_string(); n.starts_with("card") && !n.contains('-') })
+        .filter_map(|e| std::fs::read_link(e.path().join("device/driver")).ok())
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).collect();
+    !drivers.is_empty() && drivers.iter().all(|d| matches!(d.as_str(), "simple-framebuffer" | "efi-framebuffer" | "vesa-framebuffer" | "simpledrm"))
+}
 /// The resolution the user pinned in Settings, if any (else native/automatic).
 pub fn display_saved() -> Option<String> {
     display_conf_path().and_then(|p| std::fs::read_to_string(p).ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
@@ -341,9 +351,11 @@ pub fn set_display_mode(mode: Option<&str>) {
     let Some(o) = display_output() else { return };
     match mode {
         Some(m) => {
+            // Saved first: the session re-applies the saved mode every few seconds, and would flip
+            // back to the old one if it looked between our xrandr call and the save.
+            if let Some(c) = display_conf_path() { let _ = std::fs::write(c, m); }
             let xname = ensure_mode(&o, m);
             let _ = std::process::Command::new("xrandr").args(["--output", &o, "--mode", &xname]).status();
-            if let Some(c) = display_conf_path() { let _ = std::fs::write(c, m); }
         }
         None => {
             if let Some(c) = display_conf_path() { let _ = std::fs::remove_file(c); }
@@ -537,7 +549,7 @@ impl App {
             invite_pass: String::new(), invite_str: String::new(), invite_err: String::new(), invite_reusable: false, invite_ttl: 15 * 60, invite_label: String::new(), confirm_delete: None,
             paste: String::new(), paste_pass: String::new(), paste_msg: String::new(),
             add_result: Arc::new(Mutex::new(None)), adding: false, safety_for: None, modal: Modal::None, flash: Default::default(),
-            srv_name: String::new(), srv_icon: None, srv_import: String::new(), srv_pass: String::new(), srv_msg: String::new(), srv_history: false, srv_export: String::new(), new_channel: String::new(), new_channel_voice: false, home_icon: None, keyboard_shown: false, exp: Default::default(), imp: Default::default(), picking: None, bg_saved: Instant::now() - Duration::from_secs(55), settings_page_open: false, insets: Default::default(), insets_at: Instant::now() - Duration::from_secs(9), pane: Pane::Nav, pane_view: None, keyboard_off_since: None, invite_pick: Default::default(), signin_req: None, signin_view: None, signin_sticky: false, web_cmd: Default::default(), signin_done_for: String::new(), qr_join: Default::default(), link_info: Default::default(), link_paste: String::new(), inbox_pings_only: false, group_tex: HashMap::new(), att_seen: HashMap::new(), notice_skip: Default::default(), notice_busy: Default::default(), ping_busy: Default::default(), cloud_nag_done: false, cloud_nag_never: false, offer_comments: false, comment_offer_never: false, sp_name: String::new(), sp_pic: None, reply_to: None, editing: None, thread_lock_kind: 0, thread_pass: String::new(), unlock_pass: String::new(), srv_tab: 0, role_edit: None, cat_name: String::new(), collapsed_cats: Default::default(), srv_file: None, srv_file_cloud: true, srv_caption: String::new(), auto_fetched: Default::default(), srv_tray: Vec::new(),
+            srv_name: String::new(), srv_icon: None, srv_import: String::new(), srv_pass: String::new(), srv_msg: String::new(), srv_history: false, srv_export: String::new(), new_channel: String::new(), new_channel_voice: false, home_icon: None, keyboard_shown: false, exp: Default::default(), imp: Default::default(), picking: None, bg_saved: Instant::now() - Duration::from_secs(55), settings_page_open: false, insets: Default::default(), insets_at: Instant::now() - Duration::from_secs(9), pane: Pane::Nav, pane_view: None, keyboard_off_since: None, invite_pick: Default::default(), signin_req: None, signin_view: None, signin_sticky: false, web_cmd: Default::default(), signin_done_for: String::new(), qr_join: Default::default(), link_info: Default::default(), link_paste: String::new(), inbox_pings_only: false, group_tex: HashMap::new(), att_seen: HashMap::new(), notice_skip: Default::default(), notice_busy: Default::default(), ping_busy: Default::default(), cloud_nag_done: false, cloud_nag_never: false, offer_comments: false, comment_offer_never: false, sp_name: String::new(), sp_pic: None, reply_to: None, editing: None, thread_lock_kind: 0, thread_pass: String::new(), unlock_pass: String::new(), srv_tab: 0, role_edit: None, cat_name: String::new(), collapsed_cats: Default::default(), srv_file: None, srv_file_cloud: true, srv_caption: String::new(), auto_fetched: Default::default(), auto_fetched_cloud: Default::default(), srv_tray: Vec::new(),
             keys: cloud_keys(), backup_confirm: None, backup_ack: false,
             backup_msg: Default::default(), link_msg: Default::default(), linking: Default::default(),
             pw_old: String::new(), pw_new: String::new(), pw_new2: String::new(), pw_msg: String::new(),

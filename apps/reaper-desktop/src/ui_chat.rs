@@ -661,11 +661,15 @@ impl App {
                 if can_send { if let Some(e) = crate::emoji::picker_button(ui, "dm-emoji") { crate::emoji::insert_at_cursor(ui.ctx(), egui::Id::new("dm-input"), &mut self.input, e); } }
                 if can_send { if let Some(p) = self.gif_button(ui, node, "dm-gif") { self.send_file(node, id, p); } }
                 if r.changed() && !self.input.is_empty() { let n = node.clone(); self.rt.spawn(async move { n.send_typing(id).await; }); }
-                // Ctrl+V with an image on the clipboard sends the image.
-                if r.has_focus() && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command) || matches!(e, egui::Event::Paste(_)))) {
-                    if let Some(png) = clipboard_png() {
-                        let (n, flash) = (node.clone(), self.flash.clone());
-                        self.rt.spawn(async move { if let Err(e) = n.send_pasted_image(id, &png).await { *flash.lock().unwrap() = e.to_string(); } });
+                // Ctrl+V with files (copied in the file manager) or an image on the clipboard sends them.
+                if can_send && r.has_focus() && paste_pressed(ui) {
+                    match clipboard_paste() {
+                        Some(Pasted::Files(files)) => { for p in files { self.send_file(node, id, p); } }
+                        Some(Pasted::Png(png)) => {
+                            let (n, flash) = (node.clone(), self.flash.clone());
+                            self.rt.spawn(async move { if let Err(e) = n.send_pasted_image(id, &png).await { *flash.lock().unwrap() = e.to_string(); } });
+                        }
+                        None => {}
                     }
                 }
                 if send && can_send && !self.input.trim().is_empty() {
@@ -769,6 +773,35 @@ fn meter(ui: &mut egui::Ui, who: &str, level: f32) {
     let w = (level * 6.0).clamp(0.0, 1.0) * r.width();
     ui.painter().rect_filled(egui::Rect::from_min_size(r.min, Vec2::new(w, r.height())), 3.0, GREEN);
     ui.label(egui::RichText::new(who).small().color(MUTED));
+}
+
+/// Ctrl+V (or the paste key) this frame. With text on the clipboard egui sends a Paste event (the
+/// text box takes the text); with an image or copied files it's a plain key press (patched egui-winit).
+pub(crate) fn paste_pressed(ui: &egui::Ui) -> bool {
+    ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. } if modifiers.command) || matches!(e, egui::Event::Key { key: egui::Key::Paste, pressed: true, .. })))
+}
+/// What a paste can attach: files copied in the file manager, or an image (a screenshot, an image
+/// copied in a browser).
+pub(crate) enum Pasted { Files(Vec<std::path::PathBuf>), Png(Vec<u8>) }
+pub(crate) fn clipboard_paste() -> Option<Pasted> {
+    if let Some(f) = clipboard_files() { return Some(Pasted::Files(f)); }
+    clipboard_png().map(Pasted::Png)
+}
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn clipboard_files() -> Option<Vec<std::path::PathBuf>> { None }
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn clipboard_files() -> Option<Vec<std::path::PathBuf>> {
+    let mut cb = arboard::Clipboard::new().ok()?;
+    let f: Vec<std::path::PathBuf> = cb.get().file_list().ok()?.into_iter().filter(|p| p.is_file()).collect();
+    (!f.is_empty()).then_some(f)
+}
+/// A pasted image saved as a file (named by its content, so pasting it again reuses the file).
+pub(crate) fn pasted_png_file(node: &Node, png: &[u8]) -> Option<std::path::PathBuf> {
+    let dir = node.image_cache_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    let p = dir.join(format!("pasted-{}.png", &blake3::hash(png).to_hex()[..20]));
+    if std::fs::metadata(&p).map_or(true, |m| m.len() != png.len() as u64) { std::fs::write(&p, png).ok()?; }
+    Some(p)
 }
 
 /// An image on the clipboard, as PNG (desktop only for now).

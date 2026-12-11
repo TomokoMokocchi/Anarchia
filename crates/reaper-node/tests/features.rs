@@ -130,7 +130,9 @@ async fn attachments_p2p_from_original_path() {
     friends(&a, &b).await;
     let (aid, bid) = (a.my_id(), b.my_id());
 
-    // A 700 KB document: over Bob's auto-download limit for "other" (0) -> manual.
+    // A 700 KB document with Bob's auto-download for "other" files off -> a manual download.
+    // (The default auto-downloads up to 20 MB of anything since the storage-aware defaults.)
+    let mut s = b.settings(); s.auto_download.other = 0; b.set_settings(s);
     let doc = files.path().join("report.bin");
     let bytes: Vec<u8> = (0..700_000u32).map(|i| (i * 7 % 251) as u8).collect();
     std::fs::write(&doc, &bytes).unwrap();
@@ -672,7 +674,7 @@ async fn host_cloud_image_downloads_while_host_offline() {
 
     // The member learns about it (the message body rides the bulletin) and sees it IS cloud-backed.
     let att_of = || mem.server_messages(sid, ann).iter().flat_map(|m| reaper_core::server::ServerAtt::split(&m.body).1).find(|a| a.name == "big.png");
-    wait_until("member sees the cloud attachment", || att_of().map_or(false, |a| a.cloud.is_some())).await;
+    wait_until("member sees the cloud attachment", || att_of().map_or(false, |a| a.cloud_ready().is_some())).await;
 
     // Host offline: the file can only come from the host's cloud now.
     host.shutdown();

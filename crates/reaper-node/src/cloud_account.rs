@@ -166,7 +166,12 @@ impl Inner {
             // Friend codes stay: the main address (and its key) comes along, so they keep working.
             st.outbox_ep = None;
             for c in st.contacts.values_mut() { c.backup = false; c.my_backup = None; c.backup_digest = None; c.backup_error = None; c.queue.clear(); }
-            st.ext7.kv.remove(ON); st.ext7.kv.remove(DIGEST); st.ext7.kv.remove(AT); st.ext7.kv.remove(PASS_KEY);
+            st.ext7.kv.remove(ON); st.ext7.kv.remove(DIGEST); st.ext7.kv.remove(AT); st.ext7.kv.remove(PASS_KEY); st.ext7.kv.remove(CHECKED);
+            // Bookkeeping that changes by itself while the app just sits there (who's been synced
+            // when, the last-read digest of friends' cloud files): left out, or every idle sync made
+            // the copy "changed" and uploaded it again. A device restoring from the copy re-syncs anyway.
+            for s in st.servers.iter_mut() { s.synced.clear(); }
+            for c in st.contacts.values_mut() { c.their_digest = None; }
             st.ext7.kv.remove(crate::account::RESTORE_PENDING);
             crate::devices::strip_device_local(&mut st);
             // What the user chose to leave out (Cloud screen / Settings).

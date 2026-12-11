@@ -447,6 +447,18 @@ impl App {
                 let hint = if !self.srv_tray.is_empty() { tr("Add a message (optional)…").to_string() }
                     else if group { trf("Message {group}", &[("group", &crate::ui_home::group_title(&s.name))]) } else { trf("Message #{channel}", &[("channel", &chan.name)]) };
                 let r = ui.add(egui::TextEdit::multiline(&mut self.input).id(egui::Id::new("srv-input")).desired_rows(1).hint_text(hint).frame(false).desired_width(f32::INFINITY));
+                // Ctrl+V with files or an image on the clipboard: into the tray, sent with the next message.
+                if r.has_focus() && crate::ui_chat::paste_pressed(ui) {
+                    let files = match crate::ui_chat::clipboard_paste() {
+                        Some(crate::ui_chat::Pasted::Files(f)) => f,
+                        Some(crate::ui_chat::Pasted::Png(png)) => crate::ui_chat::pasted_png_file(node, &png).into_iter().collect(),
+                        None => vec![],
+                    };
+                    for p in files {
+                        if self.srv_tray.len() < reaper_core::server::SERVER_CLOUD_ATTS { if !self.srv_tray.contains(&p) { self.srv_tray.push(p); } }
+                        else { self.toast(trf("{n} files at most per message", &[("n", &reaper_core::server::SERVER_CLOUD_ATTS.to_string())])); break; }
+                    }
+                }
                 let has_tray = !self.srv_tray.is_empty();
                 if send && (!self.input.trim().is_empty() || has_tray) {
                     let text = std::mem::take(&mut self.input);

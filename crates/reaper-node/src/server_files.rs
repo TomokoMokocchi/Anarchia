@@ -45,11 +45,14 @@ impl Node {
     /// so instead of the file silently ending up P2P-only).
     pub async fn post_server_file(&self, id: ServerId, ch: ChannelId, path: &Path, caption: &str, cloud: bool) -> Result<bool, NodeError> {
         let a = self.build_server_att(id, path).await?;
-        let body = if caption.trim().is_empty() { a.line() } else { format!("{}\n{}", caption.trim(), a.line()) };
         // Post appears instantly over P2P; the cloud upload (many slow Tor round-trips) runs in the
         // background and attaches its locator to this message when done (see spawn_cloud_atts). Blocking
-        // the post on it is what made "Post" look like it did nothing.
+        // the post on it is what made "Post" look like it did nothing. Until then the attachment says
+        // "going to the cloud", so members wait for that copy instead of dialing my device.
         let want = cloud && self.inner.cloud_att_allowed(id, ch, path);
+        let mut shown = a.clone();
+        if want { shown.cloud = Some(ServerAtt::pending_endpoint()); }
+        let body = if caption.trim().is_empty() { shown.line() } else { format!("{}\n{}", caption.trim(), shown.line()) };
         // Marked before posting: the post republishes the bulletin, which must not carry this image too.
         if want { self.inner.servers_rt.cloud_pending.lock().unwrap().insert(a.id); }
         let mid = match self.post(id, ch, &body) { Ok(m) => m, Err(e) => { self.inner.servers_rt.cloud_pending.lock().unwrap().remove(&a.id); return Err(e); } };
@@ -65,8 +68,12 @@ impl Node {
         let mut lines = vec![];
         let mut to_cloud: Vec<([u8; 16], PathBuf)> = vec![];
         for p in paths.iter().take(reaper_core::server::SERVER_CLOUD_ATTS) {
-            let a = self.build_server_att(id, p).await?;
-            if cloud && self.inner.cloud_att_allowed(id, ch, p) { to_cloud.push((a.id, p.clone())); }
+            let mut a = self.build_server_att(id, p).await?;
+            // (cloud_att_allowed counts the cloud slots already used, these included.)
+            if cloud && self.inner.cloud_att_allowed(id, ch, p) && to_cloud.len() + self.inner.cloud_atts_in(id) < reaper_core::server::SERVER_CLOUD_ATTS {
+                to_cloud.push((a.id, p.clone()));
+                a.cloud = Some(ServerAtt::pending_endpoint());
+            }
             lines.push(a.line());
         }
         let mut body = String::new();
@@ -179,6 +186,7 @@ impl Inner {
         let Some(s) = st.servers.iter().find(|s| s.file.id() == id) else { return 0 };
         let mut ids = std::collections::HashSet::new();
         for m in s.file.messages.iter().filter(|m| m.author == me) {
+            // (Uploads still under way count: their slot is taken.)
             for a in ServerAtt::split(&m.body).1.into_iter().filter(|a| a.cloud.is_some()) { ids.insert(a.id); }
         }
         ids.len()
@@ -220,29 +228,64 @@ impl Inner {
     /// cloud locator to the message so members can fetch it from the cloud. Keeps the UI instant: the
     /// message is already posted P2P; this only adds the cloud copy when it's ready.
     pub(crate) fn spawn_cloud_atts(self: std::sync::Arc<Self>, id: ServerId, mid: [u8; 16], atts: Vec<([u8; 16], PathBuf)>) {
+        { let mut p = self.servers_rt.cloud_pending.lock().unwrap(); for (a, _) in &atts { p.insert(*a); } }
         tokio::spawn(async move {
-            let mut eps: std::collections::HashMap<[u8; 16], reaper_core::mailbox::Endpoint> = std::collections::HashMap::new();
+            // Each attachment's outcome: Some = in the cloud now, None = failed (it stays P2P).
+            let mut eps: std::collections::HashMap<[u8; 16], Option<reaper_core::mailbox::Endpoint>> = std::collections::HashMap::new();
             let ids: Vec<[u8; 16]> = atts.iter().map(|x| x.0).collect();
             for (aid, path) in atts {
                 let a = self.st().ext6.local_atts.get(&aid).map(|x| x.2.clone());
-                let Some(a) = a else { continue };
-                match self.upload_server_att(id, &a, &path).await {
-                    Ok(Some(ep)) => { eps.insert(aid, ep); }
-                    Ok(None) => {}
-                    Err(e) => tracing::warn!("cloud upload for server file {}: {e} (it stays P2P)", a.name),
+                let r = match a {
+                    None => None,
+                    Some(a) => match self.upload_server_att(id, &a, &path).await {
+                        Ok(ep) => ep,
+                        Err(e) => { tracing::warn!("cloud upload for server file {}: {e} (it stays P2P)", a.name); None }
+                    },
+                };
+                eps.insert(aid, r);
+            }
+            // Done either way: a failed one rides the bulletin again, like any P2P image.
+            { let mut p = self.servers_rt.cloud_pending.lock().unwrap(); for a in &ids { p.remove(a); } }
+            self.attach_cloud_to_msg(id, mid, eps).await;
+        });
+    }
+
+    /// My posts whose cloud upload never finished (the app was closed meanwhile): upload them again, or,
+    /// if the file is gone, say so (members then stop waiting for a cloud copy).
+    pub(crate) fn resume_cloud_atts(self: &std::sync::Arc<Self>) {
+        let me = self.identity.public();
+        let todo: Vec<(ServerId, [u8; 16], Vec<([u8; 16], PathBuf)>, Vec<[u8; 16]>)> = {
+            let st = self.st();
+            let busy = self.servers_rt.cloud_pending.lock().unwrap().clone();
+            let mut v = vec![];
+            for s in st.servers.iter().filter(|s| !s.left && s.file.meta.owner == me) {
+                for m in s.file.messages.iter().filter(|m| m.author == me) {
+                    let pend: Vec<ServerAtt> = ServerAtt::split(&m.body).1.into_iter().filter(|a| a.cloud_pending() && !busy.contains(&a.id)).collect();
+                    if pend.is_empty() { continue; }
+                    let (mut up, mut gone) = (vec![], vec![]);
+                    for a in pend {
+                        match st.ext6.local_atts.get(&a.id).filter(|x| std::fs::metadata(&x.1).map_or(false, |md| md.len() == a.size)) {
+                            Some(x) => up.push((a.id, x.1.clone())),
+                            None => gone.push(a.id),
+                        }
+                    }
+                    v.push((s.file.id(), m.id, up, gone));
                 }
             }
-            // Done (uploaded or failed): a failed one rides the bulletin again, like any P2P image.
-            let failed = ids.iter().any(|a| !eps.contains_key(a));
-            { let mut p = self.servers_rt.cloud_pending.lock().unwrap(); for a in &ids { p.remove(a); } }
-            if !eps.is_empty() { self.attach_cloud_to_msg(id, mid, eps).await; }
-            else if failed { let _ = self.publish_bulletin(id).await; }
-        });
+            v
+        };
+        for (id, mid, up, gone) in todo {
+            if !gone.is_empty() {
+                let i = self.clone();
+                tokio::spawn(async move { i.attach_cloud_to_msg(id, mid, gone.into_iter().map(|g| (g, None)).collect()).await; });
+            }
+            if !up.is_empty() { self.clone().spawn_cloud_atts(id, mid, up); }
+        }
     }
 
     /// Re-sign my already-posted message with the cloud locator(s) filled in, then re-publish so
     /// members adopt the cloud copy (merge's cloud-upgrade rule replaces their P2P-only copy).
-    async fn attach_cloud_to_msg(self: &std::sync::Arc<Self>, id: ServerId, mid: [u8; 16], eps: std::collections::HashMap<[u8; 16], reaper_core::mailbox::Endpoint>) {
+    async fn attach_cloud_to_msg(self: &std::sync::Arc<Self>, id: ServerId, mid: [u8; 16], eps: std::collections::HashMap<[u8; 16], Option<reaper_core::mailbox::Endpoint>>) {
         let me = self.identity.public();
         {
             let mut st = self.st();
@@ -250,15 +293,21 @@ impl Inner {
             let Some(old) = s.file.messages.iter().find(|m| m.id == mid && m.author == me).cloned() else { return };
             let (text, mut atts) = reaper_core::server::ServerAtt::split(&old.body);
             let mut changed = false;
-            for a in atts.iter_mut() { if a.cloud.is_none() { if let Some(ep) = eps.get(&a.id) { a.cloud = Some(ep.clone()); changed = true; } } }
+            for a in atts.iter_mut() {
+                if a.cloud.is_some() && !a.cloud_pending() { continue; }
+                if let Some(r) = eps.get(&a.id) { if &a.cloud != r { a.cloud = r.clone(); changed = true; } }
+            }
             if !changed { return; }
             let mut body = text.trim_end().to_string();
             for a in &atts { if !body.is_empty() { body.push('\n'); } body.push_str(&a.line()); }
             let nm = old.resigned(&self.identity, body);
             if let Some(x) = s.file.messages.iter_mut().find(|m| m.id == mid) { *x = nm; }
-            for a in &atts { if let Some(ep) = &a.cloud { if let Some(la) = st.ext6.local_atts.get_mut(&a.id) { la.2.cloud = Some(ep.clone()); } } }
+            for a in &atts { if let Some(ep) = a.cloud_ready() { if let Some(la) = st.ext6.local_atts.get_mut(&a.id) { la.2.cloud = Some(ep.clone()); } } }
         }
         self.save();
+        // A change like any other: members I'm connected to get the updated message over P2P now,
+        // instead of only from the bulletin they read every couple of minutes.
+        self.touch_pub(id);
         self.emit(Event::Server(id));
         // Re-publish my bulletin so offline/online members pick up the cloud locator from it - right
         // away, not after the usual spacing (once per post, so it can't turn into a storm).
@@ -373,12 +422,15 @@ impl Inner {
         if let Some(p) = { let st = self.st(); st.ext6.got_atts.get(&a.id).cloned().or_else(|| st.ext6.local_atts.get(&a.id).map(|x| x.1.clone())) } {
             if p.exists() { self.st().ext6.got_atts.insert(a.id, p); self.save(); self.files.progress.lock().unwrap().remove(&a.id); return Ok(()); }
         }
+        // Still uploading to the poster's cloud: that's where it comes from (the post updates when it's
+        // there). Dialing the poster's device instead is what failed and stuck.
+        if a.cloud_pending() { return Err(NodeError::other("still uploading to the poster's cloud")); }
         let dir = self.st().settings.attachments_dir.clone();
         std::fs::create_dir_all(&dir)?;
         let safe: String = a.name.chars().map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() { '_' } else { c }).collect();
         let target = unique_path(&dir, if safe.trim().is_empty() { "file" } else { &safe });
         self.files.progress.lock().unwrap().insert(a.id, (0, a.size));
-        if let Some(ep) = &a.cloud {
+        if let Some(ep) = a.cloud_ready() {
             // Size-aware: never pull a file bigger than the agreed ceiling, and stream it to disk a
             // window at a time (whole file never in memory, so it scales to very large files).
             if a.size > reaper_core::server::SERVER_CLOUD_MAX { self.files.progress.lock().unwrap().remove(&a.id); return Err(NodeError::other("that cloud file is too big")); }

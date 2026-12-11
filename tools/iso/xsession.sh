@@ -33,9 +33,13 @@ force_mode() {
   xrandr --addmode "$o" "$name" 2>/dev/null || true
   printf '%s' "$name"
 }
+cur_mode() { xrandr 2>/dev/null | awk '/\*/{print $1; exit}' | sed 's/_.*//'; }
 apply_res() {
   o=$(out); [ -n "$o" ] || return
   want=""; [ -f "$DISPLAY_CONF" ] && want=$(cat "$DISPLAY_CONF" 2>/dev/null)
+  # Already right: leave it alone (re-setting the same mode every few seconds flickers on some GPUs).
+  if [ -n "$want" ] && [ "$(cur_mode)" = "$want" ]; then return; fi
+  if [ -z "$want" ] && [ -n "$(native_mode)" ] && [ "$(cur_mode)" = "$(native_mode)" ]; then return; fi
   if [ -n "$want" ]; then
     if xrandr 2>/dev/null | grep -qw "$want"; then
       xrandr --output "$o" --mode "$want" 2>/dev/null && return

@@ -857,7 +857,12 @@ impl Inner {
             st.servers.iter().filter(|s| !s.left && s.file.meta.owner != me).filter_map(|s| {
                 let (ep, key, _) = st.ext.server_keys.get(&s.file.id())?.bulletin.clone()?;
                 let id = s.file.id();
-                let every = if self.fast() { 1 } else { BULLETIN_POLL_SECS };
+                // The host is uploading something to the cloud for a recent post: look again soon, so
+                // its cloud copy shows up in seconds rather than minutes.
+                let waiting = s.file.messages.iter().rev().take(50).any(|m| m.author == s.file.meta.owner && server::ServerAtt::split(&m.body).1.iter().any(|a| a.cloud_pending()));
+                // (Servers not on screen: every 5 minutes.)
+                let on_screen = self.threads.viewing.lock().unwrap().map_or(false, |v| v.0 == id);
+                let every = if self.fast() { 1 } else if waiting { 15 } else if on_screen { BULLETIN_POLL_SECS } else { BULLETIN_POLL_SECS * 5 / 2 };
                 if polled.get(&id).map_or(false, |p| t.saturating_sub(*p) < every) { return None; }
                 polled.insert(id, t);
                 Some((id, s.file.meta.owner, ep, key))
@@ -1071,7 +1076,7 @@ impl Inner {
             // Only an actual mention of me notifies for a server. Plain messages and thread replies
             // no longer push a notification — they still show as unread and in the thread inbox.
             // Suppress during the startup grace window so reopening doesn't re-pop old mentions.
-            if self.in_startup_grace() { break; }
+            if self.startup_catchup(m.sent_at) { continue; }
             let ping = pings(&m.body) && !blocked.contains(&m.author);
             if ping { self.emit(Event::Notify { title: format!("{} — {}", name, m.author_name), body: { let (t, atts) = server::ServerAtt::split(&m.body); let mut b = t; for x in atts { b.push_str(&format!(" 📎 {}", x.name)); } b.trim().chars().take(140).collect() }, ping }); }
         }
