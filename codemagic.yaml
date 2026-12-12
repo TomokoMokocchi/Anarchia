@@ -34,9 +34,13 @@ workflows:
       - name: Anarchia.app and Anarchia.dmg
         script: |
           source "$HOME/.cargo/env"
-          bash tools/mac/build-mac.sh
+          mkdir -p dist
+          # Kept as an artifact: Codemagic's API doesn't give step logs, and this step fails now and then.
+          set -o pipefail
+          bash tools/mac/build-mac.sh 2>&1 | tee dist/mac-build.log
     artifacts:
       - dist/Anarchia.dmg
+      - dist/mac-build.log
 
   ios-app:
     name: iOS app (.ipa + simulator)
