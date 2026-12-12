@@ -119,11 +119,12 @@ async fn unreachable_inviter_and_blocking() {
     let (a, _ea) = start(&net, da.path(), "Alice", "alice.onion");
     let (b, _eb) = start(&net, db.path(), "Bob", "bob.onion");
 
-    // Inviter offline: add_friend fails cleanly and leaves nothing behind.
+    // Inviter offline: the request is kept as a waiting request (sent when she's back).
     let invite = a.create_invite(None, 300).unwrap();
     net.take_offline("alice.onion");
-    assert!(matches!(b.add_friend(&invite, None).await, Err(NodeError::Transport(_))));
-    assert!(b.contacts().is_empty());
+    let aid = b.add_friend(&invite, None).await.unwrap();
+    assert!(b.request_waiting(aid));
+    assert!(b.contacts().iter().any(|c| c.id == aid && c.request == FriendState::Outgoing));
     a.shutdown(); b.shutdown();
 
     let (dc, dd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

@@ -1662,7 +1662,8 @@ async fn offline_request_retried_p2p_across_restarts() {
     let (aid, bid) = (a.my_id(), b.my_id());
     let inv = a.create_invite(None, 3600).unwrap();
     a.shutdown(); net.take_offline("or1.onion");
-    assert!(matches!(b.add_friend(&inv, None).await, Err(NodeError::Transport(_))), "Ann is offline");
+    let kept = b.add_friend(&inv, None).await.unwrap();
+    assert!(b.request_waiting(kept), "Ann is offline: the request waits");
     b.queue_friend_request(&inv, None).unwrap();
     // Ben goes away and comes back: the request is still waiting.
     b.shutdown(); net.take_offline("or2.onion");
@@ -1674,7 +1675,7 @@ async fn offline_request_retried_p2p_across_restarts() {
     wait_until("Ann gets Ben's request", || a.contacts().iter().any(|c| c.id == bid && c.request == FriendState::Incoming)).await;
     a.accept_friend(bid).unwrap();
     wait_until("Ben sees it accepted", || b.contacts().iter().any(|c| c.id == aid && c.request == FriendState::Accepted)).await;
-    assert!(b.queued_requests().is_empty());
+    wait_until("nothing waiting any more", || b.queued_requests().is_empty()).await;
     a.shutdown(); b.shutdown();
 }
 
@@ -1933,4 +1934,72 @@ async fn deleted_identity_is_wiped_from_friends() {
     wait_until("Bob shows Ann as a deleted user", || b.contacts().iter().any(|c| c.id == aid && c.name == reaper_node::deletion::DELETED_NAME)).await;
     wait_until("Bob wiped Ann's messages", || b.messages(aid).is_empty()).await;
     b.shutdown();
+}
+
+/// No cloud anywhere. Bo sends Ann a request while Ann is offline: it's kept and gets through when
+/// she's back, even though her 2-second friend string expired meanwhile (it was used in time).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_to_someone_offline_arrives_when_they_are_back() {
+    let net = MemNet::new();
+    let (adir, bdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, _ae) = start(&net, adir.path(), "Ann", "off-a.onion");
+    let (b, _be) = start(&net, bdir.path(), "Bo", "off-b.onion");
+    a.transport_ready(); b.transport_ready();
+    let inv = a.create_invite(None, 2).unwrap();
+    let aid = a.my_id();
+    a.shutdown(); drop(a); net.take_offline("off-a.onion");
+
+    let id = b.add_friend(&inv, None).await.expect("kept, not refused");
+    assert_eq!(id, aid);
+    assert!(b.request_waiting(aid), "waiting to get through");
+    tokio::time::sleep(Duration::from_secs(3)).await; // her string has expired by now
+
+    let (a, _ae) = start(&net, adir.path(), "Ann", "off-a.onion");
+    a.transport_ready();
+    wait_until("Ann gets the request", || a.contacts().iter().any(|c| c.id == b.my_id() && c.request == FriendState::Incoming)).await;
+    wait_until("Bo knows it arrived", || !b.request_waiting(aid)).await;
+    a.accept_friend(b.my_id()).unwrap();
+    wait_until("Bo sees they're friends", || b.contacts().iter().any(|c| c.id == aid && c.request == FriendState::Accepted)).await;
+    a.shutdown(); b.shutdown();
+}
+
+/// No cloud anywhere, and they're never online at the same time for a while: the request waits
+/// through both going offline; the acceptance waits through the requester being offline; both
+/// see they're friends and can talk once they're on together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_and_accept_survive_both_being_offline() {
+    let net = MemNet::new();
+    let (adir, bdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, _ae) = start(&net, adir.path(), "Ann", "both-a.onion");
+    let (b, _be) = start(&net, bdir.path(), "Bo", "both-b.onion");
+    a.transport_ready(); b.transport_ready();
+    let (aid, bid) = (a.my_id(), b.my_id());
+    let inv = a.create_invite(None, 2).unwrap();
+    a.shutdown(); drop(a); net.take_offline("both-a.onion");
+    b.add_friend(&inv, None).await.unwrap();
+    // Bo goes offline too; Ann comes on alone for a bit (nothing to get), then goes again.
+    b.shutdown(); drop(b); net.take_offline("both-b.onion");
+    let (a, _ae) = start(&net, adir.path(), "Ann", "both-a.onion"); a.transport_ready();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!a.contacts().iter().any(|c| c.id == bid), "nothing could arrive yet");
+    a.shutdown(); drop(a); net.take_offline("both-a.onion");
+    // Later both are on: the request gets through.
+    let (b, _be) = start(&net, bdir.path(), "Bo", "both-b.onion"); b.transport_ready();
+    let (a, _ae) = start(&net, adir.path(), "Ann", "both-a.onion"); a.transport_ready();
+    wait_until("Ann gets the request", || a.contacts().iter().any(|c| c.id == bid && c.request == FriendState::Incoming)).await;
+    wait_until("Bo knows it arrived", || !b.request_waiting(aid)).await;
+    // Bo goes offline; Ann accepts while he's away, then goes offline herself.
+    b.shutdown(); drop(b); net.take_offline("both-b.onion");
+    a.accept_friend(bid).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    a.shutdown(); drop(a); net.take_offline("both-a.onion");
+    // Both back: Bo learns they're friends, and messages go both ways.
+    let (b, _be) = start(&net, bdir.path(), "Bo", "both-b.onion"); b.transport_ready();
+    let (a, _ae) = start(&net, adir.path(), "Ann", "both-a.onion"); a.transport_ready();
+    wait_until("Bo sees they're friends", || b.contacts().iter().any(|c| c.id == aid && c.request == FriendState::Accepted)).await;
+    b.send_text(aid, "hi Ann", None).await.unwrap();
+    wait_until("Ann gets it", || a.messages(bid).iter().any(|m| m.body == "hi Ann")).await;
+    a.send_text(bid, "hi Bo", None).await.unwrap();
+    wait_until("Bo gets it", || b.messages(aid).iter().any(|m| m.body == "hi Bo")).await;
+    a.shutdown(); b.shutdown();
 }

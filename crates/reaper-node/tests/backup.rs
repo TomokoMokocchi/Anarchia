@@ -380,8 +380,11 @@ async fn friend_request_left_in_the_cloud() {
     assert!(b.node.friend_inbox_of(&code, None).is_some(), "the code carries the inbox");
     // Ann is offline: Tor can't reach her.
     net.take_offline("fa1.onion");
-    assert!(b.node.add_friend(&code, None).await.is_err());
+    // The request is kept (resent over Tor until she's back) and also left in her cloud.
+    let kept = b.node.add_friend(&code, None).await.unwrap();
+    assert!(b.node.request_waiting(kept));
     let aid = b.node.request_via_cloud(&code, None).await.unwrap();
+    assert_eq!(aid, kept, "the same request goes in her cloud");
     assert!(b.node.picked(&b.node.friend_inbox_of(&code, None).unwrap().locator), "the picked file is remembered");
     assert!(b.node.contacts().iter().any(|c| c.id == aid && c.request == reaper_node::FriendState::Outgoing));
     // Ann comes back: the request is waiting.
@@ -405,7 +408,10 @@ async fn waiting_friend_requests_get_through() {
     wait_until("inboxes exist", || a.node.friend_inbox().is_some() && c.node.friend_inbox().is_some()).await;
     let (code_a, code_c) = (a.node.create_invite_full(None, 0, false, true, "").unwrap(), c.node.create_invite_full(None, 0, false, true, "").unwrap());
     net.take_offline("qa1.onion"); net.take_offline("qc1.onion");
-    assert!(b.node.add_friend(&code_a, None).await.is_err());
+    // They're offline: the requests are kept (and resent until they get through).
+    let aid = b.node.add_friend(&code_a, None).await.unwrap();
+    let cid = b.node.add_friend(&code_c, None).await.unwrap();
+    assert!(b.node.request_waiting(aid) && b.node.request_waiting(cid));
     b.node.queue_friend_request(&code_a, None).unwrap();
     b.node.queue_friend_request(&code_c, None).unwrap();
     assert_eq!(b.node.queued_requests().len(), 2);
@@ -415,7 +421,7 @@ async fn waiting_friend_requests_get_through() {
     // Ben links Google Drive and picked Cat's inbox once: it's left in Cat's cloud while she's away.
     b.node.set_backup_store(Some(cloud.store("Ben")));
     b.node.remember_pick(&b.node.friend_inbox_of(&code_c, None).unwrap().locator);
-    wait_until("left in Cat's cloud", || b.node.contacts().iter().any(|x| x.id == c.node.my_id())).await;
+    wait_until("left in Cat's cloud", || b.node.queued_requests().iter().any(|r| r.id == cid && r.left_in_cloud) || b.node.queued_requests().iter().all(|r| r.id != cid)).await;
     net.bring_back("qc1.onion");
     wait_until("Cat gets it when she's back", || c.node.contacts().iter().any(|x| x.id == b.node.my_id())).await;
     wait_until("nothing waiting any more", || b.node.queued_requests().is_empty()).await;

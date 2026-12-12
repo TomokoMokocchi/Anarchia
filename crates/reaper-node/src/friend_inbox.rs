@@ -53,6 +53,22 @@ impl Node {
         let my_onion = i.transport.onion();
         if my_onion.is_empty() { return Err(NodeError::NotReady); }
         let t = now();
+        // A request I already made (they were offline): the same one goes in their cloud. It was
+        // made while their string was valid, so the string may have expired since.
+        let saved: Option<(PublicId, reaper_core::session::Hello)> = Invite::decode(friend_string, passphrase, 0).ok().and_then(|inv| {
+            let st = i.st();
+            let waiting = st.contacts.get(&inv.id).map_or(false, |c| c.request == FriendState::Outgoing && !c.blocked);
+            if waiting { st.ext7.get(&crate::node::hello_out_key_pub(&inv.id)).map(|h| (inv.id, h)) } else { None }
+        });
+        if let Some((id, hello)) = saved {
+            let inv = Invite::decode(friend_string, passphrase, 0)?;
+            if !i.comments_allowed() { return Ok(id); }
+            let ep = inv.inbox.clone().ok_or(NodeError::other("this friend string has no cloud inbox: it only works while its owner is online"))?;
+            let store = i.store.read().unwrap().clone().ok_or(NodeError::other("link Google Drive first (Settings > Cloud backups)"))?;
+            store.comment_on(&ep, &seal_cloud_request(&inv, &hello)).await.map_err(|e| NodeError::other(e.to_string()))?;
+            self.remember_pick(&ep.locator);
+            return Ok(id);
+        }
         let inv = Invite::decode(friend_string, passphrase, t)?;
         if inv.id == i.identity.public() { return Err(NodeError::SelfInvite); }
         match i.st().contacts.get(&inv.id) {
@@ -123,24 +139,29 @@ impl Node {
 impl Inner {
     /// Waiting friend requests: done once we're friends (or they answered); otherwise try Tor, and
     /// their cloud if I can comment there (Google Drive linked, their file picked before).
+    pub(crate) async fn retry_queued_requests_pub(self: &Arc<Self>) { self.retry_queued_requests().await }
     async fn retry_queued_requests(self: &Arc<Self>) {
         let q: Vec<QueuedRequest> = {
             // Already out (or we're friends), maybe while an attempt is still waiting for their answer: done.
             let mut st = self.st();
             let q: Vec<QueuedRequest> = st.ext7.get("queued_requests").unwrap_or_default();
-            let left: Vec<QueuedRequest> = q.iter().filter(|r| !st.contacts.get(&r.id).map_or(false, |c| c.request != FriendState::Removed)).cloned().collect();
+            let answered = |id: &PublicId| st.contacts.get(id).map_or(false, |c| c.request != FriendState::Removed) && !st.ext7.kv.contains_key(&crate::node::hello_out_key_pub(id));
+            let left: Vec<QueuedRequest> = q.iter().filter(|r| !answered(&r.id)).cloned().collect();
             if left.len() != q.len() { st.ext7.set("queued_requests", &left); drop(st); self.save(); }
             left
         };
         // Each request on its own: someone who's online but slow to answer (a handshake can wait
         // up to 30 s, dialing over Tor longer) mustn't hold up the others. One attempt per request at a time.
         for mut r in q {
-            if !self.queue_busy.lock().unwrap().insert(r.id) { continue; }
+            if !self.queued_busy.lock().unwrap().insert(r.id) { continue; }
             let (me, node) = (self.clone(), Node { inner: self.clone() });
             tokio::spawn(async move {
                 let pending = |me: &Arc<Inner>, id| me.st().contacts.get(&id).map_or(false, |c| c.request != FriendState::Removed);
-                // A request is out (or we're friends): Tor takes it from here.
-                let mut done = pending(&me, r.id) || node.add_friend(&r.code, r.passphrase.as_deref()).await.is_ok();
+                // It reached them (they answered), or we're friends: done. A request made while they
+                // were offline is resent over Tor by `retry_unanswered_requests`; here it's also left
+                // in their cloud when that's possible.
+                let answered = |me: &Arc<Inner>, id| pending(me, id) && !me.st().ext7.kv.contains_key(&crate::node::hello_out_key_pub(&id));
+                let mut done = answered(&me, r.id) || (!pending(&me, r.id) && node.add_friend(&r.code, r.passphrase.as_deref()).await.is_ok() && answered(&me, r.id));
                 if !done {
                     let gdrive = me.store.read().unwrap().as_ref().map_or(false, |s| s.provider() == "gdrive" || s.provider() == "mem");
                     let can_cloud = !r.left_in_cloud && gdrive && r.inbox.as_ref().map_or(false, |ep| node.picked(&ep.locator));
@@ -156,7 +177,7 @@ impl Inner {
                     st.ext7.set("queued_requests", &now_q);
                 }
                 me.save();
-                me.queue_busy.lock().unwrap().remove(&r.id);
+                me.queued_busy.lock().unwrap().remove(&r.id);
             });
         }
     }
@@ -174,8 +195,7 @@ impl Inner {
             if t.saturating_sub(*at) < every { return; }
             *at = t;
         }
-        self.retry_queued_requests().await;
-        self.retry_unanswered_requests().await;
+        // (Requests waiting to get through are retried every minute from the maintenance loop.)
         let Some(store) = self.store.read().unwrap().clone() else { return };
         // Cloud backups switched off (master switch): nothing of mine goes to the cloud.
         if !self.st().settings.mailbox_enabled { return; }

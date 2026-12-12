@@ -655,6 +655,12 @@ impl App {
                     self.rt.spawn(async move {
                         let pass = (!p.is_empty()).then_some(p.as_str());
                         let r = match n.add_friend(&s, pass).await {
+                            // They're offline: the request is kept and sent as soon as they're online
+                            // (and, with a cloud inbox, can be left there too).
+                            Ok(id) if n.request_waiting(id) && !n.connected_to(id) => {
+                                let _ = n.queue_friend_request(&s, pass);
+                                Err(tr("They're offline right now. Your request is saved: it's sent as soon as they're online, or left in their cloud (see Waiting requests below).").to_string())
+                            }
                             Ok(id) => Ok(n.contacts().into_iter().find(|c| c.id == id).map(|c| c.name).unwrap_or_else(|| "friend".into())),
                             // They can't be reached right now: keep the request and keep trying.
                             Err(reaper_node::NodeError::Transport(_) | reaper_node::NodeError::NotReady) if n.queue_friend_request(&s, pass).is_ok() =>

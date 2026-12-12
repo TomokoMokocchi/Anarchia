@@ -147,6 +147,18 @@ pub struct NodeConfig {
     pub backup_grace_secs: Option<u64>,
 }
 
+/// How long after it expires a friend string still takes a request that was made in time but
+/// couldn't reach me (I was offline).
+pub(crate) const INVITE_GRACE_SECS: u64 = 30 * 86_400;
+/// Is my request to them still waiting to reach them (made while they were offline)?
+impl Node {
+    pub fn request_waiting(&self, id: PublicId) -> bool {
+        let st = self.inner.st();
+        st.contacts.get(&id).map_or(false, |c| c.request == FriendState::Outgoing) && st.ext7.kv.contains_key(&hello_out_key(&id))
+    }
+    /// Is a Tor stream to them up right now?
+    pub fn connected_to(&self, id: PublicId) -> bool { self.inner.conn_for(id).is_some() }
+}
 pub(crate) fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 /// Total size (bytes) of every file under a directory, following subfolders.
 fn dir_size(p: &Path) -> u64 {
@@ -228,6 +240,8 @@ pub(crate) struct Inner {
     pub(crate) inbox_at: Mutex<u64>,
     /// Waiting friend requests are being retried.
     pub(crate) queue_busy: Mutex<std::collections::HashSet<PublicId>>,
+    /// Waiting friend requests being retried (their own set: the hello resends use `queue_busy`).
+    pub(crate) queued_busy: Mutex<std::collections::HashSet<PublicId>>,
     pub(crate) gif_at: Mutex<u64>,
     /// My other devices: when each was last heard from (decides who writes the cloud).
     pub(crate) sib_alive: Mutex<HashMap<u32, u64>>,
@@ -343,7 +357,7 @@ impl Node {
             conns: Default::default(), presence: Default::default(), activities: Default::default(), my_activity: Default::default(),
             locks: Default::default(), retry: Default::default(), catchup: Default::default(), typing_sent: Default::default(), events: etx, cfg,
             next_conn: AtomicU64::new(1), shutdown: watch::channel(false).0,
-            store: RwLock::new(None), raw_store: RwLock::new(None), last_poll: Default::default(), friend_active: Default::default(), srv_list_at: Mutex::new(0), inbox_at: Mutex::new(0), queue_busy: Default::default(), gif_at: Mutex::new(0), sib_alive: Default::default(), sib_alive_sent: Mutex::new(0), was_writer: Default::default(), started_at: now(), repos_busy: Default::default(), gif_busy: Default::default(), gifs_pulled: Default::default(), sib_at: Mutex::new(0), sib_busy: Default::default(), ca_busy: Default::default(), old_copy_removed: Default::default(), comments_checked: Default::default(), restoring: Default::default(), to_scan: Mutex::new(None), backup_busy: AsyncMutex::new(()),
+            store: RwLock::new(None), raw_store: RwLock::new(None), last_poll: Default::default(), friend_active: Default::default(), srv_list_at: Mutex::new(0), inbox_at: Mutex::new(0), queue_busy: Default::default(), queued_busy: Default::default(), gif_at: Mutex::new(0), sib_alive: Default::default(), sib_alive_sent: Mutex::new(0), was_writer: Default::default(), started_at: now(), repos_busy: Default::default(), gif_busy: Default::default(), gifs_pulled: Default::default(), sib_at: Mutex::new(0), sib_busy: Default::default(), ca_busy: Default::default(), old_copy_removed: Default::default(), comments_checked: Default::default(), restoring: Default::default(), to_scan: Mutex::new(None), backup_busy: AsyncMutex::new(()),
             files: Default::default(), servers_rt: Default::default(), calls: Default::default(), voice: Default::default(), threads: Default::default(), repos: Default::default(), limits: Default::default(), pics: Default::default(), transfer: Mutex::new(None),
             open_conv: Default::default(), conv_seen: Default::default(), media_open: Default::default(),
             rt: tokio::runtime::Handle::current(),
@@ -449,7 +463,7 @@ impl Node {
         let enc = inv.encode_signed(passphrase, Some(&i.identity));
         {
             let mut st = i.st();
-            st.pending_invites.retain(|p| p.invite.expires_at >= t);
+            st.pending_invites.retain(|p| p.invite.expires_at.saturating_add(INVITE_GRACE_SECS) >= t);
             let key = inv.invite_x25519;
             st.pending_invites.push(PendingInvite { invite: inv, secret, reusable: reusable || permanent });
             let label: String = label.trim().chars().take(40).collect();
@@ -1443,7 +1457,9 @@ impl Inner {
         }
         let outcome: Result<PublicId, &'static str> = {
             let mut st = self.st();
-            st.pending_invites.retain(|p| p.invite.expires_at >= t);
+            // A string that expired still takes requests made while it was valid that couldn't
+            // reach me until now (I was offline): for INVITE_GRACE_SECS after it expired.
+            st.pending_invites.retain(|p| p.invite.expires_at.saturating_add(INVITE_GRACE_SECS) >= t);
             let found = st.pending_invites.iter().enumerate()
                 .find_map(|(i, p)| Session::accept(&p.secret, &p.invite.invite_x25519, &h).ok().map(|s| (i, s, p.reusable)));
             let existing = st.contacts.get(&h.id).map(|c| (c.blocked, c.request));
@@ -1779,7 +1795,7 @@ impl Inner {
         let (hello, session) = Session::initiate(&inv, &self.identity, &my_onion, &username, t)?;
 
         let io = timeout(DIAL_TIMEOUT, self.transport.connect(&inv.onion)).await
-            .map_err(|_| TransportError::Connect("timed out".into()))??;
+            .map_err(|_| TransportError::Connect("timed out".into())).and_then(|r| r);
 
         // They may have accepted the handshake even if we never hear back, so add the request now and
         // undo only on an explicit refusal. The hello is kept until they answer: if this attempt
@@ -1788,6 +1804,18 @@ impl Inner {
         c.request = FriendState::Outgoing;
         { let mut st = self.st(); st.contacts.insert(inv.id, c); st.ext7.set(&hello_out_key(&inv.id), &hello); }
         self.save();
+        // They're offline: the request is kept (made now, while their string is valid) and sent
+        // every minute until it gets through - however long that takes, across restarts.
+        let io = match io {
+            Ok(io) => io,
+            Err(e) => {
+                tracing::info!("friend request kept until they're online: {e}");
+                self.emit(Event::FriendAdded(inv.id));
+                let _ = self.send_profile(inv.id);
+                self.clone().show_profile_via_cloud(inv.id);
+                return Ok(inv.id);
+            }
+        };
         match self.hello_over(inv.id, io, hello).await {
             Ok(None) => {}
             r => {
@@ -1918,7 +1946,7 @@ impl Inner {
     async fn maintenance(self: Arc<Self>) {
         let mut tick = tokio::time::interval(self.cfg.tick.unwrap_or(Duration::from_secs(5)));
         let mut sd = self.shutdown.subscribe();
-        let (mut last_hb, mut last_sweep, mut last_srv, mut last_prof) = (0u64, 0u64, 0u64, 0u64);
+        let (mut last_hb, mut last_sweep, mut last_srv, mut last_prof, mut last_req) = (0u64, 0u64, 0u64, 0u64, 0u64);
         loop {
             tokio::select! { _ = tick.tick() => {}, _ = sd.wait_for(|v| *v) => break }
             let t = now();
@@ -1943,6 +1971,11 @@ impl Inner {
             }
             if t.saturating_sub(last_hb) >= HEARTBEAT_SECS { last_hb = t; self.heartbeat().await; }
             self.voice_tick();
+            // Friend requests that haven't reached them yet: try again (Tor only, every minute).
+            if t.saturating_sub(last_req) >= (if self.fast() { 1 } else { 60 }) {
+                last_req = t;
+                let i = self.clone(); tokio::spawn(async move { i.retry_unanswered_requests().await; i.retry_queued_requests_pub().await; });
+            }
             if t.saturating_sub(last_sweep) >= 60 { last_sweep = t; self.sweep_files(); self.sweep_messages(); self.clone().sweep_ephemeral(); self.sweep_deleted(); let i = self.clone(); tokio::spawn(async move { i.backup_everyone().await; }); }
             // Profiles from the cloud: once at start, then every 15 minutes - not every minute. Friends
             // I'm connected to send profile changes over Tor themselves, so only the others are read;
