@@ -306,8 +306,10 @@ impl SignInView {
     pub fn new(window: &impl wry::raw_window_handle::HasWindowHandle, url: &str, data: &std::path::Path) -> Result<SignInView, String> {
         // Kept on disk: a Google sign-in done here is still there next time.
         let mut ctx = Box::new(wry::WebContext::new(Some(data.to_path_buf())));
+        // Opened blank: the page loads only after the cookie settings below are in place (it used
+        // to start loading first, so Google's picker could come up before cookies were allowed).
         let view = wry::WebViewBuilder::new_with_web_context(&mut ctx)
-            .with_url(url)
+            .with_url("about:blank")
             .with_bounds(wry::Rect { position: wry::dpi::LogicalPosition::new(0, 0).into(), size: wry::dpi::LogicalSize::new(1, 1).into() })
             .with_visible(false)
             .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
@@ -323,6 +325,7 @@ impl SignInView {
                 if let Some(cm) = dm.cookie_manager() { cm.set_accept_policy(webkit2gtk::CookieAcceptPolicy::Always); }
             }
         }
+        view.load_url(url).map_err(|e| format!("couldn't open the sign-in window: {e}"))?;
         Ok(SignInView { view, url: url.to_string(), _ctx: ctx })
     }
     /// Go somewhere else in the same window (Google sign-in, then back).

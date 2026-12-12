@@ -1943,7 +1943,7 @@ impl Inner {
             }
             if t.saturating_sub(last_hb) >= HEARTBEAT_SECS { last_hb = t; self.heartbeat().await; }
             self.voice_tick();
-            if t.saturating_sub(last_sweep) >= 60 { last_sweep = t; self.sweep_files(); self.sweep_messages(); self.clone().sweep_ephemeral(); let i = self.clone(); tokio::spawn(async move { i.backup_everyone().await; }); }
+            if t.saturating_sub(last_sweep) >= 60 { last_sweep = t; self.sweep_files(); self.sweep_messages(); self.clone().sweep_ephemeral(); self.sweep_deleted(); let i = self.clone(); tokio::spawn(async move { i.backup_everyone().await; }); }
             // Profiles from the cloud: once at start, then every 15 minutes - not every minute. Friends
             // I'm connected to send profile changes over Tor themselves, so only the others are read;
             // my own file only matters when I have other devices that may have changed it.

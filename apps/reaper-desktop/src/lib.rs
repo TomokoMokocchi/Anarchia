@@ -76,8 +76,8 @@ pub enum FsKey { File([u8; 16]), Card(MsgId, usize) }
 #[derive(Clone)]
 pub enum TorStatus { Starting, Ready(String), Failed(String) }
 
-/// What the unlock screen is doing. `Pick` only appears on the live USB, where several separate
-/// identities can live side by side and you choose one before unlocking/creating.
+/// What the unlock screen is doing. `Pick`: the identity list (every device can keep several
+/// separate identities side by side; you choose one before unlocking/creating).
 #[derive(PartialEq, Clone, Copy)]
 pub enum Gate { Unlock, Create, Receive, Pick }
 
@@ -126,6 +126,9 @@ pub struct App {
     /// Live USB only: the base folder that holds the `identities/<name>` folders, and the
     /// new-identity label being typed on the picker screen.
     pub live_base: Option<PathBuf>, pub id_name: String,
+    /// Log out / delete: reopen at the identity list once this run has closed (desktop), and the
+    /// delete-identity dialog (Settings > My Account).
+    pub relaunch: bool, pub del: Option<IdDelete>,
     /// Live USB only: cached xrandr modes for the Settings resolution picker, the pinned choice
     /// (None = native/automatic), and whether the cache has been filled yet.
     pub disp_modes: Vec<(String, bool)>, pub disp_saved: Option<String>, pub disp_loaded: bool,
@@ -441,7 +444,8 @@ fn identity_slug(base: &Path, label: &str) -> String {
     name
 }
 
-/// Existing identities on the live USB: folder name + whether it already holds a vault.
+/// Existing identities: their folder names under `base/identities`. Off the live USB the first
+/// identity made on a device lives in `base` itself (where it always did): that one is "".
 fn list_identities(base: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(base.join("identities")).into_iter().flatten().flatten()
         .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false)
@@ -449,8 +453,52 @@ fn list_identities(base: &Path) -> Vec<String> {
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
     v.sort();
+    if !is_live() && reaper_node::state::vault_exists(base) { v.insert(0, String::new()); }
     v
 }
+/// The folder of identity `slug` ("" = the device's first identity, in `base` itself).
+fn identity_dir(base: &Path, slug: &str) -> PathBuf { if slug.is_empty() { base.to_path_buf() } else { base.join("identities").join(slug) } }
+/// The name the identity list shows: its display name (saved when it was last unlocked here), else the folder name.
+fn identity_label(base: &Path, slug: &str) -> String {
+    let saved = std::fs::read_to_string(identity_dir(base, slug).join(IDENTITY_LABEL)).ok().map(|s| s.trim().chars().take(64).collect::<String>()).filter(|s| !s.is_empty());
+    saved.unwrap_or_else(|| if slug.is_empty() { tr("My identity").to_string() } else { slug.to_string() })
+}
+const IDENTITY_LABEL: &str = "identity-label";
+/// Identities deleted from this device, removed when the app next starts (the closing run may still
+/// have its files open). One folder per line.
+const PENDING_DELETE: &str = "pending-delete";
+fn delete_pending_identities(base: &Path) {
+    let Ok(list) = std::fs::read_to_string(base.join(PENDING_DELETE)) else { return };
+    for line in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let dir = PathBuf::from(line);
+        if dir == base {
+            // The device's first identity lives in the base folder itself: everything but the other identities.
+            for e in std::fs::read_dir(base).into_iter().flatten().flatten() {
+                let n = e.file_name();
+                if n == "identities" || n == PENDING_DELETE { continue; }
+                let p = e.path();
+                let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+            }
+        } else if dir.starts_with(base.join("identities")) {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+    let _ = std::fs::remove_file(base.join(PENDING_DELETE));
+}
+
+/// Settings > My Account > delete this identity: the confirmation dialog.
+pub struct IdDelete {
+    /// Also wipe it from the cloud (only offered with cloud storage).
+    pub everywhere: bool,
+    pub name: String, pub pass: String, pub sure: bool,
+    /// How long friends keep its messages (index into `KEEP_CHOICES`).
+    pub keep: usize,
+    /// Pressed Delete once: the button now asks again.
+    pub armed: bool,
+    pub err: String,
+    pub result: Arc<Mutex<Option<Result<usize, String>>>>, pub running: bool,
+}
+pub const KEEP_CHOICES: [(u64, &str); 6] = [(0, "Right away"), (3600, "1 hour"), (86_400, "1 day"), (3 * 86_400, "3 days"), (7 * 86_400, "7 days"), (30 * 86_400, "30 days")];
 fn live_has_identities(base: &Path) -> bool { !list_identities(base).is_empty() }
 
 /// Build stamp of the live USB (date + git hash), written into the ISO by build-iso.sh. Shown on the
@@ -499,7 +547,7 @@ pub fn hexid(id: &PublicId) -> String { id.0.iter().map(|b| format!("{b:02x}")).
 impl App {
     fn new(cc: &eframe::CreationContext, rt: Arc<tokio::runtime::Runtime>) -> Self {
         *REPAINT.lock().unwrap() = Some(cc.egui_ctx.clone());
-        let mut app = Self::fresh(cc, rt);
+        let mut app = Self::fresh(&cc.egui_ctx, rt);
         // Phones: the app was closed but its engine kept running: pick it up again (no unlock).
         let kept = KEPT.lock().unwrap().take();
         if let Some(k) = kept {
@@ -507,31 +555,28 @@ impl App {
             app.cloud_nag_done = true; // (the same session: it was offered when the app was unlocked)
             let Backend { node, events, tor, http } = k.be;
             app.finish_unlock(node, events, tor, http);
-        } else if app.gate == Gate::Unlock && !is_live() {
-            // Passphrase saved on this device: open without asking. Never on the live USB.
-            if let Some(p) = saved_pass::load(&app.data_dir) { app.u_pass = p; app.remember_pass = true; app.pass_saved = true; app.auto_unlock = true; }
         }
+        // (A saved passphrase opens its identity once it's picked from the list: see choose_identity.)
         app
     }
-    fn fresh(cc: &eframe::CreationContext, rt: Arc<tokio::runtime::Runtime>) -> Self {
+    fn fresh(ctx: &egui::Context, rt: Arc<tokio::runtime::Runtime>) -> Self {
         let dir = data_dir();
+        delete_pending_identities(&dir);
         let prefs = prefs::Prefs::load(&dir);
         let browser_store = browser::BrowserStore::load(&dir);
         i18n::set_lang(&prefs.language);
-        i18n::install_fonts(&cc.egui_ctx);
-        theme::apply(&cc.egui_ctx, prefs.appearance.accent, prefs.appearance.ui_scale);
+        i18n::install_fonts(ctx);
+        theme::apply(ctx, prefs.appearance.accent, prefs.appearance.ui_scale);
         let settings = Settings::defaults(dir.clone());
-        let live = is_live();
-        // Live USB: `dir` is the base that holds identities/<name>. With no identities yet, go
-        // straight to Create (which offers Drive/Dropbox and a passphrase) instead of an empty
-        // picker; the picker is for when there's already more than one identity to choose from.
-        let first = !reaper_node::state::vault_exists(&dir);
-        let live_gate = if live_has_identities(&dir) { Gate::Pick } else { Gate::Create };
+        // `dir` is the base that holds identities/<name> (and, off the live USB, the device's first
+        // identity itself). With no identities yet, go straight to Create (which offers Drive/Dropbox
+        // and a passphrase); otherwise the identity list comes first, every time.
+        let start_gate = if live_has_identities(&dir) { Gate::Pick } else { Gate::Create };
         Self {
-            rt, ctx: cc.egui_ctx.clone(), data_dir: dir.clone(), prefs,
-            gate: if live { live_gate } else if first { Gate::Create } else { Gate::Unlock },
+            rt, ctx: ctx.clone(), data_dir: dir.clone(), prefs,
+            gate: start_gate,
             u_name: String::new(), u_pass: String::new(), u_pass2: String::new(), u_err: String::new(), u_sync: String::new(), u_auto_backup: true,
-            live_base: if live { Some(dir) } else { None }, id_name: String::new(),
+            live_base: Some(dir), id_name: String::new(), relaunch: false, del: None,
             disp_modes: vec![], disp_saved: None, disp_loaded: false, wifi: LiveWifi::default(),
             audio_sinks: vec![], audio_loaded: false,
             browser_tabs: Vec::new(), browser_active: 0, browser_open_tab: None, browser_close_tab: None,
@@ -725,8 +770,8 @@ impl App {
             write_bg_list(&node);
             static LOOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !LOOP.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                let n = node.clone();
-                self.rt.spawn(async move { loop { tokio::time::sleep(Duration::from_secs(15)).await; write_bg_list(&n); } });
+                // (Reads whichever identity is open now: after a log out it's a different one, or none.)
+                self.rt.spawn(async move { loop { tokio::time::sleep(Duration::from_secs(15)).await; let n = BG_NODE.lock().unwrap().clone(); if let Some(n) = n { write_bg_list(&n); } } });
             }
             // Stay connected after the screen closes (a foreground service keeps the process).
             platform::keep_running(self.prefs.keep_running);
@@ -740,6 +785,8 @@ impl App {
         if let Some(rx) = node.take_media_rx() { media::spawn_receiver(&self.rt, rx, self.play_slot.clone(), self.remote_screen.clone(), self.remote_cam.clone(), self.ctx.clone()); }
         let p = node.my_profile();
         self.my_name = p.username; self.my_bio = p.bio; self.my_tag = node.my_tag(); self.my_pronouns = node.pronouns(node.my_id());
+        // The identity list shows this name (not on the live USB: nothing readable is left on the stick).
+        if !is_live() { let _ = std::fs::write(self.data_dir.join(IDENTITY_LABEL), &self.my_name); }
         self.my_card = node.my_card(); self.my_card_edit = self.my_card.clone();
         self.refresh_my_pics(&node);
         self.settings = node.settings(); self.my_status = self.settings.status;
@@ -1964,6 +2011,43 @@ impl App {
             if n.call_info().is_some() { let n2 = n.clone(); self.rt.block_on(async move { let _ = tokio::time::timeout(Duration::from_secs(2), n2.end_call()).await; }); }
             n.shutdown();
         }
+        // Logged out (or deleted an identity): open again at the identity list. The live USB and the
+        // VM restart Anarchia by themselves whenever it exits.
+        if self.relaunch && std::env::var_os("ANARCHIA_KIOSK").map_or(true, |v| v.is_empty()) {
+            if let Ok(exe) = std::env::current_exe() { let _ = std::process::Command::new(exe).args(std::env::args_os().skip(1)).spawn(); }
+        }
+    }
+
+    /// Log out: back to the identity list. The identity stays on this device (unlock it again with
+    /// its passphrase); its saved passphrase is forgotten. `delete`: this identity is removed from the
+    /// device as well (when the app next starts, once nothing has its files open).
+    pub fn log_out(&mut self, ctx: &egui::Context, delete: bool) {
+        saved_pass::forget(&self.data_dir);
+        if delete {
+            if let Some(base) = &self.live_base {
+                let f = base.join(PENDING_DELETE);
+                let mut list = std::fs::read_to_string(&f).unwrap_or_default();
+                list.push_str(&format!("{}\n", self.data_dir.display()));
+                let _ = std::fs::write(&f, list);
+            }
+        }
+        self.relaunch = true;
+        if cfg!(any(target_os = "android", target_os = "ios")) {
+            // Phones can't start the app again: close this identity and rebuild the screens in place.
+            if let Some(be) = self.be.take() {
+                let n = be.node.clone();
+                let _ = self.rt.block_on(n.say_goodbye(Duration::from_secs(1)));
+                n.leave_voice();
+                n.shutdown();
+            }
+            *BG_NODE.lock().unwrap() = None;
+            *STORE.lock().unwrap() = None;
+            platform::keep_running(false);
+            let fresh = Self::fresh(ctx, self.rt.clone());
+            *self = fresh;
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 }
 
@@ -2111,13 +2195,13 @@ impl App {
                             if ui.link(tr("I already have an account on another device")).clicked() { self.gate = Gate::Receive; self.u_err.clear(); }
                             self.cloud_signin_buttons(ui);
                             if self.live_base.as_deref().is_some_and(live_has_identities) { if ui.link(tr("Use a different identity")).clicked() { self.back_to_pick(); } }
-                            else if self.live_base.is_none() && reaper_node::state::vault_exists(&self.data_dir) && ui.link(tr("Back to unlock")).clicked() { self.gate = Gate::Unlock; }
                         }
                         Gate::Pick => self.pick_ui(ui),
                         Gate::Unlock => {
                             ui.label(egui::RichText::new(tr("Welcome back")).strong().size(18.0));
-                            if let Some(name) = self.live_base.as_ref().and(self.data_dir.file_name()).and_then(|n| n.to_str()) {
-                                ui.label(egui::RichText::new(format!("{}: {name}", tr("Identity"))).small().color(MUTED));
+                            if let Some(base) = &self.live_base {
+                                let slug = if &self.data_dir == base { String::new() } else { self.data_dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string() };
+                                ui.label(egui::RichText::new(format!("{}: {}", tr("Identity"), identity_label(base, &slug))).small().color(MUTED));
                             }
                             let r = ui.add(egui::TextEdit::singleline(&mut self.u_pass).password(true).hint_text(tr("Passphrase")).desired_width(f32::INFINITY));
                             let once = egui::Id::new("unlock-autofocus");
@@ -2161,7 +2245,7 @@ impl App {
     /// preferences — so friends/servers/settings are never shared between identities.
     fn choose_identity(&mut self, slug: &str) {
         let Some(base) = self.live_base.clone() else { return };
-        let dir = base.join("identities").join(slug);
+        let dir = identity_dir(&base, slug);
         self.prefs = prefs::Prefs::load(&dir);
         i18n::set_lang(&self.prefs.language);
         self.settings = Settings::defaults(dir.clone());
@@ -2171,6 +2255,10 @@ impl App {
         self.u_pass.clear(); self.u_pass2.clear(); self.u_err.clear();
         self.remember_pass = false; self.pass_saved = false; self.auto_unlock = false;
         self.gate = if exists { Gate::Unlock } else { Gate::Create };
+        // Its passphrase is saved on this device: open it right away (never on the live USB).
+        if exists && !is_live() {
+            if let Some(p) = saved_pass::load(&self.data_dir) { self.u_pass = p; self.remember_pass = true; self.pass_saved = true; self.auto_unlock = true; }
+        }
     }
 
     /// Live USB: before creating/opening an account, make sure `data_dir` points at an identity
@@ -2179,6 +2267,8 @@ impl App {
     fn ensure_live_identity_dir(&mut self, label: &str) {
         let Some(base) = self.live_base.clone() else { return };
         if self.data_dir != base { return; }
+        // Off the live USB the device's first identity goes where it always did: the base folder.
+        if !is_live() && list_identities(&base).is_empty() { return; }
         let slug = identity_slug(&base, if label.trim().is_empty() { "account" } else { label });
         let dir = base.join("identities").join(slug);
         self.prefs = prefs::Prefs::load(&dir);
@@ -2191,14 +2281,14 @@ impl App {
     fn pick_ui(&mut self, ui: &mut egui::Ui) {
         let Some(base) = self.live_base.clone() else { return };
         ui.label(egui::RichText::new(tr("Choose an identity")).strong().size(18.0));
-        ui.label(egui::RichText::new(tr("Each identity is separate — its own friends, servers and settings. Nothing is shared between them. This USB keeps no saved login, so every identity needs its passphrase each time.")).small().color(MUTED));
+        ui.label(egui::RichText::new(if is_live() { tr("Each identity is separate — its own friends, servers and settings. Nothing is shared between them. This USB keeps no saved login, so every identity needs its passphrase each time.") } else { tr("Each identity is separate — its own friends, servers and settings. Nothing is shared between them. One whose passphrase is saved on this device opens right away.") }).small().color(MUTED));
         ui.add_space(8.0);
         let ids = list_identities(&base);
         if ids.is_empty() {
             ui.label(egui::RichText::new(tr("No identities yet — create the first one below.")).small().color(IDLE));
         } else {
             for id in &ids {
-                if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(id.clone())).clicked() { self.choose_identity(id); }
+                if ui.add_sized([ui.available_width(), 30.0], egui::Button::new(identity_label(&base, id))).clicked() { self.choose_identity(id); }
             }
         }
         ui.add_space(10.0); ui.separator(); ui.add_space(6.0);

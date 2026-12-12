@@ -60,6 +60,9 @@ pub trait BackupStore: Send + Sync {
     async fn share(&self, name: &str) -> Result<Endpoint, BackupError>;
     /// Delete the file, which also kills its share link.
     async fn remove(&self, name: &str) -> Result<(), BackupError>;
+    /// Delete EVERY file of mine in this cloud except `keep` (names as given to `put`), folders
+    /// included. Used when an identity is deleted for good. Returns how many were deleted.
+    async fn wipe_all(&self, _keep: &[&str]) -> Result<usize, BackupError> { Err(BackupError::msg("this cloud can't list its files")) }
     /// Read my own file `name` back (None = there's no such file). Works on a new device signed in
     /// to the same account (that's what account exports rely on).
     async fn get(&self, _name: &str) -> Result<Option<Vec<u8>>, BackupError> { Err(BackupError::msg("this cloud can't read files back")) }
@@ -280,6 +283,16 @@ pub mod mem {
             *n += 1;
             self.cloud.comments.lock().unwrap().entry(path).or_default().push((format!("c{n}"), text.to_string()));
             Ok(())
+        }
+        async fn wipe_all(&self, keep: &[&str]) -> Result<usize, BackupError> {
+            let mine = format!("{}/", self.owner);
+            let keep: Vec<String> = keep.iter().map(|k| format!("{mine}{k}")).collect();
+            let mut files = self.cloud.files.lock().unwrap();
+            let before = files.len();
+            files.retain(|k, _| !k.starts_with(&mine) || keep.contains(k));
+            let n = before - files.len();
+            self.cloud.shared.lock().unwrap().retain(|_, v| !v.starts_with(&mine) || keep.contains(v));
+            Ok(n)
         }
         async fn remove(&self, name: &str) -> Result<(), BackupError> {
             let key = format!("{}/{name}", self.owner);

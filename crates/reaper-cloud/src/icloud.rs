@@ -82,6 +82,24 @@ impl CloudStore {
         Ok(())
     }
 
+    /// Every record of mine (names), for deleting an identity.
+    pub(crate) async fn ck_list(&self) -> Result<Vec<String>, BackupError> {
+        let ck = self.ck()?;
+        let (mut out, mut marker): (Vec<String>, Option<String>) = (vec![], None);
+        for _ in 0..200 {
+            let mut q = json!({ "query": { "recordType": RECORD_TYPE }, "desiredKeys": [], "resultsLimit": 200 });
+            if let Some(m) = &marker { q["continuationMarker"] = json!(m); }
+            let r = self.http.send(HttpRequest::new("POST", ck.url("records/query", Some(&self.web_token()))).header("Content-Type", "application/json").body(q.to_string()), MAX_JSON).await?;
+            let j = json_of(&r);
+            if !r.ok() { return Err(ck_err("list", r.status, &j)); }
+            self.take_rotated(&j);
+            out.extend(j["records"].as_array().into_iter().flatten().filter_map(|x| x["recordName"].as_str().map(String::from)));
+            marker = j["continuationMarker"].as_str().map(String::from);
+            if marker.is_none() { break; }
+        }
+        Ok(out)
+    }
+
     pub(crate) async fn ck_remove(&self, name: &str) -> Result<(), BackupError> {
         let ck = self.ck()?;
         let body = json!({ "operations": [{ "operationType": "forceDelete", "record": { "recordName": name } }] }).to_string();

@@ -115,6 +115,97 @@ impl App {
         ui.label(egui::RichText::new(tr("Moves your identity, friends, servers and message history to another computer over Tor. You'll need to type a code shown on the new device. Afterwards this computer's copy is erased (one account = one device). Files aren't copied and cloud sign-ins have to be linked again.")).small().color(MUTED));
         if ui.button(tr("Move to a new device…")).clicked() { self.modal = Modal::Transfer; self.tr_link = false; self.tr_pass.clear(); self.tr_string.clear(); self.tr_code.clear(); self.tr_msg.clear(); node.cancel_transfer(); }
         self.export_section(ui, node);
+        ui.add_space(14.0);
+        self.leave_section(ui, node);
+    }
+
+    /// Log out, and deleting this identity (from this device, or with cloud storage, everywhere).
+    fn leave_section(&mut self, ui: &mut egui::Ui, node: &Node) {
+        h(ui, tr("Log out"));
+        ui.label(egui::RichText::new(tr("Back to the list of identities. This identity stays on this device: open it again with its passphrase. A passphrase saved on this device is forgotten.")).small().color(MUTED));
+        if ui.button(format!("⎋ {}", tr("Log out"))).clicked() { let ctx = ui.ctx().clone(); self.log_out(&ctx, false); return; }
+        ui.add_space(14.0);
+        h(ui, tr("Delete this identity"));
+        let cloud = node.cloud_link().is_some();
+        let new = |everywhere| crate::IdDelete { everywhere, name: String::new(), pass: String::new(), sure: false, keep: 3, armed: false, err: String::new(), result: Default::default(), running: false };
+        if cloud {
+            ui.label(egui::RichText::new(tr("From this device: only this device's copy goes; your cloud and your other devices keep it, and you can bring it back by signing in with your cloud. Everywhere: your cloud is wiped too, you show as \"Deleted user\" to your friends, and they lose your messages after the time you choose.")).small().color(MUTED));
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(tr("Delete from this device…")).clicked() { self.del = Some(new(false)); }
+                if ui.add(egui::Button::new(egui::RichText::new(tr("Delete everywhere (cloud too)…")).color(Color32::WHITE)).fill(DND)).clicked() { self.del = Some(new(true)); }
+            });
+        } else {
+            ui.label(egui::RichText::new(tr("No cloud storage is linked, so this device has the only copy: deleting it here deletes it for good. Your friends keep the messages they already have.")).small().color(MUTED));
+            if ui.add(egui::Button::new(egui::RichText::new(tr("Delete this identity…")).color(Color32::WHITE)).fill(DND)).clicked() { self.del = Some(new(false)); }
+        }
+        self.delete_dialog(ui.ctx(), node, cloud);
+    }
+
+    /// The delete dialog: type the name and the passphrase, tick the box, press Delete twice.
+    fn delete_dialog(&mut self, ctx: &egui::Context, node: &Node, cloud: bool) {
+        let Some(mut d) = self.del.take() else { return };
+        // A delete-everywhere that finished: delete it here too.
+        if let Some(r) = d.result.lock().unwrap().take() {
+            d.running = false;
+            match r {
+                Ok(_) => { let ctx = ctx.clone(); self.log_out(&ctx, true); return; }
+                Err(e) => { d.err = e; d.armed = false; }
+            }
+        }
+        let mut open = true;
+        let mut delete_here = false;
+        let full = !cloud || d.everywhere;
+        let title = if d.everywhere { tr("Delete everywhere") } else if cloud { tr("Delete from this device") } else { tr("Delete this identity") };
+        egui::Window::new(title).open(&mut open).collapsible(false).resizable(false).default_width(440.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+            let what = if d.everywhere {
+                tr("This wipes your identity from this device AND your cloud storage. Friends see you as \"Deleted user\" with no picture, and their copies of your messages are wiped after the time you pick below. Your other linked devices keep their copy until you delete it there too. This can't be undone.")
+            } else if cloud {
+                tr("This removes your identity, friends, servers and messages from this device. Your cloud keeps your identity, so you can bring it back by signing in with your cloud.")
+            } else {
+                tr("This device has the only copy of this identity: your keys, friends, servers and messages are gone for good. Nobody can bring it back, not even you.")
+            };
+            ui.label(egui::RichText::new(what).color(if full { DND } else { BRIGHT }));
+            ui.add_space(8.0);
+            if d.everywhere {
+                ui.horizontal(|ui| {
+                    ui.label(tr("Friends keep your messages for:"));
+                    egui::ComboBox::from_id_source("del-keep").selected_text(tr(crate::KEEP_CHOICES[d.keep].1)).show_ui(ui, |ui| {
+                        for (i, (_, l)) in crate::KEEP_CHOICES.iter().enumerate() { ui.selectable_value(&mut d.keep, i, tr(l)); }
+                    });
+                });
+                ui.label(egui::RichText::new(tr("Then every friend's app wipes them (and your server messages) by itself, the next time it checks your cloud.")).small().color(MUTED));
+                ui.add_space(6.0);
+            }
+            ui.label(trf("Type your display name ({name}) to confirm:", &[("name", &self.my_name)]));
+            ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(f32::INFINITY));
+            ui.label(tr("Your passphrase:"));
+            ui.add(egui::TextEdit::singleline(&mut d.pass).password(true).desired_width(f32::INFINITY));
+            ui.checkbox(&mut d.sure, if full { tr("I understand this deletes my identity for good") } else { tr("I understand this removes it from this device") });
+            let ready = d.sure && d.name.trim() == self.my_name.trim() && !d.pass.is_empty() && !d.running;
+            if !d.err.is_empty() { ui.colored_label(DND, &d.err); }
+            ui.add_space(6.0);
+            if d.running {
+                ui.horizontal(|ui| { ui.spinner(); ui.label(tr("Wiping your cloud…")); });
+                return;
+            }
+            let label = if d.armed { tr("Click again to delete — last chance") } else { tr("Delete") };
+            if ui.add_enabled(ready, egui::Button::new(egui::RichText::new(label).color(Color32::WHITE)).fill(DND)).clicked() {
+                if !node.check_passphrase(&d.pass) { d.err = tr("Wrong passphrase.").into(); d.armed = false; return; }
+                if !d.armed { d.armed = true; return; }
+                d.err.clear();
+                if d.everywhere {
+                    d.running = true;
+                    let (n, slot, keep, ctx2) = (node.clone(), d.result.clone(), crate::KEEP_CHOICES[d.keep].0, ctx.clone());
+                    self.rt.spawn(async move { let r = n.delete_identity_everywhere(keep).await; *slot.lock().unwrap() = Some(r); ctx2.request_repaint(); });
+                } else {
+                    delete_here = true;
+                }
+            }
+        });
+        if delete_here { let ctx = ctx.clone(); self.log_out(&ctx, true); return; }
+        if d.running { ctx.request_repaint_after(Duration::from_millis(300)); }
+        // (While the cloud is being wiped the dialog can't be closed.)
+        if open || d.running { self.del = Some(d); }
     }
 
     /// My devices (one account on several at once), and linking another.

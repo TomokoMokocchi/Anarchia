@@ -540,9 +540,11 @@ impl Inner {
             };
             let digest = *blake3::hash(&data).as_bytes();
             if { let st = self.st(); st.ext7.get::<HashMap<PublicId, [u8; 32]>>("fprof_dig").unwrap_or_default().get(&id) == Some(&digest) } { continue; }
-            let Some(plain) = crate::backup::open_container(&key, &data).and_then(|v| v.into_iter().next()) else { continue };
-            let Ok(snap) = postcard::from_bytes::<ProfileSnapshot>(&plain) else { continue };
+            let Some(items) = crate::backup::open_container(&key, &data) else { continue };
+            let Some(Ok(snap)) = items.first().map(|p| postcard::from_bytes::<ProfileSnapshot>(p)) else { continue };
             self.clone().apply_friend_profile(id, snap);
+            // They deleted their identity: their messages go after the period they chose.
+            if let Some(Ok(d)) = items.get(1).map(|p| postcard::from_bytes::<crate::deletion::AccountDeleted>(p)) { self.friend_deleted(id, d); }
             { let mut st = self.st(); let mut dg: HashMap<PublicId, [u8; 32]> = st.ext7.get("fprof_dig").unwrap_or_default(); dg.insert(id, digest); st.ext7.set("fprof_dig", &dg); }
             self.save();
         }

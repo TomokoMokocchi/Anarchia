@@ -335,6 +335,12 @@ impl App {
         // Composer (bottom) first so the message list fills the rest.
         egui::TopBottomPanel::bottom("composer").frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(0.0, 6.0))).show_separator_line(false).show_inside(ui, |ui| self.composer(ui, node, &c));
 
+        // They deleted their identity: say when their messages here go.
+        if let Some(when) = node.deleted_friends().get(&id).copied() {
+            let left = when.saturating_sub(crate::ui_home::now());
+            let t = if left < 3600 { tr("within the hour").to_string() } else if left < 2 * 86_400 { trf("in {n} hours", &[("n", &(left / 3600).to_string())]) } else { trf("in {n} days", &[("n", &(left / 86_400).to_string())]) };
+            banner(ui, &trf("This person deleted their identity. Their messages here are wiped {when}.", &[("when", &t)]), IDLE);
+        }
         // Banners for requests / blocked / removed.
         match (c.request, c.blocked) {
             (_, true) => { banner(ui, tr("You blocked this person. Unblock them to talk again."), DND); }

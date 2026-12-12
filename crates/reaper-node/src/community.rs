@@ -381,6 +381,9 @@ impl Node {
     /// Messages as they should be shown: key-locked ones decrypted (when I have the key), lock
     /// markers removed.
     pub(crate) fn readable(&self, id: ServerId, mut msgs: Vec<ServerMsg>) -> Vec<ServerMsg> {
+        // People who deleted their identity (and whose messages were wiped here) stay hidden.
+        let wiped = self.inner.wiped_people();
+        if !wiped.is_empty() { msgs.retain(|m| !wiped.contains(&m.author)); }
         let st = self.inner.st();
         let Some(s) = st.servers.iter().find(|s| s.file.id() == id) else { return msgs };
         for m in msgs.iter_mut() {

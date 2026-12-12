@@ -1902,3 +1902,35 @@ async fn anarchy_joins_and_channels_reach_the_creator_by_comments() {
     wait_until("Ann has Bo's channel", || a.servers().iter().find(|x| x.id == sid).map_or(false, |x| x.channels.iter().any(|c| c.0.id == ch))).await;
     for (x, _) in &nodes { x.shutdown(); }
 }
+
+/// Deleting an identity everywhere (it has cloud storage): its cloud is wiped except a "Deleted user"
+/// profile, and a friend - reading that profile while the deleted identity is long gone - shows
+/// "Deleted user" and wipes its messages once the chosen period is over (here: at once).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleted_identity_is_wiped_from_friends() {
+    let net = MemNet::new();
+    let cloud = MemCloud::new();
+    let (adir, bdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, _ae) = start_cloud(&net, &cloud, adir.path(), "Ann", "ann-del.onion");
+    let (b, _be) = start_cloud(&net, &cloud, bdir.path(), "Bob", "bob-del.onion");
+    a.transport_ready(); b.transport_ready();
+    a.set_backup_store(Some(cloud.store("Ann")));
+    friends(&a, &b).await;
+    let aid = a.my_id();
+    a.send_text(b.my_id(), "remember me", None).await.unwrap();
+    wait_until("message arrives", || b.messages(aid).iter().any(|m| m.body == "remember me")).await;
+    wait_until("Bob knows where Ann's profile is", || b.knows_friend_profile_cloud(aid)).await;
+    // Something else of Ann's in her cloud (a backup, a server file...).
+    use reaper_node::backup::BackupStore;
+    cloud.store("Ann").put("abcdef01", b"other stuff").await.unwrap();
+    assert!(cloud.files_of("Ann").len() > 1);
+
+    a.delete_identity_everywhere(0).await.unwrap();
+    a.shutdown();
+    let left = cloud.files_of("Ann");
+    assert_eq!(left.len(), 1, "only the deleted profile is left: {left:?}");
+
+    wait_until("Bob shows Ann as a deleted user", || b.contacts().iter().any(|c| c.id == aid && c.name == reaper_node::deletion::DELETED_NAME)).await;
+    wait_until("Bob wiped Ann's messages", || b.messages(aid).is_empty()).await;
+    b.shutdown();
+}

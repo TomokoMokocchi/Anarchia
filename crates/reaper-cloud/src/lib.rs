@@ -528,6 +528,85 @@ impl BackupStore for CloudStore {
         if r.ok() { Ok(Some(r.body)) } else { Err(fail("download", &r)) }
     }
 
+    async fn wipe_all(&self, keep: &[&str]) -> Result<usize, BackupError> {
+        let kept = |n: &str| { let n = n.strip_suffix(".bin").unwrap_or(n); keep.contains(&n) };
+        let mut n = 0;
+        match self.p {
+            Provider::ICloud => {
+                for name in self.ck_list().await? { if !kept(&name) { self.ck_remove(&name).await?; n += 1; } }
+            }
+            Provider::GoogleDrive => {
+                // drive.file: the listing holds only files and folders this app made.
+                let (mut items, mut page): (Vec<(String, String, bool)>, Option<String>) = (vec![], None);
+                for _ in 0..200 {
+                    let mut url = "https://www.googleapis.com/drive/v3/files?q=trashed%20%3D%20false&pageSize=1000&fields=nextPageToken,files(id,name,mimeType)".to_string();
+                    if let Some(p) = &page { url.push_str(&format!("&pageToken={}", p.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>())); }
+                    let r = self.call(|| HttpRequest::new("GET", url.clone()), MAX_JSON * 16).await?;
+                    if !r.ok() { return Err(fail("list", &r)); }
+                    let j = json_of(&r);
+                    for f in j["files"].as_array().into_iter().flatten() {
+                        let (Some(id), Some(name)) = (f["id"].as_str(), f["name"].as_str()) else { continue };
+                        items.push((id.into(), name.into(), f["mimeType"].as_str() == Some("application/vnd.google-apps.folder")));
+                    }
+                    page = j["nextPageToken"].as_str().map(String::from);
+                    if page.is_none() { break; }
+                }
+                // Files first, then folders (the top "Anarchia" folder stays: the kept file is in it).
+                items.sort_by_key(|(_, _, folder)| *folder);
+                for (id, name, folder) in items {
+                    if kept(&name) || (folder && name == "Anarchia") { continue; }
+                    let url = format!("https://www.googleapis.com/drive/v3/files/{id}");
+                    let r = self.call(|| HttpRequest::new("DELETE", url.clone()), MAX_JSON).await?;
+                    if !(r.ok() || r.status == 404) { return Err(fail("delete", &r)); }
+                    n += 1;
+                }
+                let mut s = self.secret.lock().unwrap();
+                s.files.retain(|k, _| keep.contains(&k.as_str()) || k == "folder:Anarchia");
+                drop(s); self.persist();
+            }
+            Provider::OneDrive => {
+                let mut url = Some("https://graph.microsoft.com/v1.0/me/drive/special/approot/children?$select=id,name&$top=999".to_string());
+                let mut items: Vec<(String, String)> = vec![];
+                while let Some(u) = url.take() {
+                    let r = self.call(|| HttpRequest::new("GET", u.clone()), MAX_JSON * 16).await?;
+                    if !r.ok() { return Err(fail("list", &r)); }
+                    let j = json_of(&r);
+                    for f in j["value"].as_array().into_iter().flatten() { if let (Some(id), Some(name)) = (f["id"].as_str(), f["name"].as_str()) { items.push((id.into(), name.into())); } }
+                    url = j["@odata.nextLink"].as_str().filter(|l| l.starts_with("https://graph.microsoft.com/")).map(String::from);
+                }
+                for (id, name) in items {
+                    if kept(&name) { continue; }
+                    let url = format!("https://graph.microsoft.com/v1.0/me/drive/items/{id}");
+                    let r = self.call(|| HttpRequest::new("DELETE", url.clone()), MAX_JSON).await?;
+                    if !(r.ok() || r.status == 404) { return Err(fail("delete", &r)); }
+                    n += 1;
+                }
+            }
+            Provider::Dropbox => {
+                let mut names: Vec<String> = vec![];
+                let r = self.call(|| HttpRequest::new("POST", "https://api.dropboxapi.com/2/files/list_folder").header("Content-Type", "application/json").body(json!({ "path": "" }).to_string()), MAX_JSON * 16).await?;
+                if !r.ok() { return Err(fail("list", &r)); }
+                let mut j = json_of(&r);
+                for _ in 0..200 {
+                    names.extend(j["entries"].as_array().into_iter().flatten().filter_map(|e| e["path_lower"].as_str().map(String::from)));
+                    if j["has_more"].as_bool() != Some(true) { break; }
+                    let cursor = j["cursor"].as_str().unwrap_or("").to_string();
+                    let r = self.call(|| HttpRequest::new("POST", "https://api.dropboxapi.com/2/files/list_folder/continue").header("Content-Type", "application/json").body(json!({ "cursor": cursor }).to_string()), MAX_JSON * 16).await?;
+                    if !r.ok() { return Err(fail("list", &r)); }
+                    j = json_of(&r);
+                }
+                for path in names {
+                    if kept(path.trim_start_matches('/')) { continue; }
+                    let body = json!({ "path": path }).to_string();
+                    let r = self.call(|| HttpRequest::new("POST", "https://api.dropboxapi.com/2/files/delete_v2").header("Content-Type", "application/json").body(body.clone()), MAX_JSON).await?;
+                    if !(r.ok() || (r.status == 409 && String::from_utf8_lossy(&r.body).contains("not_found"))) { return Err(fail("delete", &r)); }
+                    n += 1;
+                }
+            }
+        }
+        Ok(n)
+    }
+
     async fn remove(&self, name: &str) -> Result<(), BackupError> {
         let name = checked(name)?;
         let r = match self.p {

@@ -20,6 +20,7 @@ pub mod account;
 pub mod friend_inbox;
 pub mod gifs;
 pub mod devices;
+pub mod deletion;
 pub mod cloud_account;
 pub mod cloud_prefs;
 pub mod git_local;
