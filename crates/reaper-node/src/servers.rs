@@ -412,7 +412,7 @@ impl Node {
         let st = i.st();
         st.servers.iter().filter(|s| !s.left).map(|s| {
             let m = &s.file.meta;
-            let unread_in = |c: &ChannelId| s.file.messages.iter().filter(|x| &x.channel == c && x.author != me && x.sent_at > s.last_read.get(c).copied().unwrap_or(0)).count();
+            let unread_in = |c: &ChannelId| s.file.messages.iter().filter(|x| &x.channel == c && x.author != me && x.sent_at > s.last_read.get(c).copied().unwrap_or(0) && !reaper_core::games::is_step(&x.body)).count();
             let chans = s.file.channels();
             let mut banned = m.banned.clone();
             if let Some(l) = &s.file.layout { banned.extend(l.banned.iter().filter(|b| !m.banned.contains(b))); }
@@ -613,7 +613,7 @@ impl Inner {
         let name = f.meta.name.trim_start_matches(server::GROUP_PREFIX).to_string();
         let who = self.st().contacts.get(&from).map(|c| c.display_name()).unwrap_or_default();
         if self.clone().import_server(f).is_ok() {
-            self.emit(Event::Notify { title: name, body: format!("{who} added you to the group"), ping: true });
+            self.emit(Event::Notify { title: name, body: format!("{who} added you to the group"), ping: true, from: None });
         }
     }
 
@@ -1006,7 +1006,7 @@ impl Inner {
         self.st().servers.retain(|s| s.file.id() != id);
         self.save();
         self.emit(Event::Server(id));
-        self.emit(Event::Notify { title: name, body: why.into(), ping: true });
+        self.emit(Event::Notify { title: name, body: why.into(), ping: true, from: None });
     }
 
     fn on_remote_tickets(self: &Arc<Self>, id: ServerId, ts: Vec<MemberTicket>) {
@@ -1078,7 +1078,7 @@ impl Inner {
             // Suppress during the startup grace window so reopening doesn't re-pop old mentions.
             if self.startup_catchup(m.sent_at) { continue; }
             let ping = pings(&m.body) && !blocked.contains(&m.author);
-            if ping { self.emit(Event::Notify { title: format!("{} — {}", name, m.author_name), body: { let (t, atts) = server::ServerAtt::split(&m.body); let mut b = t; for x in atts { b.push_str(&format!(" 📎 {}", x.name)); } b.trim().chars().take(140).collect() }, ping }); }
+            if ping { self.emit(Event::Notify { title: format!("{} — {}", name, m.author_name), body: { let (t, atts) = server::ServerAtt::split(&m.body); let mut b = t; for x in atts { b.push_str(&format!(" 📎 {}", x.name)); } b.trim().chars().take(140).collect() }, ping, from: Some(m.author) }); }
         }
     }
 

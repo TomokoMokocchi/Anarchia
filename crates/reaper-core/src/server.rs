@@ -23,6 +23,8 @@ pub const MAX_MEMBERS: usize = 20;
 /// Most people in a group DM (you + 9). Groups are smaller than servers on purpose.
 pub const MAX_GROUP_MEMBERS: usize = 10;
 pub const KEEP_PER_CHANNEL: usize = 100;
+/// Minigame moves kept per channel (on top of its messages; see `trim`).
+pub const KEEP_GAME_STEPS: usize = 600;
 pub const MAX_CHANNELS: usize = 20;
 pub const MAX_ICON: usize = 96 * 1024;
 pub const MAX_MSG: usize = 4000;
@@ -1143,11 +1145,22 @@ impl ServerFile {
         // Threads of the forum channels count as channels too (while their starter is kept).
         let threads: Vec<ChannelId> = self.messages.iter().filter(|m| forums.contains(&m.channel)).map(|m| thread_channel(&m.id)).collect();
         chans.extend(threads.into_iter().map(|t| (t, KEEP_PER_CHANNEL)));
+        // Minigame moves don't count towards the channel's messages (a long chess game would push
+        // the chat out): they're kept while their game's start is, up to `KEEP_GAME_STEPS`.
+        let step = |m: &ServerMsg| crate::games::GameMsg::find(&m.body).filter(|g| g.hidden()).map(|g| g.game);
         for (c, keep) in &chans {
-            let n = self.messages.iter().filter(|m| m.channel == *c).count();
+            let n = self.messages.iter().filter(|m| m.channel == *c && step(m).is_none()).count();
             if n > *keep {
                 let mut drop = n - keep;
-                self.messages.retain(|m| if m.channel == *c && drop > 0 { drop -= 1; false } else { true });
+                self.messages.retain(|m| if m.channel == *c && drop > 0 && step(m).is_none() { drop -= 1; false } else { true });
+            }
+            let games: std::collections::HashSet<String> = self.messages.iter().filter(|m| m.channel == *c)
+                .filter_map(|m| crate::games::GameMsg::find(&m.body)).filter(|g| !g.hidden()).map(|g| g.game).collect();
+            self.messages.retain(|m| m.channel != *c || step(m).map_or(true, |g| games.contains(&g)));
+            let n = self.messages.iter().filter(|m| m.channel == *c && step(m).is_some()).count();
+            if n > KEEP_GAME_STEPS {
+                let mut drop = n - KEEP_GAME_STEPS;
+                self.messages.retain(|m| if m.channel == *c && drop > 0 && step(m).is_some() { drop -= 1; false } else { true });
             }
         }
         // Replies whose thread starter is gone go too.
@@ -1348,6 +1361,28 @@ mod tests {
         assert!(!f.is_member(&ids[1].public()));
         let mut old = f.meta.clone(); old.version = 1;
         assert!(!accept_meta(&f.meta, &old));
+    }
+
+    #[test]
+    fn game_moves_dont_push_chat_out() {
+        use crate::games::{GameKind, GameMsg, Op};
+        let owner = Identity::generate();
+        let mut f = ServerFile::create(&owner, "Own", "own.onion", "Club", None).unwrap();
+        let ch = f.meta.channels[0].id;
+        let step = |op| GameMsg { game: "0a0b0c0d".into(), op }.encode();
+        let mut msgs: Vec<ServerMsg> = (0..90).map(|i| ServerMsg::new(&owner, "Own", ch, &format!("m{i}"), 1000 + i)).collect();
+        msgs.push(ServerMsg::new(&owner, "Own", ch, &step(Op::New(GameKind::Chess)), 2000));
+        msgs.extend((0..300).map(|i| ServerMsg::new(&owner, "Own", ch, &step(Op::Move { ply: i, mv: "e2e4".into() }), 3000 + i as u64)));
+        // An old game's moves whose start is long gone are dropped.
+        msgs.extend((0..5).map(|i| ServerMsg::new(&owner, "Own", ch, &GameMsg { game: "ffff".into(), op: Op::Join }.encode(), 10 + i)));
+        f.merge(msgs);
+        let chat = f.messages.iter().filter(|m| !crate::games::is_step(&m.body)).count();
+        assert_eq!(chat, 91, "all the chat and the game's start are still here");
+        assert_eq!(f.messages.len(), 91 + 300);
+        // More chat pushes the oldest chat out as usual; the running game stays.
+        f.merge((0..20).map(|i| ServerMsg::new(&owner, "Own", ch, &format!("n{i}"), 5000 + i)).collect());
+        assert_eq!(f.messages.iter().filter(|m| !crate::games::is_step(&m.body)).count(), 100);
+        assert_eq!(f.messages.iter().filter(|m| crate::games::is_step(&m.body)).count(), 300);
     }
 
     #[test]

@@ -884,7 +884,7 @@ impl Inner {
     pub(crate) fn on_peek_reply(self: &Arc<Self>, id: ServerId, thread: [u8; 16], msgs: Vec<ServerMsg>, busy: bool) {
         if !self.threads.mine.lock().unwrap().contains_key(&(id, thread)) { return; }
         if busy {
-            self.emit(Event::Notify { title: "Thread is full".into(), body: "The people in it are busy right now; try again later.".into(), ping: false });
+            self.emit(Event::Notify { title: "Thread is full".into(), body: "The people in it are busy right now; try again later.".into(), ping: false, from: None });
             return;
         }
         let tc = server::thread_channel(&thread);

@@ -376,10 +376,13 @@ impl App {
             _ => {}
         }
 
-        let msgs = self.chat.clone();
+        let me = node.my_id();
+        // Minigames: their moves are hidden messages; the game's card shows where it started.
+        let games = crate::ui_games::games_in(self.chat.iter().map(|m| (if m.outgoing { me } else { id }, m.sent_at, m.id, m.body.as_str())));
+        let names: std::collections::HashMap<PublicId, String> = [(id, c.name.clone())].into_iter().collect();
+        let msgs: Vec<ChatMsg> = self.chat.iter().filter(|m| !reaper_core::games::is_step(&m.body)).cloned().collect();
         let ctx = ui.ctx().clone();
         let online = c.online;
-        let me = node.my_id();
         // The same text sent again and again shows once, with *N.
         let runs = widgets::runs(msgs.len(), |a, b| {
             let (x, y) = (&msgs[a], &msgs[b]);
@@ -423,7 +426,9 @@ impl App {
                                 let (n, t) = match target { Some(x) => (if x.outgoing { self.my_name.clone() } else { c.name.clone() }, x.body.clone()), None => (String::new(), tr("(a message that's no longer here)").to_string()) };
                                 if crate::ui_roles::quote_line(ui, &n, &t).clicked() { self.jump_to = Some(to); self.highlight = Some((to, std::time::Instant::now())); }
                             }
-                            if let Some(card) = reaper_core::server::InviteCard::find(&m.body) {
+                            if let Some(gm) = reaper_core::games::GameMsg::find(&m.body) {
+                                if let Some(steps) = games.get(&gm.game) { self.game_card(ui, node, crate::ui_games::GameWhere::Dm(id), &gm.game, steps, &names); }
+                            } else if let Some(card) = reaper_core::server::InviteCard::find(&m.body) {
                                 self.invite_card_ui(ui, node, &card, if m.outgoing { None } else { Some(id) });
                             } else if !m.body.is_empty() {
                                 if count > 1 {
@@ -480,7 +485,7 @@ impl App {
                     (true, false) => tr("Delete for everyone").to_string(), (false, false) => tr("Delete for me").to_string(),
                     (true, true) => trf("Delete all {n} for everyone", &[("n", &count.to_string())]), (false, true) => trf("Delete all {n} for me", &[("n", &count.to_string())]),
                 };
-                let can_edit = out && !m.body.is_empty();
+                let can_edit = out && !m.body.is_empty() && reaper_core::games::GameMsg::find(&m.body).is_none();
                 let can_reply = c.request == FriendState::Accepted && !c.blocked;
                 let mut act = None;
                 if let Some(a) = crate::ui_roles::more_button(ui, &resp, egui::Id::new(("dm-more", m.id)), can_reply, can_edit, true, count, &label) { act = Some(a); }
@@ -660,12 +665,13 @@ impl App {
                     if let Some(files) = crate::platform::FileDialog::new().set_title(tr("Attach files")).pick_files() { for p in files { self.send_file(node, id, p); } }
                 }
                 let hint = if can_send { trf("Message @{name}", &[("name", &c.name)]) } else { tr("You can't send messages here").to_string() };
-                let emoji_w = 70.0;
+                let emoji_w = 100.0;
                 // Enter sends, Shift+Enter starts a new line (taken before the box sees it).
                 let send = ui.ctx().memory(|m| m.has_focus(egui::Id::new("dm-input"))) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                 let r = ui.add_enabled(can_send, egui::TextEdit::multiline(&mut self.input).id(egui::Id::new("dm-input")).hint_text(hint).frame(false).desired_rows(1).desired_width(ui.available_width() - emoji_w));
                 if can_send { if let Some(e) = crate::emoji::picker_button(ui, "dm-emoji") { crate::emoji::insert_at_cursor(ui.ctx(), egui::Id::new("dm-input"), &mut self.input, e); } }
                 if can_send { if let Some(p) = self.gif_button(ui, node, "dm-gif") { self.send_file(node, id, p); } }
+                if can_send { self.game_button(ui, node, crate::ui_games::GameWhere::Dm(id)); }
                 if r.changed() && !self.input.is_empty() { let n = node.clone(); self.rt.spawn(async move { n.send_typing(id).await; }); }
                 // Ctrl+V with files (copied in the file manager) or an image on the clipboard sends them.
                 if can_send && r.has_focus() && paste_pressed(ui) {

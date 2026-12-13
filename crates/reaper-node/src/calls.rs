@@ -193,7 +193,7 @@ impl Inner {
         if let Some(o) = caller_dev { *self.calls.peer_dev.lock().unwrap() = Some((call_id, o)); }
         let name = self.st().contacts.get(&peer).map(|c| c.display_name()).unwrap_or_default();
         self.emit(Event::Call(CallEvent::Incoming(peer)));
-        self.emit(Event::Notify { title: name, body: "is calling you".into(), ping: true });
+        self.emit(Event::Notify { title: name, body: "is calling you".into(), ping: true, from: Some(peer) });
         let me = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(RING_SECS + 5)).await;
@@ -229,7 +229,7 @@ impl Inner {
                 self.ring_siblings(peer, call_id, caller_dev);
                 let name = self.st().contacts.get(&peer).map(|c| c.display_name()).unwrap_or_default();
                 self.emit(Event::Call(CallEvent::Incoming(peer)));
-                self.emit(Event::Notify { title: name, body: "is calling you".into(), ping: true });
+                self.emit(Event::Notify { title: name, body: "is calling you".into(), ping: true, from: Some(peer) });
                 let me = self.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_secs(RING_SECS + 5)).await;

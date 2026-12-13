@@ -438,6 +438,7 @@ impl App {
             }
             egui::Frame::none().fill(ACTIVE).rounding(8.0).inner_margin(egui::Margin::symmetric(10.0, 8.0)).show(ui, |ui| { ui.horizontal(|ui| {
                 if ui.button("📎").on_hover_text(tr("Attach a file")).clicked() { self.pick_server_file(node, sid, chan.id); }
+                self.game_button(ui, node, crate::ui_games::GameWhere::Server(sid, chan.id));
                 if let Some(p) = self.gif_button(ui, node, "srv-gif") {
                     if self.srv_tray.len() < reaper_core::server::SERVER_CLOUD_ATTS { self.srv_tray.push(p); }
                     else { self.srv_file = Some((sid, chan.id, p)); self.srv_file_cloud = true; self.modal = crate::Modal::PostFile; }
@@ -485,6 +486,10 @@ impl App {
         });
         let mut msgs = node.server_messages(sid, chan.id);
         if let Some(m) = &starter { msgs.insert(0, m.clone()); } // the opening post first
+        // Minigames: their moves are hidden messages; the game's card shows where it started.
+        let games = crate::ui_games::games_in(msgs.iter().map(|m| (m.author, m.sent_at, m.id, m.body.as_str())));
+        let names: std::collections::HashMap<reaper_core::identity::PublicId, String> = msgs.iter().map(|m| (m.author, m.author_name.clone())).collect();
+        msgs.retain(|m| !reaper_core::games::is_step(&m.body));
         let pinged = node.server_mentions(sid);
         let edited = node.edited_server_messages(sid, chan.id);
         let by_id: std::collections::HashMap<[u8; 16], (String, String)> = msgs.iter().map(|m| (m.id, (m.author_name.clone(), reaper_core::server::split_reply(&m.body).1))).collect();
@@ -539,7 +544,9 @@ impl App {
                                 let (n, t) = by_id.get(&to).cloned().unwrap_or_else(|| (String::new(), tr("(a message that's no longer here)").to_string()));
                                 if quote_line(ui, &n, &t).clicked() { self.jump_to = Some(to); self.highlight = Some((to, std::time::Instant::now())); }
                             }
-                            if count > 1 {
+                            if let Some(gm) = reaper_core::games::GameMsg::find(&text) {
+                                if let Some(steps) = games.get(&gm.game) { self.game_card(ui, node, crate::ui_games::GameWhere::Server(sid, chan.id), &gm.game, steps, &names); }
+                            } else if count > 1 {
                                 ui.horizontal_top(|ui| {
                                     ui.vertical(|ui| self.server_body(ui, node, sid, m.author, m.id, &text, m.author != me));
                                     widgets::repeat_badge(ui, count, msgs[first].sent_at, m.sent_at);
@@ -556,7 +563,8 @@ impl App {
                 let can_del = mine || s.my_perms & reaper_core::server::perm::MANAGE_MESSAGES != 0;
                 let label = if count > 1 { trf("Delete all {n} for everyone", &[("n", &count.to_string())]) } else { tr("Delete for everyone").to_string() };
                 let mut act = None;
-                if let Some(a) = more_button(ui, &resp, egui::Id::new(("srv-more", m.id)), can_post, mine, can_del, count, &label) { act = Some(a); }
+                let is_game = reaper_core::games::GameMsg::find(&m.body).is_some();
+                if let Some(a) = more_button(ui, &resp, egui::Id::new(("srv-more", m.id)), can_post, mine && !is_game, can_del, count, &label) { act = Some(a); }
                 match act {
                     Some(MsgAction::Reply) => { self.reply_to = Some((m.id, m.author_name.clone(), text_only.clone())); self.editing = None; ui.ctx().memory_mut(|x| x.request_focus(egui::Id::new("srv-input"))); }
                     Some(MsgAction::Edit) => { self.editing = Some(m.id); self.reply_to = None; self.input = text_only.clone(); ui.ctx().memory_mut(|x| x.request_focus(egui::Id::new("srv-input"))); }

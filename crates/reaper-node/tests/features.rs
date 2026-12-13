@@ -2003,3 +2003,43 @@ async fn request_and_accept_survive_both_being_offline() {
     wait_until("Bo gets it", || b.messages(aid).iter().any(|m| m.body == "hi Bo")).await;
     a.shutdown(); b.shutdown();
 }
+
+/// Chess in a DM: the game's steps travel as messages; both sides replay the same board, moves
+/// aren't counted as unread, and a spectator-free DM still needs the other person to click Play.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chess_in_a_dm_both_see_the_same_board() {
+    use reaper_core::games::{collect, Game, GameKind, GameMsg, Op};
+    let net = MemNet::new();
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, _ea) = start(&net, da.path(), "Ann", "gm1.onion");
+    let (b, _eb) = start(&net, db.path(), "Bo", "gm2.onion");
+    friends(&a, &b).await;
+    let (aid, bid) = (a.my_id(), b.my_id());
+    let step = |op| GameMsg { game: "c0ffee01".into(), op }.encode();
+    let board = |n: &Node, other: reaper_core::identity::PublicId| {
+        let me = n.my_id();
+        let msgs = n.messages(other);
+        let g = collect(msgs.iter().map(|m| (if m.outgoing { me } else { other }, m.sent_at, m.id, m.body.as_str())));
+        g.get("c0ffee01").and_then(|s| Game::fold(s))
+    };
+    a.send_text(bid, &step(Op::New(GameKind::Chess)), None).await.unwrap();
+    wait_until("Bo sees the game", || board(&b, aid).is_some()).await;
+    b.send_text(aid, &step(Op::Join), None).await.unwrap();
+    let moves = ["e2e4", "e7e5", "g1f3", "b8c6"];
+    for (i, m) in moves.iter().enumerate() {
+        let (who, other) = if i % 2 == 0 { (&a, bid) } else { (&b, aid) };
+        // Wait until the mover sees the board up to here (the other side's move arrived).
+        wait_until("the previous move arrives", || board(who, other).map_or(false, |g| g.moves.len() == i && g.players[1].is_some())).await;
+        who.send_text(other, &step(Op::Move { ply: i as u32, mv: m.to_string() }), None).await.unwrap();
+    }
+    wait_until("Ann's board has all four moves", || board(&a, bid).map_or(false, |g| g.moves.len() == 4)).await;
+    wait_until("Bo's board has all four moves", || board(&b, aid).map_or(false, |g| g.moves.len() == 4)).await;
+    let (ga, gb) = (board(&a, bid).unwrap(), board(&b, aid).unwrap());
+    assert_eq!(ga.moves, gb.moves);
+    assert_eq!(ga.players, [Some(aid), Some(bid)]);
+    assert!(ga.my_turn(&aid) && !gb.my_turn(&bid));
+    // Only the game's start counts as an unread message for Bo (not Ann's moves).
+    let unread = b.contacts().iter().find(|c| c.id == aid).unwrap().unread;
+    assert_eq!(unread, 1);
+    a.shutdown(); b.shutdown();
+}

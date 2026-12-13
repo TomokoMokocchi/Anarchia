@@ -36,6 +36,7 @@ rqrr = "0.9"
 blake3 = "1"
 sys-locale = "0.3"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "ogg", "vorbis", "wav", "pcm", "flac"] }
 
 # The web view (embeds, in-app sign-in) runs on GTK on Linux: it has to be started and pumped.
 # Desktop only (no Android or iOS versions): screen capture, file dialogs, clipboard images, running

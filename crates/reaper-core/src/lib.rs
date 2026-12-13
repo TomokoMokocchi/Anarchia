@@ -4,6 +4,7 @@ pub mod attachments;
 pub mod call;
 pub mod error;
 pub mod friend;
+pub mod games;
 pub mod identity;
 pub mod linkpreview;
 pub mod media;

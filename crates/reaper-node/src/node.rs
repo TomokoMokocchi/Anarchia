@@ -123,8 +123,9 @@ pub enum Event {
     Server(ServerId),
     Call(crate::calls::CallEvent),
     Transfer,
-    /// Something the user should be told about (respects mutes; `ping` = they were mentioned).
-    Notify { title: String, body: String, ping: bool },
+    /// Something the user should be told about (respects mutes; `ping` = they were mentioned;
+    /// `from` = the person it's from, for their own sound).
+    Notify { title: String, body: String, ping: bool, from: Option<PublicId> },
     /// My settings changed on another of my devices (the app reloads its copy).
     SettingsChanged,
 }
@@ -416,7 +417,8 @@ impl Node {
         let t = now();
         // One pass over the history for everyone's unread counts (not one pass per friend).
         let mut unseen: HashMap<PublicId, (usize, usize)> = HashMap::new();
-        for m in st.messages.iter().filter(|m| !m.outgoing && !m.seen) { let e = unseen.entry(m.contact).or_default(); e.0 += 1; e.1 += m.mentions_me as usize; }
+        // (Minigame moves aren't unread messages: the game's board shows them.)
+        for m in st.messages.iter().filter(|m| !m.outgoing && !m.seen && !reaper_core::games::is_step(&m.body)) { let e = unseen.entry(m.contact).or_default(); e.0 += 1; e.1 += m.mentions_me as usize; }
         let hidden_at: HashMap<PublicId, u64> = st.ext7.get("dm_hidden").unwrap_or_default();
         let mut v: Vec<ContactView> = st.contacts.values().map(|c| {
             let online = conns.contains_key(&c.id) && c.accepted();
@@ -984,7 +986,7 @@ impl Inner {
         self.written_seq.fetch_max(seq, Ordering::SeqCst);
     }
     pub(crate) fn emit(&self, e: Event) {
-        if let (Event::Notify { title, body, ping }, Some(f)) = (&e, &self.cfg.on_notify) { f(title, body, *ping); }
+        if let (Event::Notify { title, body, ping, .. }, Some(f)) = (&e, &self.cfg.on_notify) { f(title, body, *ping); }
         let _ = self.events.send(e); if let Some(f) = &self.cfg.on_event { f(); } }
     fn push_msg(&self, m: ChatMsg) {
         { let mut st = self.st(); if let Some(c) = st.contacts.get_mut(&m.contact) { c.last_activity = c.last_activity.max(m.sent_at); } st.messages.push(m); }
@@ -1485,7 +1487,7 @@ impl Inner {
             self.save();
             let name = self.st().contacts.get(&id).map(|c| c.display_name()).unwrap_or_default();
             self.emit(Event::FriendRequest(id));
-            self.emit(Event::Notify { title: "Friend request".into(), body: name, ping: true });
+            self.emit(Event::Notify { title: "Friend request".into(), body: name, ping: true, from: Some(id) });
             // My profile for the one who asked (they show it while waiting for my answer), and my
             // devices, so they can reach whichever of them is online.
             let _ = self.send_profile(id);
@@ -1550,7 +1552,9 @@ impl Inner {
     fn notify_dm(&self, id: PublicId, body: &str, ping: bool, sent_at: u64) {
         if self.startup_catchup(sent_at) { return; }
         let (muted, name) = { let st = self.st(); st.contacts.get(&id).map(|c| (c.muted, c.display_name())).unwrap_or((true, String::new())) };
-        if !muted || ping { self.emit(Event::Notify { title: name, body: body.chars().take(140).collect(), ping }); }
+        // A game step shows as its short text ("Played e2e4"), not the machine line.
+        let body = reaper_core::games::GameMsg::find(body).map(|g| g.notice()).unwrap_or_else(|| body.to_string());
+        if !muted || ping { self.emit(Event::Notify { title: name, body: body.chars().take(140).collect(), ping, from: Some(id) }); }
     }
 
     fn on_payload(self: &Arc<Self>, id: PublicId, p: Payload) {
@@ -1677,7 +1681,7 @@ impl Inner {
                         let _ = self.send_durable(id, Payload::FriendAccept, None);
                         let _ = self.send_profile(id);
                         self.emit(Event::ContactUpdated(id));
-                        if state == FriendState::Outgoing { self.emit(Event::Notify { title: name, body: "is your friend again".into(), ping: true }); }
+                        if state == FriendState::Outgoing { self.emit(Event::Notify { title: name, body: "is your friend again".into(), ping: true, from: Some(id) }); }
                     }
                     FriendState::Removed => {
                         if let Some(c) = self.st().contacts.get_mut(&id) { c.request = FriendState::Incoming; c.last_activity = now(); }
@@ -1685,7 +1689,7 @@ impl Inner {
                         self.save();
                         let _ = self.send_profile(id);
                         self.emit(Event::FriendRequest(id));
-                        self.emit(Event::Notify { title: "Friend request".into(), body: name, ping: true });
+                        self.emit(Event::Notify { title: "Friend request".into(), body: name, ping: true, from: Some(id) });
                     }
                     FriendState::Incoming => {}
                 }
@@ -1712,7 +1716,7 @@ impl Inner {
                     self.save();
                     let name = self.st().contacts.get(&id).map(|c| c.display_name()).unwrap_or_default();
                     self.emit(Event::ContactUpdated(id));
-                    self.emit(Event::Notify { title: name, body: "accepted your friend request".into(), ping: true });
+                    self.emit(Event::Notify { title: name, body: "accepted your friend request".into(), ping: true, from: Some(id) });
                     // What I sent with the request (picture, banner, pronouns) was dropped until
                     // they accepted: send it again now.
                     let _ = self.send_profile(id);

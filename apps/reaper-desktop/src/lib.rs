@@ -17,6 +17,7 @@ mod prefs;
 mod theme;
 mod translate;
 mod ui_chat;
+mod ui_games;
 mod ui_cloud;
 mod ui_repo;
 mod ui_home;
@@ -828,7 +829,7 @@ impl App {
             self.dirty = true;
             match e {
                 Event::Typing(id) => { self.typing.insert(id, Instant::now()); }
-                Event::Notify { title, body, ping } => notices.push((title, body, ping)),
+                Event::Notify { title, body, ping, from } => notices.push((title, body, ping, from.map(|f| node.ping_sound(f)))),
                 Event::Call(CallEvent::Ended(_, why)) => { self.call_msg = why; self.call_msg_at = Instant::now(); }
                 // Moved (not linked): this device no longer has the account.
                 Event::SettingsChanged => {
@@ -889,18 +890,26 @@ impl App {
     }
 
     /// Flash the taskbar / play a sound for things the user should notice.
-    fn notify(&mut self, items: Vec<(String, String, bool)>) {
+    /// `items`: title, body, ping, and the sender's own sound (when it's from a person).
+    fn notify(&mut self, items: Vec<(String, String, bool, Option<reaper_node::PingSound>)>) {
+        use reaper_node::PingSound;
         let focused = self.ctx.input(|i| i.focused);
         if self.my_status == Status::DoNotDisturb && !items.iter().any(|x| x.2) { return; }
-        if !focused && self.settings.notify.flash_taskbar {
+        // The newest one decides the sound; people set to "no sound" don't flash or sound at all.
+        let sound = items.last().and_then(|x| x.3.clone()).unwrap_or_default();
+        let quiet = sound == PingSound::Off;
+        if !focused && self.settings.notify.flash_taskbar && !quiet {
             let kind = if items.iter().any(|x| x.2) { egui::UserAttentionType::Critical } else { egui::UserAttentionType::Informational };
             self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(kind));
         }
-        if self.settings.notify.sound && (!focused || items.iter().any(|x| x.2)) { media::ding(self.settings.voice.output_device.clone()); }
-        if let Some((t, b, _)) = items.last() { if !focused || !matches!(self.view, View::Dm(_) | View::Server(..)) { self.toast(format!("{t}: {b}")); } }
+        if self.settings.notify.sound && !quiet && (!focused || items.iter().any(|x| x.2)) {
+            let dev = self.settings.voice.output_device.clone();
+            match &sound { PingSound::Custom { data, .. } => match media::decode_clip(data) { Ok(c) => media::play_clip(dev, c), Err(_) => media::ding(dev) }, _ => media::ding(dev) }
+        }
+        if let Some((t, b, _, _)) = items.last() { if !focused || !matches!(self.view, View::Dm(_) | View::Server(..)) { self.toast(format!("{t}: {b}")); } }
         // Phones: a real notification while the app is in the background.
         // (Phones get theirs straight from the engine, see `on_notify`.)
-        if !focused && !cfg!(target_os = "android") { for (t, b, _) in items.iter().rev().take(3) { platform::system_notify(t, b); } }
+        if !focused && !cfg!(target_os = "android") { for (t, b, _, _) in items.iter().rev().take(3) { platform::system_notify(t, b); } }
     }
 
     /// Audio started without the microphone because the permission wasn't given yet: has it been now?

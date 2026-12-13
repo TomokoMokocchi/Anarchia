@@ -408,6 +408,37 @@ impl App {
     }
 
     /// Right-click / ••• menu for a friend.
+    /// "Notification sound" for one friend: the usual sound, none, or a sound file.
+    pub fn sound_menu(&mut self, ui: &mut egui::Ui, node: &Node, id: reaper_core::identity::PublicId, name: &str) {
+        use reaper_node::PingSound;
+        ui.menu_button(tr("Notification sound"), |ui| {
+            let cur = node.ping_sound(id);
+            let dev = self.settings.voice.output_device.clone();
+            if ui.radio(cur == PingSound::Default, tr("Usual sound")).clicked() { let _ = node.set_ping_sound(id, PingSound::Default); ui.close_menu(); }
+            if ui.radio(cur == PingSound::Off, tr("No sound (pings off)")).on_hover_text(tr("Their messages and pings still show, without a sound or a taskbar flash.")).clicked() { let _ = node.set_ping_sound(id, PingSound::Off); ui.close_menu(); }
+            if let PingSound::Custom { name: file, data } = &cur {
+                let _ = ui.radio(true, format!("🎵 {file}"));
+                if ui.button(format!("▶ {}", tr("Play it"))).clicked() { if let Ok(c) = crate::media::decode_clip(data) { crate::media::play_clip(dev.clone(), c); } }
+            }
+            // Phones have no file chooser here: the usual sound or none.
+            if !cfg!(any(target_os = "android", target_os = "ios")) && ui.button(format!("📂 {}", tr("Choose a sound file…"))).clicked() {
+                ui.close_menu();
+                if let Some(p) = crate::platform::FileDialog::new().set_title(tr("Notification sound")).add_filter(tr("Sounds"), &["mp3", "ogg", "wav", "flac", "oga", "opus"]).pick_file() {
+                    let res = std::fs::read(&p).map_err(|e| e.to_string()).and_then(|data| {
+                        if data.len() > reaper_node::ping_sounds::MAX_SOUND_BYTES { return Err(tr("That file is too big (the limit is 1 MB). A short sound works best.").to_string()); }
+                        let clip = crate::media::decode_clip(&data)?;
+                        let file = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                        node.set_ping_sound(id, PingSound::Custom { name: file, data })?;
+                        crate::media::play_clip(dev.clone(), clip);
+                        Ok(())
+                    });
+                    match res { Ok(()) => self.toast(trf("{name} now has their own sound.", &[("name", name)])), Err(e) => self.toast(e) }
+                }
+            }
+            ui.label(egui::RichText::new(trf("Just for you, on this device: plays when {name} messages, calls or pings you.", &[("name", name)])).small().color(DIM));
+        });
+    }
+
     pub fn contact_menu(&mut self, ui: &mut egui::Ui, node: &Node, c: &ContactView) {
         if ui.button(tr("Profile")).clicked() { let at = ui.min_rect().right_top(); self.open_profile(c.id, at); ui.close_menu(); }
         if c.request == FriendState::Accepted {
@@ -436,6 +467,7 @@ impl App {
             if set && ui.button(tr("Keep everything (clear this)")).clicked() { node.set_history_cutoff(c.id, None); self.dirty = true; ui.close_menu(); }
         });
         if ui.button(if c.muted { tr("Unmute conversation") } else { tr("Mute conversation") }).clicked() { node.set_muted(c.id, !c.muted); self.dirty = true; ui.close_menu(); }
+        self.sound_menu(ui, node, c.id, &c.name);
         if c.request == FriendState::Accepted {
             if ui.button(tr("Safety number")).clicked() { self.safety_for = Some(c.id); ui.close_menu(); }
             if ui.button(if c.backup_mine { tr("☁ Cloud backup: on…") } else { tr("☁ Cloud backup: off…") }).clicked() { self.backup_confirm = Some(c.id); self.backup_ack = false; self.backup_msg.lock().unwrap().clear(); ui.close_menu(); }

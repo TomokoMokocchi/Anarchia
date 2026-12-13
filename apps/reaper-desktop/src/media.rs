@@ -666,3 +666,76 @@ pub fn ding(device: Option<String>) {
         if let Ok(s) = stream { let _ = s.play(); std::thread::sleep(Duration::from_millis(300)); }
     });
 }
+
+/// A decoded sound: mono samples and their rate.
+pub struct Clip { pub samples: Vec<f32>, pub rate: u32 }
+/// The longest part of a sound file that's played.
+const CLIP_MAX_SECS: usize = 6;
+static CLIPS: Mutex<Option<std::collections::HashMap<u64, Arc<Clip>>>> = Mutex::new(None);
+
+/// Reads a sound file (MP3, OGG, WAV, FLAC). Kept decoded for next time.
+pub fn decode_clip(data: &[u8]) -> Result<Arc<Clip>, String> {
+    use std::hash::{Hash, Hasher};
+    let key = { let mut h = std::collections::hash_map::DefaultHasher::new(); data.hash(&mut h); h.finish() };
+    if let Some(c) = CLIPS.lock().unwrap().as_ref().and_then(|m| m.get(&key)) { return Ok(c.clone()); }
+    use symphonia::core::{audio::SampleBuffer, codecs::DecoderOptions, errors::Error, formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint};
+    let bad = || crate::i18n::tr("That isn't a sound file Anarchia can play (MP3, OGG, WAV or FLAC).").to_string();
+    let mss = MediaSourceStream::new(Box::new(std::io::Cursor::new(data.to_vec())), Default::default());
+    let probed = symphonia::default::get_probe().format(&Hint::new(), mss, &FormatOptions::default(), &MetadataOptions::default()).map_err(|_| bad())?;
+    let mut format = probed.format;
+    let track = format.default_track().ok_or_else(bad)?;
+    let (tid, rate) = (track.id, track.codec_params.sample_rate.unwrap_or(44_100).max(1));
+    let mut dec = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(|_| bad())?;
+    let mut out: Vec<f32> = vec![];
+    let max = rate as usize * CLIP_MAX_SECS;
+    while out.len() < max {
+        let Ok(pkt) = format.next_packet() else { break };
+        if pkt.track_id() != tid { continue; }
+        match dec.decode(&pkt) {
+            Ok(buf) => {
+                let spec = *buf.spec();
+                let ch = spec.channels.count().max(1);
+                let mut sb = SampleBuffer::<f32>::new(buf.capacity() as u64, spec);
+                sb.copy_interleaved_ref(buf);
+                out.extend(sb.samples().chunks(ch).map(|f| f.iter().sum::<f32>() / ch as f32));
+            }
+            Err(Error::DecodeError(_)) => continue,
+            Err(_) => break,
+        }
+    }
+    out.truncate(max);
+    if out.is_empty() { return Err(bad()); }
+    let clip = Arc::new(Clip { samples: out, rate });
+    let mut g = CLIPS.lock().unwrap();
+    let m = g.get_or_insert_with(Default::default);
+    if m.len() > 32 { m.clear(); }
+    m.insert(key, clip.clone());
+    Ok(clip)
+}
+
+/// Plays a decoded sound once on the chosen output device (its own thread).
+pub fn play_clip(device: Option<String>, clip: Arc<Clip>) {
+    std::thread::spawn(move || {
+        let Some(dev) = find_output(device.as_deref()) else { return };
+        let Ok(cfg) = dev.default_output_config() else { return };
+        let (ch, rate) = (cfg.channels().max(1) as usize, cfg.sample_rate() as f64);
+        let step = clip.rate as f64 / rate;
+        let len = clip.samples.len();
+        let secs = len as f64 / clip.rate as f64;
+        let c2 = clip.clone();
+        let mut pos = 0f64;
+        let mut next = move || -> f32 {
+            let i = pos as usize;
+            if i + 1 >= len { return 0.0; }
+            let f = (pos - i as f64) as f32;
+            pos += step;
+            (c2.samples[i] * (1.0 - f) + c2.samples[i + 1] * f) * 0.8
+        };
+        let stream = match cfg.sample_format() {
+            cpal::SampleFormat::F32 => dev.build_output_stream(cfg.config(), move |d: &mut [f32], _: &_| { for f in d.chunks_mut(ch) { f.fill(next()); } }, |_| {}, None),
+            cpal::SampleFormat::I16 => dev.build_output_stream(cfg.config(), move |d: &mut [i16], _: &_| { for f in d.chunks_mut(ch) { f.fill((next().clamp(-1.0, 1.0) * i16::MAX as f32) as i16); } }, |_| {}, None),
+            _ => return,
+        };
+        if let Ok(s) = stream { let _ = s.play(); std::thread::sleep(Duration::from_secs_f64(secs + 0.2)); }
+    });
+}
