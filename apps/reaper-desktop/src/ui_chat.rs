@@ -380,7 +380,8 @@ impl App {
         // Minigames: their moves are hidden messages; the game's card shows where it started.
         let games = crate::ui_games::games_in(self.chat.iter().map(|m| (if m.outgoing { me } else { id }, m.sent_at, m.id, m.body.as_str())));
         let names: std::collections::HashMap<PublicId, String> = [(id, c.name.clone())].into_iter().collect();
-        let msgs: Vec<ChatMsg> = self.chat.iter().filter(|m| !reaper_core::games::is_step(&m.body)).cloned().collect();
+        let shown = reaper_core::games::shown_steps(&games); // games whose start is gone show at their newest move
+        let msgs: Vec<ChatMsg> = self.chat.iter().filter(|m| !reaper_core::games::is_step(&m.body) || shown.contains(&m.id)).cloned().collect();
         let ctx = ui.ctx().clone();
         let online = c.online;
         // The same text sent again and again shows once, with *N.

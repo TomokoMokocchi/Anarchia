@@ -1335,6 +1335,9 @@ impl Inner {
         let forums: Vec<ChannelId> = chans.iter().filter(|c| server::is_thread_channel(&c.name)).map(|c| c.id).collect();
         let starters: Vec<&ServerMsg> = s.file.messages.iter().filter(|m| forums.contains(&m.channel) && !s.file.p2p_only(m)).collect();
         let mut msgs: Vec<ServerMsg> = s.file.messages.iter().filter(|m| chans.iter().any(|c| c.id == m.channel) && !s.file.p2p_only(m)).cloned().collect();
+        // The bulletin is in the cloud: the newest 100 per channel (devices keep the rest).
+        msgs = s.file.for_cloud(msgs);
+        let starters: Vec<&ServerMsg> = starters.into_iter().filter(|x| msgs.iter().any(|m| m.id == x.id)).collect();
         for st_m in starters {
             let tc = server::thread_channel(&st_m.id);
             let replies: Vec<&ServerMsg> = s.file.messages.iter().filter(|m| m.channel == tc).collect();
@@ -1390,8 +1393,11 @@ impl Inner {
                     // and real deletions now ride in `extra.deletes` regardless.
                     let covered: HashSet<ChannelId> = extra.msgs.iter().filter(|m| m.author == host).map(|m| m.channel).collect();
                     let normal: HashSet<ChannelId> = s.file.channels().iter().filter(|c| !server::is_thread_channel(&c.name) && !server::is_voice_channel(&c.name)).map(|c| c.id).collect();
+                    // The bulletin only lists the newest 100 per channel: older ones aren't missing.
+                    let mut window: HashMap<ChannelId, u64> = HashMap::new();
+                    for m in &extra.msgs { let e = window.entry(m.channel).or_insert(u64::MAX); *e = (*e).min(m.sent_at); }
                     let n = s.file.messages.len();
-                    s.file.messages.retain(|m| !(m.author == host && normal.contains(&m.channel) && covered.contains(&m.channel) && m.sent_at + 30 < at && !listed.contains(&m.id)));
+                    s.file.messages.retain(|m| !(m.author == host && normal.contains(&m.channel) && covered.contains(&m.channel) && m.sent_at + 30 < at && m.sent_at >= window.get(&m.channel).copied().unwrap_or(u64::MAX) && !listed.contains(&m.id)));
                     n != s.file.messages.len()
                 })
             };

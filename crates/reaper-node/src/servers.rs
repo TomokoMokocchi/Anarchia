@@ -153,7 +153,10 @@ impl Node {
             let s = st.servers.iter().find(|s| s.file.id() == id && !s.left).ok_or(NodeError::other("no such group"))?;
             if !server::is_group(&s.file.meta.name) { return Err(NodeError::other("that's a server, not a group")); }
             if s.file.members().len() + friends.iter().filter(|f| !s.file.is_member(f)).count() > server::MAX_GROUP_MEMBERS { return Err(NodeError::other(format!("a group can have {} people at most", server::MAX_GROUP_MEMBERS))); }
-            s.file.export_string(None, true)
+            // (With the newest 100 per channel: the rest comes in their first sync.)
+            let mut f = s.file.clone();
+            f.messages = f.for_cloud(f.messages.clone());
+            f.export_string(None, true)
         };
         for f in friends {
             i.check_sendable(*f)?;
@@ -1244,7 +1247,14 @@ impl Inner {
             // Friends-only threads only go to my friends (they pass them on to theirs).
             let friend = st.contacts.get(&who).map_or(false, |c| c.request == FriendState::Accepted && !c.blocked);
             let mut msgs: Vec<ServerMsg> = s.file.messages.iter().filter(|m| friend || s.file.lock_of(m) != server::ThreadLock::Friends).cloned().collect();
-            if s.file.is_community() {
+            if !s.file.is_community() {
+                // Devices keep the whole history: all of it the first time; after that what's new
+                // since their last sync, plus the newest 100 per channel (late arrivals).
+                if let Some(since) = s.synced.get(&who).map(|t| t.saturating_sub(600)) {
+                    let recent: HashSet<[u8; 16]> = s.file.for_cloud(msgs.clone()).iter().map(|m| m.id).collect();
+                    msgs.retain(|m| m.sent_at >= since || recent.contains(&m.id));
+                }
+            } else {
                 // Community (P2P sync from the host): never locked/friends-only threads, and only
                 // what's new since their last sync (all of it the first time).
                 let since = s.synced.get(&who).copied().unwrap_or(0).saturating_sub(600);

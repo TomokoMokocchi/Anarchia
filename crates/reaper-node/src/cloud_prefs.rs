@@ -94,6 +94,8 @@ impl Inner {
 
 /// Take out of an account copy what the user chose not to keep in the cloud.
 pub(crate) fn strip_for_cloud(st: &mut State, s: &CloudSync) {
+    // Server history in the cloud: the newest 100 per channel (this device keeps all of it).
+    for sv in st.servers.iter_mut() { sv.file.cloud_cut(); }
     if !s.dms { st.messages.clear(); }
     if !s.servers {
         let ids: Vec<server::ServerId> = st.servers.iter().map(|x| x.file.id()).collect();

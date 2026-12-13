@@ -403,8 +403,8 @@ impl App {
         // On its own line (after a right-to-left area there's no room left: it would run off-screen).
         let info = if let Some(limit) = s.anarchy {
             let cap = if limit == 0 { tr("no member limit").to_string() } else { trf("{n} members at most", &[("n", &limit.to_string())]) };
-            trf("Ⓐ Anarchy: no rules, no moderators, anyone makes channels ({cap}). Messages hop from member to member over Tor. The newest 100 per channel are kept.", &[("cap", &cap)])
-        } else if s.is_community { tr("Announcements reach members through the host's cloud. The newest 100 per channel are kept.").to_string() } else { tr("Messages go straight to the other members over Tor. The newest 100 per channel are kept.").to_string() };
+            trf("Ⓐ Anarchy: no rules, no moderators, anyone makes channels ({cap}). Messages hop from member to member over Tor, and every member's device keeps the whole history.", &[("cap", &cap)])
+        } else if s.is_community { tr("Announcements reach members through the host's cloud (it holds the newest 100 per channel; your device keeps the whole history).").to_string() } else { tr("Messages go straight to the other members over Tor, and every member's device keeps the whole history.").to_string() };
         ui.add(egui::Label::new(egui::RichText::new(info).small().color(DIM)).truncate(true)); }
         self.notice_banner(ui, node, sid);
         self.ping_retry_banner(ui, node, sid);
@@ -489,7 +489,8 @@ impl App {
         // Minigames: their moves are hidden messages; the game's card shows where it started.
         let games = crate::ui_games::games_in(msgs.iter().map(|m| (m.author, m.sent_at, m.id, m.body.as_str())));
         let names: std::collections::HashMap<reaper_core::identity::PublicId, String> = msgs.iter().map(|m| (m.author, m.author_name.clone())).collect();
-        msgs.retain(|m| !reaper_core::games::is_step(&m.body));
+        let shown = reaper_core::games::shown_steps(&games); // games whose start is gone show at their newest move
+        msgs.retain(|m| !reaper_core::games::is_step(&m.body) || shown.contains(&m.id));
         let pinged = node.server_mentions(sid);
         let edited = node.edited_server_messages(sid, chan.id);
         let by_id: std::collections::HashMap<[u8; 16], (String, String)> = msgs.iter().map(|m| (m.id, (m.author_name.clone(), reaper_core::server::split_reply(&m.body).1))).collect();

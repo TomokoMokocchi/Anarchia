@@ -23,8 +23,11 @@ pub const MAX_MEMBERS: usize = 20;
 /// Most people in a group DM (you + 9). Groups are smaller than servers on purpose.
 pub const MAX_GROUP_MEMBERS: usize = 10;
 pub const KEEP_PER_CHANNEL: usize = 100;
-/// Minigame moves kept per channel (on top of its messages; see `trim`).
+/// Minigame moves kept per channel in cloud storage (on top of its messages; see `cloud_cut`).
 pub const KEEP_GAME_STEPS: usize = 600;
+/// Messages kept per channel on a device: effectively the whole history (a safety cap only).
+/// `KEEP_PER_CHANNEL` / `KEEP_THREADS` apply to cloud copies.
+pub const KEEP_ON_DEVICE: usize = 50_000;
 pub const MAX_CHANNELS: usize = 20;
 pub const MAX_ICON: usize = 96 * 1024;
 pub const MAX_MSG: usize = 4000;
@@ -1134,19 +1137,31 @@ impl ServerFile {
         if !fresh.is_empty() { self.trim(); }
         fresh
     }
-    pub fn trim(&mut self) {
+    /// On this device: the whole history (up to a very generous safety cap per channel).
+    pub fn trim(&mut self) { self.trim_with(KEEP_ON_DEVICE, KEEP_ON_DEVICE, KEEP_ON_DEVICE); }
+    /// What goes into cloud storage: the newest 100 per channel (200 threads per forum), plus the
+    /// moves of games still shown.
+    pub fn cloud_cut(&mut self) { self.trim_with(KEEP_PER_CHANNEL, KEEP_THREADS, KEEP_GAME_STEPS); }
+    /// `msgs` (from this server) cut down for cloud storage, like `cloud_cut`.
+    pub fn for_cloud(&self, msgs: Vec<ServerMsg>) -> Vec<ServerMsg> {
+        let mut f = ServerFile { key: self.key, meta: self.meta.clone(), tickets: vec![], messages: msgs, layout: None, bulletin: None };
+        f.cloud_cut();
+        f.messages
+    }
+    fn trim_with(&mut self, per_channel: usize, threads_per_forum: usize, game_steps: usize) {
         self.messages.sort_by(|a, b| a.sent_at.cmp(&b.sent_at).then(a.id.cmp(&b.id)));
         let all = self.channels();
         let forums: Vec<ChannelId> = all.iter().filter(|c| is_thread_channel(&c.name)).map(|c| c.id).collect();
-        let mut chans: Vec<(ChannelId, usize)> = all.iter().map(|c| (c.id, if forums.contains(&c.id) { KEEP_THREADS } else { KEEP_PER_CHANNEL })).collect();
+        let mut chans: Vec<(ChannelId, usize)> = all.iter().map(|c| (c.id, if forums.contains(&c.id) { threads_per_forum } else { per_channel })).collect();
         // Anarchy: the "new channel" posts are the channel list: keep them all.
         let sys = self.is_anarchy().then(|| anarchy_channels_channel(&self.id()));
         if let Some(sys) = sys { chans.push((sys, ANARCHY_MAX_CHANNELS * 2)); }
         // Threads of the forum channels count as channels too (while their starter is kept).
         let threads: Vec<ChannelId> = self.messages.iter().filter(|m| forums.contains(&m.channel)).map(|m| thread_channel(&m.id)).collect();
-        chans.extend(threads.into_iter().map(|t| (t, KEEP_PER_CHANNEL)));
+        chans.extend(threads.into_iter().map(|t| (t, per_channel)));
         // Minigame moves don't count towards the channel's messages (a long chess game would push
-        // the chat out): they're kept while their game's start is, up to `KEEP_GAME_STEPS`.
+        // the chat out): they have their own cap. Each carries the board, so a game whose start
+        // is gone still shows from them.
         let step = |m: &ServerMsg| crate::games::GameMsg::find(&m.body).filter(|g| g.hidden()).map(|g| g.game);
         for (c, keep) in &chans {
             let n = self.messages.iter().filter(|m| m.channel == *c && step(m).is_none()).count();
@@ -1154,12 +1169,9 @@ impl ServerFile {
                 let mut drop = n - keep;
                 self.messages.retain(|m| if m.channel == *c && drop > 0 && step(m).is_none() { drop -= 1; false } else { true });
             }
-            let games: std::collections::HashSet<String> = self.messages.iter().filter(|m| m.channel == *c)
-                .filter_map(|m| crate::games::GameMsg::find(&m.body)).filter(|g| !g.hidden()).map(|g| g.game).collect();
-            self.messages.retain(|m| m.channel != *c || step(m).map_or(true, |g| games.contains(&g)));
             let n = self.messages.iter().filter(|m| m.channel == *c && step(m).is_some()).count();
-            if n > KEEP_GAME_STEPS {
-                let mut drop = n - KEEP_GAME_STEPS;
+            if n > game_steps {
+                let mut drop = n - game_steps;
                 self.messages.retain(|m| if m.channel == *c && drop > 0 && step(m).is_some() { drop -= 1; false } else { true });
             }
         }
@@ -1372,17 +1384,20 @@ mod tests {
         let step = |op| GameMsg { game: "0a0b0c0d".into(), op }.encode();
         let mut msgs: Vec<ServerMsg> = (0..90).map(|i| ServerMsg::new(&owner, "Own", ch, &format!("m{i}"), 1000 + i)).collect();
         msgs.push(ServerMsg::new(&owner, "Own", ch, &step(Op::New(GameKind::Chess)), 2000));
-        msgs.extend((0..300).map(|i| ServerMsg::new(&owner, "Own", ch, &step(Op::Move { ply: i, mv: "e2e4".into() }), 3000 + i as u64)));
-        // An old game's moves whose start is long gone are dropped.
+        msgs.extend((0..300).map(|i| ServerMsg::new(&owner, "Own", ch, &step(Op::Move { ply: i, mv: "e2e4".into(), snap: None }), 3000 + i as u64)));
+        // An old game whose start is gone: its moves stay (they carry the board).
         msgs.extend((0..5).map(|i| ServerMsg::new(&owner, "Own", ch, &GameMsg { game: "ffff".into(), op: Op::Join }.encode(), 10 + i)));
         f.merge(msgs);
+        assert_eq!(f.messages.len(), 91 + 300 + 5, "this device keeps everything");
+        f.cloud_cut();
         let chat = f.messages.iter().filter(|m| !crate::games::is_step(&m.body)).count();
         assert_eq!(chat, 91, "all the chat and the game's start are still here");
-        assert_eq!(f.messages.len(), 91 + 300);
-        // More chat pushes the oldest chat out as usual; the running game stays.
+        assert_eq!(f.messages.len(), 91 + 305);
+        // More chat pushes the oldest chat out of the cloud copy as usual; the running game stays.
         f.merge((0..20).map(|i| ServerMsg::new(&owner, "Own", ch, &format!("n{i}"), 5000 + i)).collect());
+        f.cloud_cut();
         assert_eq!(f.messages.iter().filter(|m| !crate::games::is_step(&m.body)).count(), 100);
-        assert_eq!(f.messages.iter().filter(|m| crate::games::is_step(&m.body)).count(), 300);
+        assert_eq!(f.messages.iter().filter(|m| crate::games::is_step(&m.body)).count(), 305);
     }
 
     #[test]
@@ -1396,6 +1411,9 @@ mod tests {
         let mut forged = ServerMsg::new(&owner, "Own", ch, "real", 6000); forged.body = "forged".into();
         msgs.push(forged);
         f.merge(msgs);
+        assert_eq!(f.messages.len(), 130, "this device keeps the whole history");
+        assert_eq!(f.for_cloud(f.messages.clone()).len(), 100, "the cloud copy has the newest 100");
+        f.cloud_cut();
         assert_eq!(f.messages.len(), 100);
         assert_eq!(f.messages[0].body, "m30");
         assert!(f.messages.iter().all(|m| m.author == owner.public()));
@@ -1739,6 +1757,7 @@ mod anarchy_tests {
         assert!(!accept_meta(&f.meta, &forged));
         // Lots of posts later, the channel list stays.
         for i in 0..(KEEP_PER_CHANNEL as u64 + 50) { f.merge(vec![ServerMsg::new(&bob, "Bob", ch, "spam", 100 + i)]); }
+        f.cloud_cut();
         assert!(f.channels().iter().any(|c| c.name == "memes"), "channel list never trimmed away");
         // Categories: Bo makes one and a channel in it; only Bo's renames count.
         let cat_post = ServerMsg::new(&bob, "Bob", sys, &anarchy_category_body("Fun"), 500);

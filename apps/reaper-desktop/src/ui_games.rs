@@ -62,7 +62,7 @@ impl App {
         let my_seat = g.seat_of(&me);
         // A move I sent that hasn't come back yet: don't let me move twice.
         let pend_id = egui::Id::new(("game-pending", gid));
-        let pending = ui.data(|d| d.get_temp::<(usize, std::time::Instant)>(pend_id)).map_or(false, |(n, t)| n == g.moves.len() && t.elapsed().as_secs() < 15);
+        let pending = ui.data(|d| d.get_temp::<(usize, std::time::Instant)>(pend_id)).map_or(false, |(n, t)| n == g.ply() as usize && t.elapsed().as_secs() < 15);
         let can_move = g.my_turn(&me) && !pending;
         egui::Frame::none().fill(SIDEBAR).rounding(8.0).inner_margin(10.0).show(ui, |ui| {
             ui.set_max_width(380.0);
@@ -91,8 +91,10 @@ impl App {
                 GameKind::Chess => chess_board(ui, &g, gid, can_move, flip, my_seat),
             };
             if let Some(mv) = picked {
-                ui.data_mut(|d| d.insert_temp(pend_id, (g.moves.len(), std::time::Instant::now())));
-                self.send_game(node, w, GameMsg { game: gid.to_string(), op: Op::Move { ply: g.moves.len() as u32, mv } });
+                ui.data_mut(|d| d.insert_temp(pend_id, (g.ply() as usize, std::time::Instant::now())));
+                // With the whole board after the move, so it shows even if earlier messages are gone.
+                let snap = g.snap_after(&mv);
+                self.send_game(node, w, GameMsg { game: gid.to_string(), op: Op::Move { ply: g.ply(), mv, snap } });
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -109,7 +111,7 @@ impl App {
                         ui.label(egui::RichText::new(tr("Give up this game?")).color(IDLE));
                         if ui.add(egui::Button::new(egui::RichText::new(tr("Resign")).color(Color32::WHITE)).fill(DND)).clicked() {
                             ui.data_mut(|d| d.remove::<bool>(ask));
-                            self.send_game(node, w, GameMsg { game: gid.to_string(), op: Op::Resign { ply: g.moves.len() as u32 } });
+                            self.send_game(node, w, GameMsg { game: gid.to_string(), op: Op::Resign { ply: g.ply() } });
                         }
                         if ui.button(tr("Cancel")).clicked() { ui.data_mut(|d| d.remove::<bool>(ask)); }
                     }

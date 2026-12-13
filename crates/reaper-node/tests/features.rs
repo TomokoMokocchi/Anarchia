@@ -2030,7 +2030,8 @@ async fn chess_in_a_dm_both_see_the_same_board() {
         let (who, other) = if i % 2 == 0 { (&a, bid) } else { (&b, aid) };
         // Wait until the mover sees the board up to here (the other side's move arrived).
         wait_until("the previous move arrives", || board(who, other).map_or(false, |g| g.moves.len() == i && g.players[1].is_some())).await;
-        who.send_text(other, &step(Op::Move { ply: i as u32, mv: m.to_string() }), None).await.unwrap();
+        let snap = board(who, other).unwrap().snap_after(m);
+        who.send_text(other, &step(Op::Move { ply: i as u32, mv: m.to_string(), snap }), None).await.unwrap();
     }
     wait_until("Ann's board has all four moves", || board(&a, bid).map_or(false, |g| g.moves.len() == 4)).await;
     wait_until("Bo's board has all four moves", || board(&b, aid).map_or(false, |g| g.moves.len() == 4)).await;
@@ -2042,4 +2043,27 @@ async fn chess_in_a_dm_both_see_the_same_board() {
     let unread = b.contacts().iter().find(|c| c.id == aid).unwrap().unread;
     assert_eq!(unread, 1);
     a.shutdown(); b.shutdown();
+}
+
+/// A P2P server: every member's device keeps the whole history (not just the newest 100 per
+/// channel), including someone who joins later; only cloud copies are cut to 100.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn server_history_is_kept_on_devices() {
+    let net = MemNet::new();
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes: Vec<(Node, Events)> = (0..3).map(|i| start(&net, dirs[i].path(), ["Host", "Bo", "Cy"][i], &format!("hist{i}.onion"))).collect();
+    for (x, _) in &nodes { x.transport_ready(); }
+    let (h, b, c) = (nodes[0].0.clone(), nodes[1].0.clone(), nodes[2].0.clone());
+    let sid = h.create_server("Long", None, None).unwrap();
+    b.import_server_string(&h.export_server_string(sid, None, false).unwrap(), None).unwrap();
+    let ch = h.servers().into_iter().find(|s| s.id == sid).unwrap().channels[0].0.id;
+    wait_until("both members", || h.servers().iter().find(|s| s.id == sid).map_or(false, |s| s.members.len() == 2)).await;
+    for i in 0..150 { h.send_server_message(sid, ch, &format!("msg {i}")).unwrap(); }
+    wait_until("Bo has all 150", || b.server_messages(sid, ch).len() >= 150).await;
+    assert_eq!(h.server_messages(sid, ch).len(), 150, "the host keeps them all too");
+    // Cy joins later and gets the whole history in her first sync.
+    c.import_server_string(&h.export_server_string(sid, None, false).unwrap(), None).unwrap();
+    wait_until("Cy has all 150", || c.server_messages(sid, ch).len() >= 150).await;
+    assert!(c.server_messages(sid, ch).iter().any(|m| m.body == "msg 0"));
+    for (x, _) in &nodes { x.shutdown(); }
 }
