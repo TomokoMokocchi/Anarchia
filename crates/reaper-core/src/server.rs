@@ -828,7 +828,7 @@ impl MemberTicket {
 impl ServerMsg {
     fn signing_bytes(&self) -> Vec<u8> { postcard::to_allocvec(&(&self.id, &self.channel, &self.author, &self.author_name, self.sent_at, &self.body)).unwrap() }
     pub fn new(me: &Identity, name: &str, channel: ChannelId, body: &str, now: u64) -> ServerMsg {
-        let mut m = ServerMsg { id: rand16(), channel, author: me.public(), author_name: name.chars().take(64).collect(), sent_at: now, body: body.into(), sig: vec![] };
+        let mut m = ServerMsg { id: rand16(), channel, author: me.public(), author_name: crate::identity::clip_name(name), sent_at: now, body: body.into(), sig: vec![] };
         m.sig = me.sign(&m.signing_bytes());
         m
     }
@@ -841,10 +841,34 @@ impl ServerMsg {
         m
     }
     pub fn verify(&self) -> Result<()> {
-        if self.body.len() > MAX_MSG || self.body.trim().is_empty() { return Err(Error::FriendString("bad message")); }
+        // (The name too: one message with a huge name made every sync batch holding it too big to
+        // send, so nothing after it ever got through.)
+        if self.body.len() > MAX_MSG || self.body.trim().is_empty() || self.author_name.chars().count() > 64 { return Err(Error::FriendString("bad message")); }
         self.author.verify(&self.signing_bytes(), &self.sig)
     }
 }
+
+/// Messages split into batches that each fit comfortably in one frame (`protocol::MAX_FRAME`):
+/// at most `max_count` messages and about 600 KB per batch.
+pub fn msg_batches(msgs: &[ServerMsg], max_count: usize) -> Vec<Vec<ServerMsg>> {
+    const BUDGET: usize = 600 * 1024;
+    let size = |m: &ServerMsg| m.body.len() + m.author_name.len() + m.sig.len() + 96;
+    let mut out: Vec<Vec<ServerMsg>> = vec![];
+    let (mut cur, mut bytes) = (vec![], 0usize);
+    for m in msgs {
+        let n = size(m);
+        if !cur.is_empty() && (cur.len() >= max_count.max(1) || bytes + n > BUDGET) { out.push(std::mem::take(&mut cur)); bytes = 0; }
+        cur.push(m.clone());
+        bytes += n;
+    }
+    if !cur.is_empty() { out.push(cur); }
+    out
+}
+/// Posts dated further ahead than this are refused until that time comes (they'd sit at the end of
+/// a channel forever and push real posts out of the cloud copy). Their author's device offers them
+/// again with later syncs, so a clock that is merely wrong only delays them.
+pub const MAX_FUTURE_SECS: u64 = 86_400;
+fn unix_now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(u64::MAX) }
 pub fn delete_sig(me: &Identity, id: &[u8; 16]) -> Vec<u8> { me.sign(&[b"reaper-srv-del".as_slice(), id].concat()) }
 pub fn verify_delete(author: &PublicId, id: &[u8; 16], sig: &[u8]) -> bool { author.verify(&[b"reaper-srv-del".as_slice(), id].concat(), sig).is_ok() }
 
@@ -1076,7 +1100,7 @@ impl ServerFile {
         let rejoin = prev.map_or(true, |p| p.left) && !left;
         let mut t = MemberTicket {
             server: self.meta.server,
-            member: Member { id: me.public(), name: name.chars().take(64).collect(), onion: onion.into() },
+            member: Member { id: me.public(), name: crate::identity::clip_name(name), onion: onion.into() },
             joined_at: if rejoin { now } else { prev.map_or(now, |p| p.joined_at) },
             seq: prev.map_or(1, |p| p.seq + 1), left, sig: vec![],
         };
@@ -1128,6 +1152,7 @@ impl ServerFile {
                 continue;
             }
             if !self.may_post(&m.author, &m.channel) { continue; }
+            if m.sent_at > unix_now().saturating_add(MAX_FUTURE_SECS) { continue; }
             // Communities have too many members to always know everyone's ticket: a valid signature is enough there.
             // (Anarchy: posts travel hop by hop, maybe ahead of their author's ticket: a valid signature is enough too.)
             if (self.ticket_of(&m.author).is_none() && !self.is_community() && !self.is_anarchy()) || (self.is_banned(&m.author) && !vouched) || m.verify().is_err() { continue; }
@@ -1373,6 +1398,35 @@ mod tests {
         assert!(!f.is_member(&ids[1].public()));
         let mut old = f.meta.clone(); old.version = 1;
         assert!(!accept_meta(&f.meta, &old));
+    }
+
+    #[test]
+    fn oversized_or_future_posts_are_refused_and_batches_fit_a_frame() {
+        let owner = Identity::generate();
+        let mut f = ServerFile::create(&owner, "Own", "own.onion", "Club", None).unwrap();
+        let ch = f.meta.channels[0].id;
+        let now = unix_now();
+        // A huge author name (it used to make every sync batch holding it too big to send).
+        let mut big = ServerMsg::new(&owner, "Own", ch, "hi", now);
+        big.author_name = "x".repeat(900_000);
+        big.sig = owner.sign(&big.signing_bytes());
+        assert!(big.verify().is_err());
+        // Dated far ahead: refused for now (it would sit at the end forever).
+        let future = ServerMsg::new(&owner, "Own", ch, "from the future", now + 10 * 86_400);
+        let soon = ServerMsg::new(&owner, "Own", ch, "clock a bit fast", now + 3_600);
+        let fresh = f.merge(vec![big, future, soon]);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].body, "clock a bit fast");
+        // Names are cut to 15 characters.
+        assert_eq!(ServerMsg::new(&owner, "  A very long display name ", ch, "x", now).author_name, "A very long dis");
+        // Batches: never more than the count, and each well under one frame.
+        let msgs: Vec<ServerMsg> = (0..400).map(|i| ServerMsg::new(&owner, "Own", ch, &"y".repeat(if i % 2 == 0 { 3_900 } else { 10 }), now)).collect();
+        let batches = msg_batches(&msgs, 150);
+        assert_eq!(batches.iter().map(|b| b.len()).sum::<usize>(), 400);
+        for b in &batches {
+            assert!(b.len() <= 150);
+            assert!(postcard::to_allocvec(&Packet::Msgs(b.clone())).unwrap().len() < crate::protocol::MAX_FRAME);
+        }
     }
 
     #[test]

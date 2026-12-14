@@ -950,7 +950,7 @@ impl App {
                 let tex = self.sp_pic.clone().and_then(|b| self.server_tex(ctx, &[0xfdu8; 16], &b));
                 if widgets::server_icon(ui, tex.as_ref(), if self.sp_name.is_empty() { &self.my_name } else { &self.sp_name }, 56.0, false).clicked() { self.pick_sp_pic(); }
                 ui.vertical(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.sp_name).hint_text(self.my_name.clone()).desired_width(220.0).char_limit(64));
+                    ui.add(egui::TextEdit::singleline(&mut self.sp_name).hint_text(self.my_name.clone()).desired_width(220.0).char_limit(reaper_core::identity::MAX_NAME));
                     ui.horizontal(|ui| {
                         if ui.small_button(tr("Choose a picture")).clicked() { self.pick_sp_pic(); }
                         if self.sp_pic.is_some() && ui.small_button(tr("Use my usual picture")).clicked() { self.sp_pic = None; }

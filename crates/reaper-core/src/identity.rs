@@ -10,6 +10,11 @@ use serde::{Deserialize, Serialize};
 // Animated GIF / APNG / animated WebP are free for everyone (no paywall tier).
 pub const MAX_AVATAR_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_BANNER_BYTES: usize = 10 * 1024 * 1024;
+/// Longest display name (characters) anyone can pick now. Names others picked before this limit
+/// (up to 64) still verify, but show cut to this length.
+pub const MAX_NAME: usize = 15;
+/// A name as it is shown and stored for others: trimmed and cut to `MAX_NAME` characters.
+pub fn clip_name(name: &str) -> String { name.trim().chars().take(MAX_NAME).collect::<String>().trim_end().to_string() }
 
 /// Long-term identity. Used ONLY to sign handshakes. It never encrypts
 /// messages: each contact gets its own fresh key (see `session`).

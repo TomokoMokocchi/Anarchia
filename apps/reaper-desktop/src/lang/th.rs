@@ -390,7 +390,7 @@ pub const T: &[(&str, &str)] = &[
     ("People need the key to read it. The title stays visible; the post and replies are encrypted and replies only go directly between the people in the thread.", "ต้องมีคีย์จึงจะอ่านได้ หัวข้อยังมองเห็นได้ โพสต์และคำตอบถูกเข้ารหัส และคำตอบส่งตรงระหว่างคนในเธรดเท่านั้น"),
     ("Per-person volume", "ระดับเสียงรายบุคคล"),
     ("Permanent", "ถาวร"),
-    ("Pick a display name (1-64 characters).", "เลือกชื่อที่แสดง (1-64 ตัวอักษร)"),
+    ("Pick a display name (1-15 characters).", "เลือกชื่อที่แสดง (1-15 ตัวอักษร)"),
     ("Pick a running program", "เลือกโปรแกรมที่กำลังทำงาน"),
     ("Pick friends: {n} more can join (up to {max} people).", "เลือกเพื่อน: เข้าร่วมได้อีก {n} คน (สูงสุด {max} คน)"),
     ("Play", "เล่น"),

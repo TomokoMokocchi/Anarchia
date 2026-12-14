@@ -252,7 +252,8 @@ impl Inner {
         }
         let path = a.path.clone().unwrap();
         let Ok(mut f) = std::fs::File::open(&path) else { let _ = self.send_wire(conn, &Wire::FileGone { id: att }).await; return };
-        if f.seek(SeekFrom::Start(start * CHUNK as u64)).is_err() { return; }
+        let Some(off) = start.checked_mul(CHUNK as u64).filter(|o| *o <= a.offer.size) else { return };
+        if f.seek(SeekFrom::Start(off)).is_err() { return; }
         let mut buf = vec![0u8; CHUNK];
         for index in start..a.offer.chunk_count() {
             if self.stopping() { return; }

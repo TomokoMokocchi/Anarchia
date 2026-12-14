@@ -75,7 +75,7 @@ impl Node {
             let p = reaper_core::identity::Profile { username: "x".into(), avatar: Some(b.clone()), ..Default::default() };
             p.validate()?;
         }
-        let name = name.map(|n| n.trim().chars().take(64).collect::<String>()).filter(|n| !n.is_empty());
+        let name = name.map(|n| reaper_core::identity::clip_name(&n)).filter(|n| !n.is_empty());
         let pic_changed = {
             let mut st = self.inner.st();
             match &name { Some(n) => { st.ext6.server_names.insert(server, n.clone()); } None => { st.ext6.server_names.remove(&server); } }

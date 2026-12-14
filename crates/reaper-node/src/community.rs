@@ -695,7 +695,7 @@ impl Inner {
         let _ = self.push_many(id, &member, pkts).await;
         if !full {
             let msgs = self.thread_msgs(id, thread);
-            for batch in msgs.chunks(150) { let _ = self.push_to(id, &member, Packet::Msgs(batch.to_vec())).await; }
+            for batch in server::msg_batches(&msgs, 150) { let _ = self.push_to(id, &member, Packet::Msgs(batch)).await; }
         }
         self.emit(Event::Server(id));
     }
@@ -1690,7 +1690,7 @@ impl Inner {
             let i = self.clone();
             tokio::spawn(async move {
                 let mut pkts: Vec<Packet> = i.hello_packets(id, host.id);
-                for b in mine.chunks(100) { pkts.push(Packet::Msgs(b.to_vec())); }
+                for b in server::msg_batches(&mine, 100) { pkts.push(Packet::Msgs(b)); }
                 pkts.push(Packet::Done);
                 let ok = i.push_many(id, &host, pkts).await;
                 if ok { if let Some(s) = i.st().servers.iter_mut().find(|s| s.file.id() == id) { s.synced.insert(host.id, newest); } i.save(); }

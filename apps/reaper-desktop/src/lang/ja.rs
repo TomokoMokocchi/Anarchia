@@ -390,7 +390,7 @@ pub const T: &[(&str, &str)] = &[
     ("People need the key to read it. The title stays visible; the post and replies are encrypted and replies only go directly between the people in the thread.", "読むにはキーが必要です。タイトルは見えたままで、投稿と返信は暗号化され、返信はスレッド内の人の間で直接だけやり取りされます。"),
     ("Per-person volume", "人ごとの音量"),
     ("Permanent", "永続"),
-    ("Pick a display name (1-64 characters).", "表示名を決めてください(1〜64文字)。"),
+    ("Pick a display name (1-15 characters).", "表示名を決めてください(1〜15文字)。"),
     ("Pick a running program", "実行中のプログラムを選ぶ"),
     ("Pick friends: {n} more can join (up to {max} people).", "フレンドを選択: あと {n} 人参加できます(最大 {max} 人)。"),
     ("Play", "再生"),

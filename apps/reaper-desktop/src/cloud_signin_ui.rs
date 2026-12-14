@@ -119,7 +119,7 @@ impl App {
                 egui::Frame::none().fill(RAIL).rounding(6.0).inner_margin(8.0).show(ui, |ui| {
                     ui.label(egui::RichText::new(trf("Already have an account on another device? It isn't saved in this {cloud} yet: on that device open Settings > Cloud backups, tick \"Sign in with {cloud} on new devices\" and wait for \"Saved\". Then press Back and sign in again. (Or use \"I already have an account on another device\" to link it with a code.)", &[("cloud", cloud)])).small().color(IDLE));
                 });
-                ui.add(egui::TextEdit::singleline(&mut self.csi.name).hint_text(tr("Display name")).desired_width(f32::INFINITY));
+                ui.add(egui::TextEdit::singleline(&mut self.csi.name).hint_text(tr("Display name")).desired_width(f32::INFINITY).char_limit(reaper_core::identity::MAX_NAME));
             }
         }
         if !(have_account && self.csi.same_pass) {
@@ -170,7 +170,7 @@ impl App {
             Some(copy) => match reaper_node::cloud_account::open_cloud_account(copy, &self.csi.account_pass) { Ok(b) => Some(b), Err(e) => { self.u_err = e.to_string(); return; } },
             None => None,
         };
-        if new_account && (self.csi.name.trim().is_empty() || self.csi.name.chars().count() > 64) { self.u_err = tr("Pick a display name (1-64 characters).").into(); return; }
+        if new_account && (self.csi.name.trim().is_empty() || self.csi.name.chars().count() > reaper_core::identity::MAX_NAME) { self.u_err = tr("Pick a display name (1-15 characters).").into(); return; }
         let Some((_, link)) = self.csi.done.take() else { return };
         let pass = std::mem::take(&mut self.csi.pass);
         let account_pass = std::mem::take(&mut self.csi.account_pass);

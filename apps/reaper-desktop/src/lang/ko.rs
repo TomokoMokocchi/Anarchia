@@ -390,7 +390,7 @@ pub const T: &[(&str, &str)] = &[
     ("People need the key to read it. The title stays visible; the post and replies are encrypted and replies only go directly between the people in the thread.", "읽으려면 키가 필요합니다. 제목은 계속 보이며, 게시물과 답글은 암호화되고 답글은 스레드 안의 사람들끼리만 직접 전달됩니다."),
     ("Per-person volume", "사람별 음량"),
     ("Permanent", "영구"),
-    ("Pick a display name (1-64 characters).", "표시 이름을 정하세요 (1~64자)."),
+    ("Pick a display name (1-15 characters).", "표시 이름을 정하세요 (1~15자)."),
     ("Pick a running program", "실행 중인 프로그램 선택"),
     ("Pick friends: {n} more can join (up to {max} people).", "친구 선택: {n}명 더 참여할 수 있습니다 (최대 {max}명)."),
     ("Play", "재생"),

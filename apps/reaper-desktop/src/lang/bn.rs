@@ -390,7 +390,7 @@ pub const T: &[(&str, &str)] = &[
     ("People need the key to read it. The title stays visible; the post and replies are encrypted and replies only go directly between the people in the thread.", "পড়তে কী লাগবে। শিরোনাম দেখা যায়; পোস্ট ও উত্তর এনক্রিপ্ট করা এবং উত্তর কেবল থ্রেডের লোকদের মধ্যে সরাসরি যায়।"),
     ("Per-person volume", "ব্যক্তিভিত্তিক ভলিউম"),
     ("Permanent", "স্থায়ী"),
-    ("Pick a display name (1-64 characters).", "একটি প্রদর্শন নাম বেছে নিন (১-৬৪ অক্ষর)।"),
+    ("Pick a display name (1-15 characters).", "একটি প্রদর্শন নাম বেছে নিন (১-১৫ অক্ষর)।"),
     ("Pick a running program", "চলমান প্রোগ্রাম বেছে নিন"),
     ("Pick friends: {n} more can join (up to {max} people).", "বন্ধু বেছে নিন: আরও {n} জন যোগ দিতে পারেন (সর্বোচ্চ {max} জন)।"),
     ("Play", "চালান"),

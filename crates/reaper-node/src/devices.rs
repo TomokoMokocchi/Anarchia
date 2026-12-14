@@ -23,7 +23,7 @@ use reaper_core::session::DevChains;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::timeout;
 
@@ -125,8 +125,18 @@ enum SibMsg {
     Settings(Box<reaper_core::settings::Settings>, u64),
     /// My pinned channels and threads (the whole list; when it changed: the newest wins).
     Pins(Vec<crate::pins::Pin>, u64),
+    /// One part of a queued item too big for one frame (e.g. my profile with both a picture and a
+    /// banner): parts share the item's `seq`, and the item is used once all have arrived.
+    Part { index: u32, total: u32, data: Vec<u8> },
 }
 const GIF_PART: usize = 512 * 1024;
+/// Queued items bigger than this go in `SibMsg::Part`s (a frame holds at most 1 MB).
+const SIB_PART: usize = 600 * 1024;
+/// Parts received so far, per (data folder, device, seq): several nodes can share a process (tests).
+fn sib_parts() -> &'static Mutex<HashMap<(std::path::PathBuf, u32, u64), Vec<Option<Vec<u8>>>>> {
+    static P: std::sync::OnceLock<Mutex<HashMap<(std::path::PathBuf, u32, u64), Vec<Option<Vec<u8>>>>>> = std::sync::OnceLock::new();
+    P.get_or_init(Default::default)
+}
 /// Undelivered texts other devices left with me for the cloud outbox, per device.
 pub(crate) type Relayed = HashMap<u32, Vec<(u64, Vec<u8>, u64)>>;
 
@@ -558,7 +568,7 @@ impl Inner {
         {
             let mut st = self.st();
             let Some(c) = st.contacts.get_mut(&id) else { return };
-            let name: String = snap.profile.username.trim().chars().take(64).collect();
+            let name = reaper_core::identity::clip_name(&snap.profile.username);
             if !name.is_empty() { c.profile.username = name; }
             c.profile.bio = snap.profile.bio.chars().take(500).collect();
             c.profile.avatar = snap.profile.avatar.filter(|b| valid(b));
@@ -855,7 +865,7 @@ impl Inner {
                     }
                     let new: Vec<ServerMsg> = s.file.messages.iter().filter(|m| !have.srv_msgs.contains(&m.id)).cloned().collect();
                     for m in &new { have.srv_msgs.insert(m.id); }
-                    for chunk in new.chunks(100) { srv_out.push(SibMsg::ServerMsgs { id, msgs: chunk.to_vec() }); }
+                    for chunk in reaper_core::server::msg_batches(&new, 100) { srv_out.push(SibMsg::ServerMsgs { id, msgs: chunk }); }
                 }
                 // Servers it had from me that are gone here: I left them.
                 let gone: Vec<ServerId> = have.servers.keys().filter(|id| !st.servers.iter().any(|s| s.file.id() == **id)).copied().collect();
@@ -951,6 +961,18 @@ impl Inner {
                 }
                 continue;
             }
+            if it.data.len() > SIB_PART {
+                // Too big for one frame: in parts (otherwise it failed every time and nothing queued
+                // after it ever reached the other device).
+                let parts: Vec<&[u8]> = it.data.chunks(SIB_PART).collect();
+                let total = parts.len() as u32;
+                for (index, part) in parts.into_iter().enumerate() {
+                    let m = SibMsg::Part { index: index as u32, total, data: part.to_vec() };
+                    let Some(data) = postcard::to_allocvec(&m).ok().and_then(|p| Self::sib_seal(key, it.seq, &p)) else { return acked };
+                    if write_wire(&mut io, &Wire::SibFrame { seq: it.seq, data }).await.is_err() { return acked; }
+                }
+                continue;
+            }
             let Some(data) = Self::sib_seal(key, it.seq, &it.data) else { continue };
             if write_wire(&mut io, &Wire::SibFrame { seq: it.seq, data }).await.is_err() { return acked; }
         }
@@ -985,6 +1007,19 @@ impl Inner {
             Ok(SibMsg::GifPart { entry, index, total, data }) => {
                 if !self.gif_part(dev, entry, index, total, &data) { return true; } // more to come
             }
+            Ok(SibMsg::Part { index, total, data }) => {
+                if total == 0 || total > 64 || index >= total { return self.send_wire(conn, &Wire::Ack { n: seq }).await; }
+                let whole = {
+                    let mut g = sib_parts().lock().unwrap();
+                    let k = (self.dir.clone(), dev, seq);
+                    let v = g.entry(k.clone()).or_insert_with(|| vec![None; total as usize]);
+                    if v.len() != total as usize { *v = vec![None; total as usize]; }
+                    v[index as usize] = Some(data);
+                    if v.iter().all(|x| x.is_some()) { g.remove(&k).map(|v| v.into_iter().flatten().flatten().collect::<Vec<u8>>()) } else { None }
+                };
+                let Some(whole) = whole else { return true }; // more to come
+                if let Ok(m) = postcard::from_bytes::<SibMsg>(&whole) { if !matches!(m, SibMsg::Part { .. } | SibMsg::GifPart { .. }) { self.apply_sib(dev, m); } }
+            }
             Ok(m) => self.apply_sib(dev, m),
             Err(_) => {}
         }
@@ -1016,7 +1051,7 @@ impl Inner {
     fn apply_sib(self: &Arc<Self>, from: u32, m: SibMsg) {
         let key = sync_key(from);
         match m {
-            SibMsg::Alive(_) => {}
+            SibMsg::Alive(_) | SibMsg::Part { .. } => {}
             SibMsg::Pins(p, at) => {
                 let took = { let mut st = self.st(); let t = crate::pins::take_pins(&mut st, p, at); if t { st.ext7.set(&format!("sib_pins:{from}"), &at); } t };
                 if took { self.save(); self.emit(crate::node::Event::SettingsChanged); }

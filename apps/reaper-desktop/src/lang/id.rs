@@ -390,7 +390,7 @@ pub const T: &[(&str, &str)] = &[
     ("People need the key to read it. The title stays visible; the post and replies are encrypted and replies only go directly between the people in the thread.", "Orang butuh kunci untuk membacanya. Judul tetap terlihat; postingan dan balasan terenkripsi, dan balasan hanya langsung antar orang di utas."),
     ("Per-person volume", "Volume per orang"),
     ("Permanent", "Permanen"),
-    ("Pick a display name (1-64 characters).", "Pilih nama tampilan (1-64 karakter)."),
+    ("Pick a display name (1-15 characters).", "Pilih nama tampilan (1-15 karakter)."),
     ("Pick a running program", "Pilih program yang berjalan"),
     ("Pick friends: {n} more can join (up to {max} people).", "Pilih teman: {n} lagi bisa bergabung (hingga {max} orang)."),
     ("Play", "Putar"),

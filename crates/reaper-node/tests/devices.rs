@@ -565,3 +565,24 @@ async fn pins_follow_me_to_my_devices_only() {
     assert!(b.pins().is_empty(), "another member never gets my pins");
     a.shutdown(); a2.shutdown(); b.shutdown();
 }
+
+// A profile with a big picture AND a big banner is more than one frame holds. It used to fail every
+// time, and everything queued for the other device after it never arrived either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_big_profile_reaches_the_other_device_and_doesnt_block_the_rest() {
+    let net = MemNet::new();
+    let (da, db, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, _ea) = start(&net, da.path(), "Ann", "ann1.onion");
+    let (b, _eb) = start(&net, db.path(), "Bob", "bob.onion");
+    friends(&a, &b).await;
+    let (a2, _e2) = link(&net, &a, d2.path(), "ann2.onion").await;
+    wait_until("both devices know both addresses", || a.my_devices().devs.iter().filter(|d| !d.onion.is_empty()).count() == 2 && a2.my_devices().devs.iter().filter(|d| !d.onion.is_empty()).count() == 2).await;
+    let png = |fill: u8| { let mut v = vec![0x89, b'P', b'N', b'G']; v.resize(850 * 1024, fill); v };
+    a.set_picture(false, Some(png(1))).unwrap();
+    a.set_picture(true, Some(png(2))).unwrap();
+    a.update_profile("Annie", "big pictures").unwrap();
+    b.send_text(a.my_id(), "after the big profile", None).await.unwrap();
+    wait_until("the second device has the big profile", || { let p = a2.my_profile(); p.username == "Annie" && p.avatar.as_ref().map(|x| x.len()) == Some(850 * 1024) && p.banner.as_ref().map(|x| x.len()) == Some(850 * 1024) }).await;
+    wait_until("and the message after it", || has_text(&a2, b.my_id(), "after the big profile")).await;
+    a.shutdown(); a2.shutdown(); b.shutdown();
+}

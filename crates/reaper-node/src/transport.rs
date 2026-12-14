@@ -1,7 +1,7 @@
 //! The seam between the engine and the network. `reaper-tor` implements this over
 //! arti; tests use `mem::MemNet`, an in-process network.
 use async_trait::async_trait;
-use reaper_core::protocol::{decode_frame, encode_frame, Wire, MAX_FRAME};
+use reaper_core::protocol::{encode_frame, Wire, MAX_FRAME};
 use std::sync::{Arc, RwLock};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -41,6 +41,10 @@ pub async fn write_wire<W: AsyncWrite + Unpin + ?Sized>(w: &mut W, msg: &Wire) -
 
 /// Read one frame. `Ok(None)` means the peer closed cleanly between frames.
 pub async fn read_wire<R: AsyncRead + Unpin + ?Sized>(r: &mut R) -> Result<Option<Wire>, TransportError> {
+    Ok(read_wire_ex(r).await?.map(|(w, _)| w))
+}
+/// `read_wire` plus the frame's trailer (see `reaper_core::protocol::decode_frame_ex`).
+pub async fn read_wire_ex<R: AsyncRead + Unpin + ?Sized>(r: &mut R) -> Result<Option<(Wire, Vec<u8>)>, TransportError> {
     let mut len = [0u8; 4];
     match r.read_exact(&mut len).await {
         Ok(_) => {}
@@ -52,7 +56,7 @@ pub async fn read_wire<R: AsyncRead + Unpin + ?Sized>(r: &mut R) -> Result<Optio
     let mut buf = vec![0u8; 4 + n];
     buf[..4].copy_from_slice(&len);
     r.read_exact(&mut buf[4..]).await?;
-    Ok(decode_frame(&buf)?.map(|(w, _)| w))
+    Ok(reaper_core::protocol::decode_frame_ex(&buf)?.map(|(w, t, _)| (w, t)))
 }
 
 /// A transport that can be plugged in after the node starts. The app unlocks the encrypted data

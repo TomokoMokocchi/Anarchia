@@ -140,7 +140,7 @@ pub struct Contact {
 
 impl Contact {
     pub fn new(id: PublicId, onion: String, name: &str, session: Session, added_at: u64) -> Contact {
-        let name: String = name.trim().chars().take(64).collect();
+        let name = reaper_core::identity::clip_name(name);
         Contact {
             id, onion, session, added_at,
             profile: Profile { username: if name.is_empty() { "Unknown".into() } else { name }, ..Default::default() },

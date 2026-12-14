@@ -623,7 +623,7 @@ impl App {
     fn unlock(&mut self) {
         self.u_err.clear();
         if self.gate == Gate::Create {
-            if self.u_name.trim().is_empty() || self.u_name.chars().count() > 64 { self.u_err = tr("Pick a display name (1-64 characters).").into(); return; }
+            if self.u_name.trim().is_empty() || self.u_name.chars().count() > reaper_core::identity::MAX_NAME { self.u_err = tr("Pick a display name (1-15 characters).").into(); return; }
             if self.u_pass.chars().count() < 8 { self.u_err = tr("Use a passphrase of at least 8 characters. It encrypts your keys and messages on this computer.").into(); return; }
             if self.u_pass != self.u_pass2 { self.u_err = tr("The two passphrases don't match.").into(); return; }
             // Live USB: a new account goes into its own identity folder (named from the display name).
@@ -2190,7 +2190,7 @@ impl App {
                             ui.label(egui::RichText::new(tr("Create your profile")).strong().size(18.0));
                             ui.label(egui::RichText::new(tr("Your keys and messages are stored encrypted on this computer.")).small().color(MUTED));
                             ui.add_space(6.0);
-                            ui.add(egui::TextEdit::singleline(&mut self.u_name).hint_text(tr("Display name")).desired_width(f32::INFINITY));
+                            ui.add(egui::TextEdit::singleline(&mut self.u_name).hint_text(tr("Display name")).desired_width(f32::INFINITY).char_limit(reaper_core::identity::MAX_NAME));
                             ui.add(egui::TextEdit::singleline(&mut self.u_pass).password(true).hint_text(tr("Passphrase (8+ characters)")).desired_width(f32::INFINITY));
                             let r = ui.add(egui::TextEdit::singleline(&mut self.u_pass2).password(true).hint_text(tr("Repeat passphrase")).desired_width(f32::INFINITY));
                             go |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));

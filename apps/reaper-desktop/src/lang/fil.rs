@@ -390,7 +390,7 @@ pub const T: &[(&str, &str)] = &[
     ("People need the key to read it. The title stays visible; the post and replies are encrypted and replies only go directly between the people in the thread.", "Kailangan ng key para mabasa ito. Nakikita pa rin ang pamagat; naka-encrypt ang post at mga sagot, at ang mga sagot ay direktang dumadaan lang sa pagitan ng mga tao sa thread."),
     ("Per-person volume", "Volume bawat tao"),
     ("Permanent", "Permanente"),
-    ("Pick a display name (1-64 characters).", "Pumili ng display name (1-64 na character)."),
+    ("Pick a display name (1-15 characters).", "Pumili ng display name (1-15 na character)."),
     ("Pick a running program", "Pumili ng tumatakbong programa"),
     ("Pick friends: {n} more can join (up to {max} people).", "Pumili ng kaibigan: {n} pa ang puwedeng sumali (hanggang {max} tao)."),
     ("Play", "I-play"),

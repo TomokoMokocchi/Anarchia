@@ -390,7 +390,7 @@ pub const T: &[(&str, &str)] = &[
     ("People need the key to read it. The title stays visible; the post and replies are encrypted and replies only go directly between the people in the thread.", "需要密钥才能阅读。标题保持可见;帖子和回复都已加密,回复只在帖子串中的人之间直接传送。"),
     ("Per-person volume", "每人音量"),
     ("Permanent", "永久"),
-    ("Pick a display name (1-64 characters).", "请选择显示名称(1-64 个字符)。"),
+    ("Pick a display name (1-15 characters).", "请选择显示名称(1-15 个字符)。"),
     ("Pick a running program", "选择正在运行的程序"),
     ("Pick friends: {n} more can join (up to {max} people).", "选择好友:还可加入 {n} 人(最多 {max} 人)。"),
     ("Play", "播放"),

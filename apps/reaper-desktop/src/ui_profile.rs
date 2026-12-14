@@ -244,7 +244,7 @@ impl App {
             ui.vertical(|ui| {
                 ui.set_width(300.0);
                 ui.label(egui::RichText::new(tr("DISPLAY NAME")).small().strong().color(MUTED));
-                ui.text_edit_singleline(&mut self.my_name);
+                ui.add(egui::TextEdit::singleline(&mut self.my_name).char_limit(reaper_core::identity::MAX_NAME));
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(tr("CUSTOM STATUS")).small().strong().color(MUTED));
                 ui.add(egui::TextEdit::singleline(&mut self.my_card_edit.status_text).hint_text(tr("What's up?")).char_limit(128));

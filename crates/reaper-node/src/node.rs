@@ -200,7 +200,9 @@ pub(crate) enum Kind {
     Unknown,
     Friend(PublicId),
     Media { peer: PublicId, call_id: [u8; 16], track: Track },
-    Server { id: ServerId, from: PublicId },
+    /// `trusted` = `from` is proven (a signed hello, or someone who has never signed one: an older
+    /// version). False only for an unsigned hello claiming to be someone whose version signs.
+    Server { id: ServerId, from: PublicId, trusted: bool },
     Sync,
     /// Another device of my own account.
     Sibling(u32),
@@ -305,7 +307,16 @@ impl Node {
         transport: Arc<dyn Transport>, incoming: mpsc::Receiver<BoxIo>, cfg: NodeConfig,
     ) -> Result<(Node, mpsc::UnboundedReceiver<Event>), NodeError> {
         let (vault, st) = Vault::open(dir, passphrase)?;
-        let mut st = match st { Some(s) => s, None => { let s = State::fresh(default_name, dir.to_path_buf()); vault.save(&s)?; s } };
+        let mut st = match st { Some(s) => s, None => { let s = State::fresh(&reaper_core::identity::clip_name(default_name), dir.to_path_buf()); vault.save(&s)?; s } };
+        // Names are at most 15 characters now: a longer one picked before is cut once, as a new
+        // version of my card (so friends and servers get the short one).
+        let clipped = reaper_core::identity::clip_name(&st.profile.username);
+        if !clipped.is_empty() && clipped != st.profile.username.trim() {
+            st.profile.username = clipped;
+            let t = now().max(st.ext7.get::<u64>("card_at").unwrap_or(0) + 1);
+            st.ext7.set("card_at", &t);
+            vault.save(&st)?;
+        }
         // One-time: friend/server file uploads default to 1 MB/s (passive limit). Applied once, so a
         // user who later picks "unlimited" (0) keeps it; downloads stay unlimited.
         if st.ext7.get::<bool>("up_rate_1mbps_v1") != Some(true) {
@@ -855,6 +866,7 @@ impl Node {
         let i = &self.inner;
         let ids: Vec<PublicId> = {
             let mut st = i.st();
+            if username.trim().chars().count() > reaper_core::identity::MAX_NAME { return Err(NodeError::other(format!("names can be at most {} characters", reaper_core::identity::MAX_NAME))); }
             let p = Profile { username: username.trim().into(), bio: bio.into(), ..st.profile.clone() };
             p.validate()?;
             st.profile = p;
@@ -1184,6 +1196,9 @@ impl Inner {
             // Text, deletes and my profile (so friends get it while I'm offline). Never attachments.
             let backup = matches!(p, Payload::Text { .. } | Payload::Delete { .. } | Payload::Card { .. } | Payload::Avatar(_) | Payload::Banner(_) | Payload::Profile(_) | Payload::Pronouns(_) | Payload::Edit { .. } | Payload::Servers(_));
             let _ = c;
+            // Too big for one frame: refused here. Queued, it failed every time and held up
+            // everything sent to this friend after it.
+            if postcard::to_allocvec(&p).map_or(true, |b| b.len() > reaper_core::protocol::MAX_FRAME - 8 * 1024) { return Err(NodeError::other("that is too big to send in one message")); }
             let frame = crate::devices::seal_to(&mut st, to, &p)?;
             let counter = frame_counter(&frame).ok_or(reaper_core::Error::Crypto)?;
             let Some(c) = st.contacts.get_mut(&to) else { return Err(NodeError::NoSuchContact) };
@@ -1217,6 +1232,15 @@ impl Inner {
     pub(crate) async fn send_wire(&self, conn: &Conn, w: &Wire) -> bool {
         let mut g = conn.w.lock().await;
         matches!(timeout(IO_TIMEOUT, write_wire(&mut *g, w)).await, Ok(Ok(())))
+    }
+    /// First frame on a server stream to member `to`: the server-key proof, plus my signature that
+    /// it really is me (older versions ignore the signature; see `protocol::server_hi_trailer`).
+    pub(crate) async fn send_server_hi(&self, conn: &Conn, server: [u8; 16], proof: [u8; 32], to: PublicId) -> bool {
+        let me = self.identity.public();
+        let Ok(frame) = reaper_core::protocol::encode_frame_trailer(&Wire::ServerHi { server, from: me, proof }, &reaper_core::protocol::server_hi_trailer(&self.identity, &server, &to)) else { return false };
+        let mut g = conn.w.lock().await;
+        let w = async { use tokio::io::AsyncWriteExt; g.write_all(&frame).await?; g.flush().await };
+        matches!(timeout(IO_TIMEOUT, w).await, Ok(Ok(())))
     }
 
     // ---------- connections ----------
@@ -1321,6 +1345,13 @@ impl Inner {
             c.queue.iter().filter(|q| !sent.contains(&q.counter)).map(|q| (q.counter, q.frame.clone(), q.msg_id)).collect()
         };
         for (n, frame, msg_id) in todo {
+            // One that can never fit in a frame (queued by an older version): drop it, don't let it
+            // hold up everything behind it.
+            if frame.len() > reaper_core::protocol::MAX_FRAME - 64 {
+                { let mut st = self.st(); if let Some(c) = st.contacts.get_mut(&id) { c.queue.retain(|q| q.counter != n); } }
+                self.save();
+                continue;
+            }
             if !self.send_wire(&conn, &Wire::Sealed(frame)).await { self.drop_conn(id, conn.id); self.note_fail(id); return false; }
             conn.sent.lock().unwrap().insert(n);
             if let Some(m) = msg_id { self.set_state(id, m, MsgState::Sent); }
@@ -1369,14 +1400,14 @@ impl Inner {
             // Sync streams wait for a human to type a code, so they get a longer idle limit.
             // Server streams (people I'm only in a server with): dropped after 3 minutes without data.
             let idle = match kind { Kind::Sync => Duration::from_secs(600), Kind::Server { .. } => Duration::from_secs(crate::servers::CONNECTED_SECS), _ => IDLE_TIMEOUT };
-            let wire = match pending.take() {
-                Some(w) => w,
+            let (wire, trailer) = match pending.take() {
+                Some(w) => (w, vec![]),
                 None => tokio::select! {
-                    r = timeout(idle, read_wire(&mut rd)) => match r { Ok(Ok(Some(w))) => w, _ => break },
+                    r = timeout(idle, crate::transport::read_wire_ex(&mut rd)) => match r { Ok(Ok(Some(w))) => w, _ => break },
                     _ = sd.wait_for(|v| *v) => break,
                 },
             };
-            if !self.on_wire(wire, &conn, &mut kind).await { break; }
+            if !self.on_wire(wire, &trailer, &conn, &mut kind).await { break; }
         }
         match kind {
             Kind::Friend(id) => self.drop_conn(id, conn.id),
@@ -1387,7 +1418,7 @@ impl Inner {
     }
 
     /// `false` = close this stream.
-    async fn on_wire(self: &Arc<Self>, wire: Wire, conn: &Arc<Conn>, kind: &mut Kind) -> bool {
+    async fn on_wire(self: &Arc<Self>, wire: Wire, trailer: &[u8], conn: &Arc<Conn>, kind: &mut Kind) -> bool {
         match (wire, &*kind) {
             (Wire::Hello(h), Kind::Unknown) => self.on_hello(h, conn, kind).await,
             (Wire::Hi { tag }, Kind::Unknown) => {
@@ -1415,12 +1446,12 @@ impl Inner {
                 self.on_media(*peer, call_id, track, seq, &data);
                 true
             }
-            (Wire::ServerHi { server, from, proof }, Kind::Unknown) => match self.server_hi_check(&server, &from, &proof) {
-                Ok(()) => { *kind = Kind::Server { id: server, from }; true }
+            (Wire::ServerHi { server, from, proof }, Kind::Unknown) => match self.server_hi_check(&server, &from, &proof, trailer) {
+                Ok(trusted) => { *kind = Kind::Server { id: server, from, trusted }; true }
                 Err(Some(meta)) => { let _ = self.send_wire(conn, &Wire::ServerFrame(meta)).await; false }
                 Err(None) => false,
             },
-            (Wire::ServerFrame(data), Kind::Server { id, from }) => { let (id, from) = (*id, *from); self.on_server_frame(id, from, &data, conn).await }
+            (Wire::ServerFrame(data), Kind::Server { id, from, trusted }) => { let (id, from, trusted) = (*id, *from, *trusted); self.on_server_frame(id, from, trusted, &data, conn).await }
             (Wire::SyncHello { nonce, new_pub }, Kind::Unknown) => {
                 let ok = self.on_sync_hello(nonce, new_pub, conn.clone());
                 if ok { *kind = Kind::Sync; }
@@ -1581,6 +1612,8 @@ impl Inner {
         match p {
             Payload::Text { id: mid, body, reply_to, sent_at } => {
                 if body.len() > MAX_TEXT { return; }
+                // A date in the future would pin it below everything sent later.
+                let sent_at = sent_at.min(now() + 300);
                 let ping = mentions(&body, &self.my_name());
                 let fresh = {
                     let mut st = self.st();
@@ -1593,6 +1626,7 @@ impl Inner {
                 if fresh { self.save(); self.emit(Event::Message(id, mid)); self.notify_dm(id, &body, ping, sent_at); }
             }
             Payload::Attachment { msg_id, offer, sent_at } => {
+                let sent_at = sent_at.min(now() + 300);
                 let fresh = {
                     let mut st = self.st();
                     if st.messages.iter().any(|m| m.id == msg_id && m.contact == id) { false } else {
@@ -1614,7 +1648,7 @@ impl Inner {
                 if !self.st().settings.link_previews.show || preview.validate().is_err() { return; }
                 let ok = {
                     let mut st = self.st();
-                    st.messages.iter_mut().find(|m| m.id == msg_id && m.contact == id && !m.outgoing).map(|m| m.previews.push(preview)).is_some()
+                    st.messages.iter_mut().find(|m| m.id == msg_id && m.contact == id && !m.outgoing && m.previews.len() < 4).map(|m| m.previews.push(preview)).is_some()
                 };
                 if ok { self.save(); self.emit(Event::Message(id, msg_id)); }
             }
@@ -1638,7 +1672,7 @@ impl Inner {
                 self.emit(Event::Activity(id));
             }
             Payload::Profile(u) => {
-                let name: String = u.username.trim().chars().take(64).collect();
+                let name = reaper_core::identity::clip_name(&u.username);
                 if let Some(c) = self.st().contacts.get_mut(&id) {
                     if !name.is_empty() { c.profile.username = name; }
                     c.profile.bio = u.bio.chars().take(500).collect();
@@ -1647,7 +1681,7 @@ impl Inner {
                 self.emit(Event::ContactUpdated(id));
             }
             Payload::Card { username, bio, info } => {
-                let name: String = username.trim().chars().take(64).collect();
+                let name = reaper_core::identity::clip_name(&username);
                 {
                     let mut st = self.st();
                     let newer = st.ext.cards.get(&id).map_or(true, |c| info.updated >= c.updated);
@@ -1705,8 +1739,9 @@ impl Inner {
                 if m.get(&id) != Some(&p) { m.insert(id, p); st.ext7.set("fpronouns", &m); drop(st); self.save(); self.emit(Event::ContactUpdated(id)); }
             }
             Payload::Edit { id: mid, body } => {
-                // Only their own messages, and only text.
-                let ok = body.len() <= MAX_TEXT && { let mut st = self.st(); let ok = st.messages.iter_mut().find(|m| m.id == mid && m.contact == id && !m.outgoing).map(|m| m.body = body.clone()).is_some(); if ok { st.ext6.edited.insert(mid); } ok };
+                // Only their own messages, and only text. Never a game move (that would rewrite the
+                // game for everyone after the fact), in either direction.
+                let ok = body.len() <= MAX_TEXT && !reaper_core::games::is_step(&body) && reaper_core::games::GameMsg::find(&body).is_none() && { let mut st = self.st(); let ok = st.messages.iter_mut().find(|m| m.id == mid && m.contact == id && !m.outgoing && reaper_core::games::GameMsg::find(&m.body).is_none()).map(|m| m.body = body.clone()).is_some(); if ok { st.ext6.edited.insert(mid); } ok };
                 if ok { self.save(); self.emit(Event::ContactUpdated(id)); }
             }
             Payload::FriendAccept => {

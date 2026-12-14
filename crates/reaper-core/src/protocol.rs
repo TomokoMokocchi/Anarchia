@@ -173,9 +173,70 @@ pub fn encode_frame(w: &Wire) -> Result<Vec<u8>> {
 }
 /// Returns (frame, bytes consumed) or None if more data is needed.
 pub fn decode_frame(buf: &[u8]) -> Result<Option<(Wire, usize)>> {
+    Ok(decode_frame_ex(buf)?.map(|(w, _, n)| (w, n)))
+}
+/// Like `decode_frame`, plus whatever bytes follow the frame's `Wire` inside the same frame (a
+/// trailer). Older versions decode a frame with a trailer exactly as before: postcard ignores
+/// trailing bytes. That is how `ServerHi` carries its signature without breaking them.
+pub fn decode_frame_ex(buf: &[u8]) -> Result<Option<(Wire, Vec<u8>, usize)>> {
     if buf.len() < 4 { return Ok(None); }
     let n = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
     if n > MAX_FRAME { return Err(Error::Serde("frame too large".into())); }
     if buf.len() < 4 + n { return Ok(None); }
-    Ok(Some((postcard::from_bytes(&buf[4..4 + n])?, 4 + n)))
+    let (w, rest) = postcard::take_from_bytes::<Wire>(&buf[4..4 + n])?;
+    Ok(Some((w, rest.to_vec(), 4 + n)))
+}
+/// A frame whose `Wire` is followed by `trailer` (see `decode_frame_ex`).
+pub fn encode_frame_trailer(w: &Wire, trailer: &[u8]) -> Result<Vec<u8>> {
+    let mut b = postcard::to_allocvec(w)?;
+    b.extend_from_slice(trailer);
+    if b.len() > MAX_FRAME { return Err(Error::Serde("frame too large".into())); }
+    Ok([&(b.len() as u32).to_be_bytes()[..], &b].concat())
+}
+
+/// Trailer of a `ServerHi`: the sender's identity signature that the stream really is theirs. The
+/// server-key `proof` alone only shows "some member", so without this any member could speak as
+/// any other (voice, presence, the host's say-so). Bound to the receiver, so the one who gets it
+/// can't replay it to anybody else.
+const HI_SIG_MAGIC: &[u8; 4] = b"AHS1";
+fn server_hi_sig_bytes(server: &[u8; 16], from: &crate::identity::PublicId, to: &crate::identity::PublicId) -> Vec<u8> {
+    postcard::to_allocvec(&(b"anarchia-server-hi", server, from, to)).unwrap()
+}
+pub fn server_hi_trailer(me: &crate::identity::Identity, server: &[u8; 16], to: &crate::identity::PublicId) -> Vec<u8> {
+    let sig = me.sign(&server_hi_sig_bytes(server, &me.public(), to));
+    [&HI_SIG_MAGIC[..], &sig].concat()
+}
+/// What a `ServerHi`'s trailer says about who sent it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HiSig { None, Valid, Invalid }
+pub fn check_server_hi_trailer(trailer: &[u8], server: &[u8; 16], from: &crate::identity::PublicId, me: &crate::identity::PublicId) -> HiSig {
+    if trailer.is_empty() { return HiSig::None; }
+    if trailer.len() < 4 || &trailer[..4] != HI_SIG_MAGIC { return HiSig::Invalid; }
+    if from.verify(&server_hi_sig_bytes(server, from, me), &trailer[4..]).is_ok() { HiSig::Valid } else { HiSig::Invalid }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::Identity;
+
+    #[test]
+    fn server_hi_signature_reads_on_old_and_new_decoders() {
+        let (a, b, c) = (Identity::generate(), Identity::generate(), Identity::generate());
+        let server = [7u8; 16];
+        let hi = Wire::ServerHi { server, from: a.public(), proof: [1; 32] };
+        let frame = encode_frame_trailer(&hi, &server_hi_trailer(&a, &server, &b.public())).unwrap();
+        // An older version (plain decode_frame) still reads the hello.
+        let (w, n) = decode_frame(&frame).unwrap().unwrap();
+        assert!(matches!(w, Wire::ServerHi { .. }) && n == frame.len());
+        // A new one checks the signature: good for b, useless anywhere else, and not someone else's.
+        let (_, t, _) = decode_frame_ex(&frame).unwrap().unwrap();
+        assert_eq!(check_server_hi_trailer(&t, &server, &a.public(), &b.public()), HiSig::Valid);
+        assert_eq!(check_server_hi_trailer(&t, &server, &a.public(), &c.public()), HiSig::Invalid);
+        assert_eq!(check_server_hi_trailer(&t, &server, &c.public(), &b.public()), HiSig::Invalid);
+        assert_eq!(check_server_hi_trailer(&t, &[8; 16], &a.public(), &b.public()), HiSig::Invalid);
+        // Plain frames have no trailer.
+        let (_, t, _) = decode_frame_ex(&encode_frame(&hi).unwrap()).unwrap().unwrap();
+        assert_eq!(check_server_hi_trailer(&t, &server, &a.public(), &b.public()), HiSig::None);
+    }
 }

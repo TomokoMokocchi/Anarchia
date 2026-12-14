@@ -390,7 +390,7 @@ pub const T: &[(&str, &str)] = &[
     ("People need the key to read it. The title stays visible; the post and replies are encrypted and replies only go directly between the people in the thread.", "Cần khóa để đọc. Tiêu đề vẫn hiển thị; bài đăng và trả lời được mã hóa và trả lời chỉ đi thẳng giữa những người trong chủ đề."),
     ("Per-person volume", "Âm lượng từng người"),
     ("Permanent", "Vĩnh viễn"),
-    ("Pick a display name (1-64 characters).", "Chọn tên hiển thị (1-64 ký tự)."),
+    ("Pick a display name (1-15 characters).", "Chọn tên hiển thị (1-15 ký tự)."),
     ("Pick a running program", "Chọn chương trình đang chạy"),
     ("Pick friends: {n} more can join (up to {max} people).", "Chọn bạn bè: còn {n} người có thể tham gia (tối đa {max} người)."),
     ("Play", "Phát"),

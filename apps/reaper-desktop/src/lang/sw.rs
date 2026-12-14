@@ -390,7 +390,7 @@ pub const T: &[(&str, &str)] = &[
     ("People need the key to read it. The title stays visible; the post and replies are encrypted and replies only go directly between the people in the thread.", "Watu wanahitaji ufunguo kuisoma. Kichwa kinabaki kuonekana; chapisho na majibu yamesimbwa na majibu huenda moja kwa moja kati ya watu walio kwenye uzi tu."),
     ("Per-person volume", "Sauti ya kila mtu"),
     ("Permanent", "Ya kudumu"),
-    ("Pick a display name (1-64 characters).", "Chagua jina la kuonyesha (herufi 1-64)."),
+    ("Pick a display name (1-15 characters).", "Chagua jina la kuonyesha (herufi 1-15)."),
     ("Pick a running program", "Chagua programu inayoendeshwa"),
     ("Pick friends: {n} more can join (up to {max} people).", "Chagua marafiki: {n} zaidi wanaweza kujiunga (hadi watu {max})."),
     ("Play", "Cheza"),

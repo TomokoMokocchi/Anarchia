@@ -272,7 +272,7 @@ impl Inner {
         let proof = { let st = self.st(); match st.servers.iter().find(|s| s.file.id() == sid) { Some(s) => s.file.proof(&me), None => return } };
         let Some(io) = self.connect_member(&m.onion).await else { self.voice.vout.lock().unwrap().remove(&m.id); return };
         let (conn, _rd) = self.new_conn(io);
-        if !self.send_wire(&conn, &Wire::ServerHi { server: sid, from: me, proof }).await { self.voice.vout.lock().unwrap().remove(&m.id); return; }
+        if !self.send_server_hi(&conn, sid, proof, m.id).await { self.voice.vout.lock().unwrap().remove(&m.id); return; }
         while let Ok(Some(f)) = timeout(std::time::Duration::from_secs(crate::servers::CONNECTED_SECS), rx.recv()).await {
             if self.stopping() || self.voice.cur.lock().unwrap().map(|c| c.0) != Some(sid) { break; }
             if !self.send_wire(&conn, &Wire::ServerFrame(f)).await { break; }
@@ -284,7 +284,7 @@ impl Inner {
         let proof = { let st = self.st(); match st.servers.iter().find(|s| s.file.id() == sid) { Some(s) => s.file.proof(&me), None => return } };
         let Some(io) = self.connect_member(&m.onion).await else { self.voice.out.lock().unwrap().remove(&m.id); return };
         let (conn, _rd) = self.new_conn(io);
-        if !self.send_wire(&conn, &Wire::ServerHi { server: sid, from: me, proof }).await { self.voice.out.lock().unwrap().remove(&m.id); return; }
+        if !self.send_server_hi(&conn, sid, proof, m.id).await { self.voice.out.lock().unwrap().remove(&m.id); return; }
         // Nothing to send for 3 minutes: disconnect (reconnects when there is).
         while let Ok(Some(f)) = timeout(std::time::Duration::from_secs(crate::servers::CONNECTED_SECS), rx.recv()).await {
             if self.stopping() || self.voice.cur.lock().unwrap().map(|c| c.0) != Some(sid) { break; }

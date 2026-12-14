@@ -390,7 +390,7 @@ pub const T: &[(&str, &str)] = &[
     ("People need the key to read it. The title stays visible; the post and replies are encrypted and replies only go directly between the people in the thread.", "Okumak için anahtar gerekir. Başlık görünür kalır; gönderi ve yanıtlar şifrelidir ve yanıtlar yalnızca konudaki kişiler arasında doğrudan gider."),
     ("Per-person volume", "Kişi başı ses"),
     ("Permanent", "Kalıcı"),
-    ("Pick a display name (1-64 characters).", "Bir görünen ad seç (1-64 karakter)."),
+    ("Pick a display name (1-15 characters).", "Bir görünen ad seç (1-15 karakter)."),
     ("Pick a running program", "Çalışan bir program seç"),
     ("Pick friends: {n} more can join (up to {max} people).", "Arkadaş seç: {n} kişi daha katılabilir (en fazla {max} kişi)."),
     ("Play", "Oynat"),

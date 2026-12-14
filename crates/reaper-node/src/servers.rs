@@ -47,6 +47,10 @@ pub(crate) struct ServerRuntime {
     changed: Mutex<HashMap<ServerId, u64>>,
     retry: Mutex<HashMap<(ServerId, PublicId), (u32, u64)>>,
     busy: Mutex<HashSet<(ServerId, PublicId)>>,
+    /// When posts reached me this run (by post id). A post that arrives late (dated long before)
+    /// still counts as new for members I sync with afterwards: by date alone it fell outside their
+    /// window and, past the newest 100 of its channel, never got passed on.
+    arrived: Mutex<HashMap<[u8; 16], u64>>,
     pub(crate) seen: Mutex<HashMap<PublicId, u64>>,
     change_seq: Mutex<HashMap<ServerId, u64>>,
     /// Bulletins being uploaded (true = changed again meanwhile).
@@ -68,6 +72,8 @@ pub const CONNECTED_SECS: u64 = 60;
 
 /// Inbox entries kept.
 const INBOX_KEEP: usize = 300;
+/// ext7 key: everyone whose server hellos came signed (see `server_hi_check`).
+const HI_SIGNERS: &str = "hi_signers";
 fn hexs(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
 /// Deleted messages remembered per server (so they don't come back).
 const MAX_DELETES: usize = 1000;
@@ -156,7 +162,9 @@ impl Node {
             // (With the newest 100 per channel: the rest comes in their first sync.)
             let mut f = s.file.clone();
             f.messages = f.for_cloud(f.messages.clone());
-            f.export_string(None, true)
+            let full = f.export_string(None, true);
+            // Must fit in one message: if the history makes it too big, none (their first sync brings it).
+            if full.len() <= 700 * 1024 { full } else { f.messages.clear(); f.export_string(None, true) }
         };
         for f in friends {
             i.check_sendable(*f)?;
@@ -1056,6 +1064,12 @@ impl Inner {
             let Some(s) = st.servers.iter_mut().find(|s| s.file.id() == id) else { return };
             let fresh = if vouched { s.file.merge_from_host(msgs) } else { s.file.merge(msgs) };
             let fresh: Vec<ServerMsg> = fresh.into_iter().filter(|m| m.author != me).collect();
+            {
+                let t = now();
+                let mut a = self.servers_rt.arrived.lock().unwrap();
+                for m in &fresh { if m.sent_at.saturating_add(600) < t { a.insert(m.id, t); } }
+                if a.len() > 100_000 { a.retain(|_, at| t.saturating_sub(*at) < 86_400); }
+            }
             for m in &fresh { if (pings(&m.body) && !blocked.contains(&m.author)) && !s.mentions.contains(&m.id) { s.mentions.push(m.id); } }
             // Inbox: replies in threads I'm part of (started or wrote in), and pings anywhere.
             let mut news: Vec<(ServerMsg, bool)> = vec![];
@@ -1087,14 +1101,25 @@ impl Inner {
 
     /// Ok = accept the stream. Err(Some(frame)) = they hold the key but are banned: answer with the
     /// current settings (which tell them so) and close.
-    pub(crate) fn server_hi_check(&self, server: &ServerId, from: &PublicId, proof: &[u8; 32]) -> Result<(), Option<Vec<u8>>> {
-        let st = self.st();
+    /// Ok(trusted): see `Kind::Server`. A hello with a bad signature is refused outright.
+    pub(crate) fn server_hi_check(&self, server: &ServerId, from: &PublicId, proof: &[u8; 32], trailer: &[u8]) -> Result<bool, Option<Vec<u8>>> {
+        use reaper_core::protocol::{check_server_hi_trailer, HiSig};
+        let sig = check_server_hi_trailer(trailer, server, from, &self.identity.public());
+        if sig == HiSig::Invalid { return Err(None); }
+        let mut st = self.st();
         let Some(s) = st.servers.iter().find(|s| &s.file.id() == server && !s.left) else { return Err(None) };
         let same = |want: [u8; 32]| want.iter().zip(proof.iter()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
         if from == &self.identity.public() { return Err(None); }
         if same(s.file.proof(from)) {
             if s.file.is_banned(from) { return Err(Some(s.file.seal(&Packet::Meta(s.file.meta.clone())))); }
-            return Ok(());
+            // Once someone has signed a hello, an unsigned one in their name is a member posing as
+            // them: it still syncs (everything that matters there is signed) but can't speak for them.
+            let mut signers: HashSet<PublicId> = st.ext7.get(HI_SIGNERS).unwrap_or_default();
+            let trusted = match sig {
+                HiSig::Valid => { if signers.insert(*from) { st.ext7.set(HI_SIGNERS, &signers); drop(st); self.save(); } true }
+                _ => !signers.contains(from),
+            };
+            return Ok(trusted);
         }
         // They prove it with an older key: they missed a rotation (or were kicked). Answer with that key:
         // a banned person learns they're banned; a member gets the rotation and can retry.
@@ -1106,9 +1131,15 @@ impl Inner {
     }
 
     /// One sealed packet from a member. `false` closes the stream.
-    pub(crate) async fn on_server_frame(self: &Arc<Self>, id: ServerId, from: PublicId, data: &[u8], conn: &Arc<Conn>) -> bool {
+    pub(crate) async fn on_server_frame(self: &Arc<Self>, id: ServerId, from: PublicId, trusted: bool, data: &[u8], conn: &Arc<Conn>) -> bool {
         let Some((pkt, old_key)) = self.open_packet(id, data) else { return false };
         if old_key && !matches!(pkt, Packet::Rekey(_) | Packet::Done) { return true; } // nothing else is accepted on an old key
+        // Not proven to be `from` (see `Kind::Server`): only what carries its own signature, and
+        // nothing that speaks for them (voice, video, presence, rosters, the host's vouching).
+        if !trusted && !matches!(pkt, Packet::Meta(_) | Packet::Tickets(_) | Packet::Msgs(_) | Packet::Delete { .. } | Packet::Done | Packet::Rekey(_)
+            | Packet::Bulletin { .. } | Packet::Mailbox(_) | Packet::Layout(_) | Packet::Pic(_) | Packet::Card(_) | Packet::Joined { .. } | Packet::FileReq { .. }) {
+            return true;
+        }
         self.servers_rt.seen.lock().unwrap().insert(from, now());
         match pkt {
             Packet::VoiceState { channel, joined } => self.on_voice_state(id, from, channel, joined),
@@ -1123,7 +1154,7 @@ impl Inner {
             }
             Packet::Meta(m) => self.on_remote_meta(id, m),
             Packet::Tickets(ts) => self.on_remote_tickets(id, ts),
-            Packet::Msgs(ms) => { if self.owner_of(&id) == Some(from) { self.on_host_msgs(id, ms) } else { self.on_remote_msgs(id, ms) } }
+            Packet::Msgs(ms) => { if trusted && self.owner_of(&id) == Some(from) { self.on_host_msgs(id, ms) } else { self.on_remote_msgs(id, ms) } }
             Packet::Delete { id: mid, author, sig } => { self.apply_delete(id, mid, author, &sig); }
             Packet::Done => {
                 // Anarchy: someone without a seat (the member limit was reached before they joined)
@@ -1252,7 +1283,8 @@ impl Inner {
                 // since their last sync, plus the newest 100 per channel (late arrivals).
                 if let Some(since) = s.synced.get(&who).map(|t| t.saturating_sub(600)) {
                     let recent: HashSet<[u8; 16]> = s.file.for_cloud(msgs.clone()).iter().map(|m| m.id).collect();
-                    msgs.retain(|m| m.sent_at >= since || recent.contains(&m.id));
+                    let arrived = self.servers_rt.arrived.lock().unwrap();
+                    msgs.retain(|m| m.sent_at >= since || recent.contains(&m.id) || arrived.get(&m.id).map_or(false, |at| *at >= since));
                 }
             } else {
                 // Community (P2P sync from the host): never locked/friends-only threads, and only
@@ -1262,7 +1294,7 @@ impl Inner {
                 // Member entries: the same 100 the bulletin lists.
                 frames[1] = s.file.seal(&Packet::Tickets(self.listed_tickets(&s.file)));
             }
-            for batch in msgs.chunks(150) { frames.push(s.file.seal(&Packet::Msgs(batch.to_vec()))); }
+            for batch in server::msg_batches(&msgs, 150) { frames.push(s.file.seal(&Packet::Msgs(batch))); }
             let dels: Vec<([u8; 16], PublicId, Vec<u8>)> = st.ext7.get(&del_key(&id)).unwrap_or_default();
             for (mid, author, sig) in dels.into_iter().rev().take(200) { frames.push(s.file.seal(&Packet::Delete { id: mid, author, sig })); }
             frames.push(s.file.seal(&Packet::Done));
@@ -1423,7 +1455,7 @@ impl Inner {
         };
         let Some(io) = self.connect_member(&m.onion).await else { return false };
         let (conn, mut rd) = self.new_conn(io);
-        if !self.send_wire(&conn, &Wire::ServerHi { server: id, from: me, proof }).await { return false; }
+        if !self.send_server_hi(&conn, id, proof, m.id).await { return false; }
         let n = frames.len();
         // If they close on us (e.g. they answered the hello with a new key or "you're banned"),
         // still read that answer.

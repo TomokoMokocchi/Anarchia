@@ -390,7 +390,7 @@ pub const T: &[(&str, &str)] = &[
     ("People need the key to read it. The title stays visible; the post and replies are encrypted and replies only go directly between the people in the thread.", "برای خواندنش کلید لازم است. عنوان دیده می‌شود؛ پست و پاسخ‌ها رمزگذاری شده‌اند و پاسخ‌ها فقط مستقیم بین افراد رشته می‌روند."),
     ("Per-person volume", "بلندی صدای هر نفر"),
     ("Permanent", "دائمی"),
-    ("Pick a display name (1-64 characters).", "یک نام نمایشی انتخاب کنید (۱ تا ۶۴ نویسه)."),
+    ("Pick a display name (1-15 characters).", "یک نام نمایشی انتخاب کنید (۱ تا ۱۵ نویسه)."),
     ("Pick a running program", "انتخاب برنامهٔ در حال اجرا"),
     ("Pick friends: {n} more can join (up to {max} people).", "دوستان را انتخاب کنید: {n} نفر دیگر می‌توانند بپیوندند (تا {max} نفر)."),
     ("Play", "پخش"),

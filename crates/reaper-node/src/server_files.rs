@@ -482,7 +482,7 @@ impl Inner {
             // take tens of seconds, so trying them one-by-one (up to DIAL_TIMEOUT each) was the
             // "download stuck at 0%" on an otherwise-connected peer.
             let onions: Vec<String> = member.onion.split_whitespace().map(String::from).collect();
-            let Some((_conn, mut rd, first)) = self.race_file_source(id, onions, me, proof, req).await else {
+            let Some((_conn, mut rd, first)) = self.race_file_source(id, onions, author, proof, req).await else {
                 return Err(NodeError::other("the poster is offline, or none of their devices has the file"));
             };
             let mut first = Some(first);
@@ -519,7 +519,7 @@ impl Inner {
     /// fresh Tor circuit can take tens of seconds to build, so dialling the addresses one-by-one (up
     /// to `DIAL_TIMEOUT` each) made a download sit at 0% for ages even when a working address was in
     /// the list. Racing them means the first live device wins immediately.
-    async fn race_file_source(self: &Arc<Self>, id: ServerId, onions: Vec<String>, me: PublicId, proof: [u8; 32], req: Vec<u8>) -> Option<(Arc<Conn>, ReadHalf<BoxIo>, Vec<u8>)> {
+    async fn race_file_source(self: &Arc<Self>, id: ServerId, onions: Vec<String>, author: PublicId, proof: [u8; 32], req: Vec<u8>) -> Option<(Arc<Conn>, ReadHalf<BoxIo>, Vec<u8>)> {
         let mut set = tokio::task::JoinSet::new();
         for onion in onions {
             let me2 = self.clone();
@@ -527,7 +527,7 @@ impl Inner {
             set.spawn(async move {
                 let Ok(Ok(io)) = timeout(DIAL_TIMEOUT, me2.transport.connect(&onion)).await else { return None };
                 let (conn, mut rd) = me2.new_conn(io);
-                if !me2.send_wire(&conn, &Wire::ServerHi { server: id, from: me, proof }).await { return None; }
+                if !me2.send_server_hi(&conn, id, proof, author).await { return None; }
                 if !me2.send_wire(&conn, &Wire::ServerFrame(req)).await { return None; }
                 let Ok(Ok(Some(Wire::ServerFrame(f)))) = timeout(IO_TIMEOUT * 2, read_wire(&mut rd)).await else { return None };
                 let gone = { let st = me2.st(); st.servers.iter().find(|s| s.file.id() == id).and_then(|s| s.file.open(&f).ok()) };

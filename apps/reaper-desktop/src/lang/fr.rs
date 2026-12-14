@@ -390,7 +390,7 @@ pub const T: &[(&str, &str)] = &[
     ("People need the key to read it. The title stays visible; the post and replies are encrypted and replies only go directly between the people in the thread.", "Il faut la clé pour le lire. Le titre reste visible ; la publication et les réponses sont chiffrées et les réponses ne circulent que directement entre les personnes du fil."),
     ("Per-person volume", "Volume par personne"),
     ("Permanent", "Permanent"),
-    ("Pick a display name (1-64 characters).", "Choisis un nom d'affichage (1 à 64 caractères)."),
+    ("Pick a display name (1-15 characters).", "Choisis un nom d'affichage (1 à 15 caractères)."),
     ("Pick a running program", "Choisir un programme en cours"),
     ("Pick friends: {n} more can join (up to {max} people).", "Choisis des amis : encore {n} peuvent rejoindre (jusqu'à {max} personnes)."),
     ("Play", "Lire"),
