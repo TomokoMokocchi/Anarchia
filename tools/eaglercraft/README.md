@@ -12,7 +12,7 @@ pane, 2026-12-14.
 | Auto-join with Eaglercraft's own setting | **works, zero clicks** | `eaglercraftXOpts.joinServer` + a multiplayer relay pointing at a local bridge |
 | Bridge protocol | **known** | client opens `ws://<relay>/minecraft?target=<host:port>`, then sends plain Minecraft packets (protocol 776) in binary frames; replies go back the same way |
 | Name reaches the server | **works** | stand-in server (`fake-server.js`) received `login from Friendo` and answered by name |
-| Real always-on 26.2 server behind it | not yet run | needs the Minecraft 26.2 server jar (JDK 25 is installed) |
+| Real always-on 26.2 server behind it | **works** | official 26.2 `server.jar` (Java 25, `online-mode=false`, `server-ip=127.0.0.1`) behind `bridge.js`: two fresh identities auto-joined with zero clicks, spawned in the same world, chat reached the server log |
 
 ## Profile format (`<ns>.p`, base64 of uncompressed big-endian NBT)
 
@@ -61,7 +61,12 @@ Names: `[A-Za-z0-9_]`, 3–16 characters (Anarchia names are ≤15 now; other ch
    stay apart.
 4. **The HTML must be served over http** with `__eaglerAssetDownloadProgress` disabled. Otherwise the game
    fetches its inline assets with XMLHttpRequest and fails.
-5. Relay-LAN sharing (the game's "Open to LAN") also works between two visible windows, but it ends when the
+5. **A backgrounded game window drops out.** A hidden tab stops the game loop, so the client stops answering
+   keepalives and the server times it out after about 30 s of silence (seen: `Friendo lost connection: Timed out`).
+   The server itself keeps running. The app's game window must not be throttled, e.g. Chromium/WebView2
+   arguments `--disable-background-timer-throttling --disable-renderer-backgrounding
+   --disable-backgrounding-occluded-windows`, and it has to be checked that the game loop really keeps running.
+6. Relay-LAN sharing (the game's "Open to LAN") also works between two visible windows, but it ends when the
    host closes the game. It isn't the structure to build on.
 
 ## Files
