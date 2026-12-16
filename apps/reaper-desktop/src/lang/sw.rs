@@ -680,4 +680,10 @@ pub const T: &[(&str, &str)] = &[
     ("☁ Cloud backup: on…", "☁ Nakala ya wingu: imewashwa…"),
     ("📍 {n} mentions / new in your threads", "📍 Kutajwa {n} / mapya kwenye nyuzi zako"),
     ("🔔 {n} new in your threads", "🔔 {n} mapya kwenye nyuzi zako"),
+    ("Join world", "Jiunge na ulimwengu"),
+    ("Minecraft world", "Ulimwengu wa Minecraft"),
+    ("Host my world", "Endesha ulimwengu wangu"),
+    ("Play in my world", "Cheza katika ulimwengu wangu"),
+    ("Open Anarchia", "Fungua Anarchia"),
+    ("Exit", "Ondoka"),
 ];

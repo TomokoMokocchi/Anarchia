@@ -206,6 +206,8 @@ pub(crate) enum Kind {
     Sync,
     /// Another device of my own account.
     Sibling(u32),
+    /// A friend's game, playing in my world (see `world.rs`).
+    World { key: [u8; 32], seq: u64, tx: mpsc::Sender<Vec<u8>> },
 }
 
 pub(crate) struct Inner {
@@ -274,6 +276,7 @@ pub(crate) struct Inner {
     pub(crate) servers_rt: crate::servers::ServerRuntime,
     pub(crate) calls: crate::calls::Calls,
     pub(crate) voice: crate::voice::Voice,
+    pub(crate) world: crate::world::World,
     pub(crate) threads: crate::community::Threads,
     pub(crate) repos: crate::repos::Repos,
     pub(crate) limits: crate::ratelimit::Limits,
@@ -370,7 +373,7 @@ impl Node {
             locks: Default::default(), retry: Default::default(), catchup: Default::default(), typing_sent: Default::default(), events: etx, cfg,
             next_conn: AtomicU64::new(1), shutdown: watch::channel(false).0,
             store: RwLock::new(None), raw_store: RwLock::new(None), last_poll: Default::default(), friend_active: Default::default(), srv_list_at: Mutex::new(0), inbox_at: Mutex::new(0), queue_busy: Default::default(), queued_busy: Default::default(), gif_at: Mutex::new(0), sib_alive: Default::default(), sib_alive_sent: Mutex::new(0), was_writer: Default::default(), started_at: now(), repos_busy: Default::default(), gif_busy: Default::default(), gifs_pulled: Default::default(), sib_at: Mutex::new(0), sib_busy: Default::default(), ca_busy: Default::default(), old_copy_removed: Default::default(), comments_checked: Default::default(), restoring: Default::default(), to_scan: Mutex::new(None), backup_busy: AsyncMutex::new(()),
-            files: Default::default(), servers_rt: Default::default(), calls: Default::default(), voice: Default::default(), threads: Default::default(), repos: Default::default(), limits: Default::default(), pics: Default::default(), transfer: Mutex::new(None),
+            files: Default::default(), servers_rt: Default::default(), calls: Default::default(), voice: Default::default(), world: Default::default(), threads: Default::default(), repos: Default::default(), limits: Default::default(), pics: Default::default(), transfer: Mutex::new(None),
             open_conv: Default::default(), conv_seen: Default::default(), media_open: Default::default(),
             rt: tokio::runtime::Handle::current(),
         });
@@ -1313,6 +1316,7 @@ impl Inner {
         self.send_ephemeral(id, Payload::Presence(self.my_status())).await;
         let a = self.my_activity.lock().unwrap().clone();
         if a.is_some() { self.send_ephemeral(id, Payload::Activity(a)).await; }
+        self.greet_world(id).await;
         self.send_have(id).await;
         self.send_devices_if_needed(id);
     }
@@ -1456,6 +1460,13 @@ impl Inner {
                 let ok = self.on_sync_hello(nonce, new_pub, conn.clone());
                 if ok { *kind = Kind::Sync; }
                 ok
+            }
+            (Wire::WorldHi { tag, nonce }, Kind::Unknown) => self.on_world_hi(tag, nonce, conn, kind).await,
+            (Wire::WorldData { data }, Kind::World { key, seq, tx }) => {
+                let Ok(plain) = reaper_core::call::open_media(key, Track::Audio, *seq, &data) else { return false };
+                let (key, seq, tx) = (*key, *seq + 1, tx.clone());
+                *kind = Kind::World { key, seq, tx: tx.clone() };
+                tx.send(plain).await.is_ok()
             }
             (Wire::SyncDone, Kind::Sync) => { self.on_sync_done(); false }
             (Wire::SibHi { tag, dev }, Kind::Unknown) => self.on_sib_hi(tag, dev, kind),
@@ -1731,6 +1742,7 @@ impl Inner {
             Payload::Have { since, ids } => self.on_have(id, since, ids),
             Payload::GroupInvite { file } => { if file.len() <= 4 * 1024 * 1024 { self.on_group_invite(id, &file); } }
             Payload::Servers(list) => self.on_friend_servers(id, list),
+            Payload::World(onion) => self.on_friend_world(id, onion),
             Payload::Devices { ver, devs } => self.on_friend_devices(id, ver, devs),
             Payload::Pronouns(p) => {
                 let p: String = p.trim().chars().take(40).collect();

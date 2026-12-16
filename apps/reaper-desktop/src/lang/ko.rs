@@ -680,4 +680,10 @@ pub const T: &[(&str, &str)] = &[
     ("☁ Cloud backup: on…", "☁ 클라우드 백업: 켜짐…"),
     ("📍 {n} mentions / new in your threads", "📍 멘션 {n}개 / 내 스레드의 새 글"),
     ("🔔 {n} new in your threads", "🔔 내 스레드에 새 글 {n}개"),
+    ("Join world", "월드 참가"),
+    ("Minecraft world", "Minecraft 월드"),
+    ("Host my world", "내 월드 호스팅"),
+    ("Play in my world", "내 월드에서 플레이"),
+    ("Open Anarchia", "Anarchia 열기"),
+    ("Exit", "종료"),
 ];

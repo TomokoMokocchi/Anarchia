@@ -680,4 +680,10 @@ pub const T: &[(&str, &str)] = &[
     ("☁ Cloud backup: on…", "☁ Cloud backup: naka-on…"),
     ("📍 {n} mentions / new in your threads", "📍 {n} mention / bago sa iyong mga thread"),
     ("🔔 {n} new in your threads", "🔔 {n} bago sa iyong mga thread"),
+    ("Join world", "Sumali sa mundo"),
+    ("Minecraft world", "Mundo ng Minecraft"),
+    ("Host my world", "I-host ang mundo ko"),
+    ("Play in my world", "Maglaro sa mundo ko"),
+    ("Open Anarchia", "Buksan ang Anarchia"),
+    ("Exit", "Lumabas"),
 ];

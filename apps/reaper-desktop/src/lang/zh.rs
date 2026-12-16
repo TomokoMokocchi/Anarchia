@@ -680,4 +680,10 @@ pub const T: &[(&str, &str)] = &[
     ("☁ Cloud backup: on…", "☁ 云备份:开…"),
     ("📍 {n} mentions / new in your threads", "📍 {n} 条提及 / 你的帖子串有新内容"),
     ("🔔 {n} new in your threads", "🔔 你的帖子串有 {n} 条新内容"),
+    ("Join world", "加入世界"),
+    ("Minecraft world", "Minecraft 世界"),
+    ("Host my world", "托管我的世界"),
+    ("Play in my world", "在我的世界中游玩"),
+    ("Open Anarchia", "打开 Anarchia"),
+    ("Exit", "退出"),
 ];

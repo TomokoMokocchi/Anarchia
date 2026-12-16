@@ -680,4 +680,10 @@ pub const T: &[(&str, &str)] = &[
     ("☁ Cloud backup: on…", "☁ النسخة السحابية: شاعلة…"),
     ("📍 {n} mentions / new in your threads", "📍 {n} ذكر / جديد فالمواضيع ديالك"),
     ("🔔 {n} new in your threads", "🔔 {n} جديد فالمواضيع ديالك"),
+    ("Join world", "دخل للعالم"),
+    ("Minecraft world", "عالم ماينكرافت"),
+    ("Host my world", "ستاضف العالم ديالي"),
+    ("Play in my world", "لعب فالعالم ديالي"),
+    ("Open Anarchia", "حل Anarchia"),
+    ("Exit", "خروج"),
 ];

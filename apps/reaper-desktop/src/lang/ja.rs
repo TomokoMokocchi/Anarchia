@@ -680,4 +680,10 @@ pub const T: &[(&str, &str)] = &[
     ("☁ Cloud backup: on…", "☁ クラウドバックアップ: オン…"),
     ("📍 {n} mentions / new in your threads", "📍 {n} 件のメンション / スレッドの新着"),
     ("🔔 {n} new in your threads", "🔔 スレッドに {n} 件の新着"),
+    ("Join world", "ワールドに参加"),
+    ("Minecraft world", "Minecraftワールド"),
+    ("Host my world", "自分のワールドを公開"),
+    ("Play in my world", "自分のワールドで遊ぶ"),
+    ("Open Anarchia", "Anarchiaを開く"),
+    ("Exit", "終了"),
 ];

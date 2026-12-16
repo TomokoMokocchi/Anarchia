@@ -72,6 +72,9 @@ pub enum Payload {
     /// over any copy they cached, and it's the same file my own new devices read. P2P parts
     /// (`Card`/`Avatar`/`Banner`/`Pronouns`) stay as the fallback when I have no cloud.
     ProfileCloud { ep: crate::mailbox::Endpoint, key: [u8; 32] },
+    // ---- appended (game worlds) ----
+    /// My Minecraft world is open to you, on my device at this address (`None` = not any more).
+    World(Option<String>),
 }
 
 /// A server a friend is in, as they chose to show it.
@@ -163,6 +166,13 @@ pub enum Wire {
     SibHi { tag: [u8; 16], dev: u32 },
     /// A message between devices of the same account, sealed with the sibling key.
     SibFrame { seq: u64, data: Vec<u8> },
+    // ---- appended (game worlds) ----
+    /// First frame on a stream into a friend's world. The keys come from our session and both nonces.
+    WorldHi { tag: [u8; 16], nonce: [u8; 16] },
+    /// Come in; `name` is the joiner's player name there.
+    WorldOk { nonce: [u8; 16], name: String },
+    /// Sealed game bytes, numbered from 0 in each direction.
+    WorldData { data: Vec<u8> },
 }
 
 pub const MAX_FRAME: usize = 1 << 20;

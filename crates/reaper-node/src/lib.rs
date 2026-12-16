@@ -29,6 +29,7 @@ pub mod repos;
 pub mod boards;
 pub mod pins;
 pub mod ondemand;
+pub mod world;
 
 pub use cloud_prefs::{CloudAction, CloudSync};
 pub use calls::{CallEvent, CallInfo, CallStage, MediaPacket};

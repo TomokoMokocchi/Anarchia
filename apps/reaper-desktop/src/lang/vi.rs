@@ -680,4 +680,10 @@ pub const T: &[(&str, &str)] = &[
     ("☁ Cloud backup: on…", "☁ Sao lưu đám mây: bật…"),
     ("📍 {n} mentions / new in your threads", "📍 {n} lượt nhắc / mới trong chủ đề của bạn"),
     ("🔔 {n} new in your threads", "🔔 {n} mới trong chủ đề của bạn"),
+    ("Join world", "Vào thế giới"),
+    ("Minecraft world", "Thế giới Minecraft"),
+    ("Host my world", "Mở máy chủ thế giới của tôi"),
+    ("Play in my world", "Chơi trong thế giới của tôi"),
+    ("Open Anarchia", "Mở Anarchia"),
+    ("Exit", "Thoát"),
 ];

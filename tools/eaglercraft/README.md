@@ -3,6 +3,26 @@
 Tested against `eaglercraft26-2.html` (Eaglercraft 26.2, zeus/master, Wasm-GC) in the built-in browser
 pane, 2026-12-14.
 
+## In the app (2026-12-16)
+
+Built into Anarchia for desktop: Settings > Minecraft world (game file, skin, EULA, host switch), **Join world** in a
+friend's menu, **Play in my world** for the host.
+
+- `crates/reaper-node/src/world.rs`: the encrypted friend stream, who may join, and the login name, which the host
+  replaces with the friend's verified Anarchia name.
+- `apps/reaper-desktop/src/world.rs`: fetches the official server over Tor (checksum verified), runs it on loopback,
+  serves the game page and the bridge, opens the game window. `world_boot.js` sets name, skin, relay and auto-join.
+- `apps/reaper-desktop/src/tray.rs` (Windows): closing Anarchia's window closes to the tray and the world keeps
+  running. Exit in the tray menu saves and stops it. On Linux and macOS closing the window still exits.
+- The server's input is held by a helper process, so it saves and stops even if Anarchia crashes.
+- The host needs Java 25 or newer. The game HTML is never shipped: each player picks their own copy.
+
+Checked by hand-run tests: `world::tests::live_world` (real server, two players in real game windows) and
+`live_ui_test::live_tray` (download over real Tor, close to tray, start again, Exit). Two people playing over real
+Tor hasn't been tried yet.
+
+The rest of this file is the research behind it; the scripts here are the prototypes.
+
 ## What is proven
 
 | Piece | Status | How |
@@ -61,11 +81,9 @@ Names: `[A-Za-z0-9_]`, 3–16 characters (Anarchia names are ≤15 now; other ch
    stay apart.
 4. **The HTML must be served over http** with `__eaglerAssetDownloadProgress` disabled. Otherwise the game
    fetches its inline assets with XMLHttpRequest and fails.
-5. **A backgrounded game window drops out.** A hidden tab stops the game loop, so the client stops answering
-   keepalives and the server times it out after about 30 s of silence (seen: `Friendo lost connection: Timed out`).
-   The server itself keeps running. The app's game window must not be throttled, e.g. Chromium/WebView2
-   arguments `--disable-background-timer-throttling --disable-renderer-backgrounding
-   --disable-backgrounding-occluded-windows`, and it has to be checked that the game loop really keeps running.
+5. **A backgrounded game window dropped out** (solved in the app). A hidden tab stops the game loop, so the server
+   times the player out after about 30 s. The app's game window turns Chromium's background throttling off and drives
+   the loop from a worker clock: two minimized windows stayed connected for 4.5 minutes.
 6. Relay-LAN sharing (the game's "Open to LAN") also works between two visible windows, but it ends when the
    host closes the game. It isn't the structure to build on.
 

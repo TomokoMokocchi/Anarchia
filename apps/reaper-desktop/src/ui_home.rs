@@ -444,6 +444,8 @@ impl App {
         if c.request == FriendState::Accepted {
             if ui.button(tr("Message")).clicked() { self.open_dm(c.id); ui.close_menu(); }
             if ui.button(tr("Call")).clicked() { self.start_call(node, c.id); ui.close_menu(); }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            self.world_menu(ui, node, c);
         }
         if c.request == FriendState::Removed && !c.blocked && ui.button(egui::RichText::new(format!("➕ {}", tr("Add friend again"))).color(GREEN)).clicked() {
             match node.add_friend_again(c.id) { Ok(()) => self.toast(trf("Friend request sent to {name}. You can chat once they accept.", &[("name", &c.name)])), Err(e) => self.toast(e.to_string()) }
@@ -529,6 +531,8 @@ impl App {
             ui.selectable_value(&mut self.tab, Tab::Pending, pl);
             let add = egui::Button::new(egui::RichText::new(tr("Add Friend")).color(if self.tab == Tab::AddFriend { GREEN } else { Color32::WHITE })).fill(if self.tab == Tab::AddFriend { Color32::TRANSPARENT } else { GREEN });
             if ui.add(add).clicked() { self.tab = Tab::AddFriend; }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if self.my_world_running() && ui.button(format!("🌍 {}", tr("Play in my world"))).clicked() { self.play_world(None); }
         });
         ui.separator();
         match self.tab {

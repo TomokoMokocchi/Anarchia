@@ -17,7 +17,7 @@ reaper-node = { path = "../../crates/reaper-node" }
 reaper-tor = { path = "../../crates/reaper-tor" }
 reaper-cloud = { path = "../../crates/reaper-cloud" }
 reaper-media = { path = "../../crates/reaper-media" }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "fs", "macros"] }
 # eframe is declared per-target below: the glow (OpenGL) renderer on desktop and Android, but the
 # wgpu (Metal) renderer on iOS — iOS can't use glow because glutin doesn't compile for it (on iOS its
 # GL `Surface` enum has no variants, so glutin's own match arms are non-exhaustive).
@@ -34,6 +34,8 @@ fxtranslate = { version = "0.5", features = ["download", "net", "icu-segmenter"]
 whatlang = "0.18"
 rqrr = "0.9"
 blake3 = "1"
+base64 = "0.21"
+rand = "0.8"
 sys-locale = "0.3"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "ogg", "vorbis", "wav", "pcm", "flac"] }
@@ -46,6 +48,8 @@ symphonia = { version = "0.5", default-features = false, features = ["mp3", "ogg
 eframe = { version = "0.27", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 xcap = "0.9"
 rfd = "0.18"
+# WebSocket handshake and the Minecraft server's checksum (world.rs).
+sha1 = "0.10"
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 wry = "0.58"
@@ -75,6 +79,8 @@ ndk-context = "0.1"
 # "Remember my passphrase on this device": the system's own secret store (Windows Credential
 # Manager, macOS Keychain, the Secret Service on Linux). Android uses its Keystore (SavedPass.java).
 [target.'cfg(target_os = "windows")'.dependencies]
+# The icon in the notification area (tray.rs).
+tray-icon = { version = "0.28", default-features = false }
 keyring = { version = "3", features = ["windows-native"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
@@ -83,6 +89,10 @@ keyring = { version = "3", features = ["apple-native"] }
 keyring = { version = "3", features = ["async-secret-service", "tokio", "crypto-rust"] }
 webkit2gtk = { version = "3", features = ["v2_40"] }
 gtk = "0.19"
+
+# live_ui_test.rs runs the real window from a test thread.
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+winit = { version = "0.29", default-features = false }
 
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }

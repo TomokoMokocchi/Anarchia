@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum STab { Account, Profile, Privacy, Activity, Voice, Screen, Notify, Appearance, Language, Storage, Cloud, Links }
+pub enum STab { Account, Profile, Privacy, Activity, Voice, Screen, Notify, Appearance, Language, Storage, Cloud, Links, World }
 
 const MB: u64 = 1024 * 1024;
 
@@ -28,7 +28,7 @@ impl App {
                 if !phone || !self.settings_page_open { ui.vertical(|ui| {
                     if phone { ui.set_width(ui.available_width()); } else { ui.set_width(180.0); }
                     let groups: [(&str, &[(STab, &str)]); 3] = [
-                        (tr("USER SETTINGS"), &[(STab::Account, tr("My Account")), (STab::Profile, tr("Profile")), (STab::Privacy, tr("Privacy & Safety")), (STab::Activity, tr("Activity Privacy")), (STab::Cloud, tr("Cloud backups"))]),
+                        (tr("USER SETTINGS"), &[(STab::Account, tr("My Account")), (STab::Profile, tr("Profile")), (STab::Privacy, tr("Privacy & Safety")), (STab::Activity, tr("Activity Privacy")), (STab::Cloud, tr("Cloud backups")), #[cfg(not(any(target_os = "android", target_os = "ios")))] (STab::World, tr("Minecraft world"))]),
                         (tr("APP SETTINGS"), &[(STab::Appearance, tr("Appearance")), (STab::Language, tr("Language")), (STab::Voice, tr("Voice & Audio")), (STab::Screen, tr("Screen Share")), (STab::Notify, tr("Notifications"))]),
                         (tr("STORAGE"), &[(STab::Storage, tr("Downloads & Cache")), (STab::Links, tr("Link previews"))]),
                     ];
@@ -59,6 +59,10 @@ impl App {
                         STab::Storage => self.s_storage(ui, node),
                         STab::Cloud => self.cloud_settings(ui, node),
                         STab::Links => self.s_links(ui),
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        STab::World => self.s_world(ui, node),
+                        #[cfg(any(target_os = "android", target_os = "ios"))]
+                        STab::World => {}
                     }
                 }));
             });

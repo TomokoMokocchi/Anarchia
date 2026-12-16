@@ -28,6 +28,14 @@ mod ui_server;
 mod ui_settings;
 pub use ui_settings::STab;
 mod widgets;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod world;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod ui_world;
+#[cfg(windows)]
+mod tray;
+#[cfg(all(test, windows))]
+mod live_ui_test;
 
 use eframe::egui::{self, Color32, Vec2};
 use i18n::{tr, trf};
@@ -228,6 +236,15 @@ pub struct App {
     /// "Remember my passphrase on this device" (the checkbox), it is saved, unlock with it once.
     pub remember_pass: bool, pub pass_saved: bool, pub auto_unlock: bool, auto_used: bool,
     pub wallpaper: Option<(PathBuf, egui::TextureHandle)>,
+    /// Minecraft worlds (hosting mine, playing in friends'), and my skin's preview (Some(None) = no skin).
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub world: Option<Arc<world::World>>,
+    pub skin_tex: Option<Option<egui::TextureHandle>>,
+    /// The icon in the notification area: closing the window leaves Anarchia running behind it.
+    #[cfg(windows)]
+    tray: Option<tray::Tray>, #[cfg(windows)] tray_tried: bool,
+    /// Really exit ("Exit" on the icon).
+    quit: bool,
     pub srv_tex: HashMap<ServerId, (u64, egui::TextureHandle)>,
 }
 
@@ -603,7 +620,7 @@ impl App {
             call_audio: None, group_audio: None, mixer_slot: Default::default(), share: None, share_sources: vec![], remote_screen: Default::default(), remote_cam: Default::default(), cam_tex: None, camera: None, cam_preview_tex: None, cam_test: None, cameras: vec![], screen_tex: None, play_slot: Default::default(),
             call_msg: String::new(), call_msg_at: Instant::now(), mic_test: None, mic_test_gain: Arc::new(media::AtomicF32::new(1.0)),
             games: media::GameDetector::new(), last_game_check: Instant::now() - Duration::from_secs(60), running_apps: vec![], add_game_exe: String::new(), add_game_name: String::new(),
-            unread_total: 0, wallpaper: None, srv_tex: HashMap::new(), remember_pass: false, pass_saved: false, auto_unlock: false, auto_used: false,
+            unread_total: 0, wallpaper: None, #[cfg(not(any(target_os = "android", target_os = "ios")))] world: None, skin_tex: None, #[cfg(windows)] tray: None, #[cfg(windows)] tray_tried: false, quit: false, srv_tex: HashMap::new(), remember_pass: false, pass_saved: false, auto_unlock: false, auto_used: false,
         }
     }
 
@@ -797,6 +814,8 @@ impl App {
         self.u_pass.clear(); self.u_pass2.clear(); self.u_sync.clear();
         let fetch = Arc::new(translate::TorFetch { http: http.clone() as Arc<dyn reaper_node::backup::Http>, rt: self.rt.handle().clone() });
         self.translator = Some(translate::Translator::new(self.data_dir.join("models"), fetch, self.ctx.clone()));
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        { self.world = Some(world::World::new(&self.data_dir, node.clone(), http.clone(), self.rt.handle().clone(), self.ctx.clone())); }
         self.be = Some(Backend { node, events, tor, http });
         self.dirty = true;
     }
@@ -887,6 +906,32 @@ impl App {
             let g = self.games.detect(&self.settings.custom_games);
             node.set_activity(g);
         }
+    }
+
+    /// Closing the window puts Anarchia in the notification area; "Exit" there ends it. True = the
+    /// window is away (nothing to draw; `pump` keeps sounds, calls and voice going).
+    #[cfg(windows)]
+    fn in_tray(&mut self, ctx: &egui::Context, frame: &eframe::Frame) -> bool {
+        if !self.tray_tried {
+            self.tray_tried = true;
+            // The VM and the live USB have no desktop to come back from.
+            if !is_live() && std::env::var_os("ANARCHIA_KIOSK").map_or(true, |v| v.is_empty()) {
+                use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                if let Ok(RawWindowHandle::Win32(h)) = frame.window_handle().map(|h| h.as_raw()) { self.tray = tray::Tray::new(h.hwnd.get(), &data_dir(), app_icon(), ctx.clone()); }
+            }
+        }
+        let ringing = node_call_ringing(self) && self.my_status != Status::DoNotDisturb;
+        let Some(t) = self.tray.as_mut() else { return false };
+        if t.poll() { self.quit = true; ctx.send_viewport_cmd(egui::ViewportCommand::Close); return false; }
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit && !self.relaunch {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            t.hide();
+            // Nobody is watching: videos stop.
+            self.web_player = None; self.videos.clear(); self.fullscreen = None;
+        }
+        // Somebody calls: the window comes back, to answer.
+        if t.away() && ringing { t.show(); }
+        t.away()
     }
 
     /// Flash the taskbar / play a sound for things the user should notice.
@@ -1746,6 +1791,8 @@ impl App {
         UI_VISIBLE.store(!ctx.input(|i| i.viewport().minimized.unwrap_or(false)), std::sync::atomic::Ordering::Relaxed);
         if self.be.is_none() { self.poll_picks(None); self.unlock_screen(ctx); self.place_signin(ctx, frame); return; }
         self.pump();
+        #[cfg(windows)]
+        if self.in_tray(ctx, frame) { ctx.request_repaint_after(Duration::from_secs(1)); return; }
         let Some(node) = self.node() else { return };
         // Phones: present me as offline while the app is in the background, back to my chosen status
         // when it's on screen again. Desktop never touches this (it stays "foreground").
@@ -2012,6 +2059,10 @@ impl App {
     fn on_exit_impl(&mut self) {
         *REPAINT.lock().unwrap() = None;
         if self.keep_engine() { return; }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let Some(w) = self.world.take() { w.close(); }
+        #[cfg(windows)]
+        { self.tray = None; }
         // Tell server members I'm gone (at most 2 s), so I don't look connected after closing.
         if let Some(n) = self.node() { let _ = self.rt.block_on(n.say_goodbye(Duration::from_secs(2))); }
         if let Some(n) = self.node() {
@@ -2604,6 +2655,15 @@ pub fn desktop_main() -> eframe::Result<()> {
     }
     #[cfg(target_os = "linux")]
     let _ = gtk::init();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    match args.get(1).map(|a| a.as_str()) {
+        Some("--world-server") => {
+            let a: Vec<std::ffi::OsString> = std::env::args_os().collect();
+            std::process::exit(if a.len() == 4 { world::server_main(&a[2], &a[3]) } else { 2 });
+        }
+        Some("--game-window") => return world::game_window(),
+        _ => {}
+    }
     if args.get(1).map(|a| a.as_str()) == Some("--bundle-models") {
         #[cfg(windows)] unsafe { attach_console(); }
         let dir = args.get(2).cloned().unwrap_or_else(|| "models".into());
@@ -2646,6 +2706,8 @@ pub fn desktop_main() -> eframe::Result<()> {
         return eframe::run_native("embed-test", opts, Box::new(move |_| Box::new(T { p: None, url: embed })));
     }
     let dir = data_dir();
+    #[cfg(windows)]
+    if tray::wake_running(&dir) { return Ok(()); }
     migrate_data_dir(&dir);
     install_crash_log(dir.clone());
     start_watchdog(dir);
