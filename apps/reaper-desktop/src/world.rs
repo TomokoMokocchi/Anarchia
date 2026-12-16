@@ -81,6 +81,7 @@ pub struct World {
     versions: Mutex<Vec<Version>>,
     versions_err: Mutex<String>,
     versions_busy: AtomicBool,
+    busy: AtomicBool,
     port: tokio::sync::Mutex<Option<u16>>,
     rt: tokio::runtime::Handle,
     node: Node,
@@ -92,14 +93,32 @@ impl World {
     pub fn new(data: &Path, node: Node, http: Arc<dyn Http>, rt: tokio::runtime::Handle, ctx: eframe::egui::Context) -> Arc<World> {
         let dir = data.join("eaglercraft");
         let cfg: Cfg = std::fs::read(dir.join("world.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let w = Arc::new(World { dir, cfg: Mutex::new(cfg.clone()), host: Default::default(), visits: Default::default(), games: Default::default(), versions: Default::default(), versions_err: Default::default(), versions_busy: Default::default(), port: Default::default(), rt, node, http, ctx });
+        let w = Arc::new(World { dir, cfg: Mutex::new(cfg.clone()), host: Default::default(), visits: Default::default(), games: Default::default(), versions: Default::default(), versions_err: Default::default(), busy: Default::default(), versions_busy: Default::default(), port: Default::default(), rt, node, http, ctx });
         if let Some(v) = std::fs::read(w.dir.join("versions.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()) { *w.versions.lock().unwrap() = v; }
+        // On a thread of its own: copying a game (a web page of 70 MB) can take long, as virus scanners read it.
+        let me = w.clone();
+        w.busy.store(true, SeqCst);
+        std::thread::spawn(move || { me.migrate(); me.busy.store(false, SeqCst); if cfg.host && cfg.eula { me.start(); } me.ctx.request_repaint(); });
+        w
+    }
+    fn migrate(&self) {
+        let w = self;
         // The first builds with worlds kept one game file and one world, both 26.2 unless the file says otherwise.
         let old = w.dir.join("game.html");
         if old.is_file() && w.set_game(&old).is_ok() { let _ = std::fs::remove_file(&old); }
         if w.dir.join("server").is_dir() && !w.server_dir_of("26.2").exists() { let _ = std::fs::rename(w.dir.join("server"), w.server_dir_of("26.2")); }
-        if cfg.host && cfg.eula { w.start(); }
-        w
+    }
+    /// A game file is being copied.
+    pub fn busy(&self) -> bool { self.busy.load(SeqCst) }
+    /// `set_game` in the background; what went wrong ends up in `flash`.
+    pub fn add_game(self: &Arc<Self>, p: PathBuf, flash: Arc<Mutex<String>>) {
+        if self.busy.swap(true, SeqCst) { return; }
+        let me = self.clone();
+        std::thread::spawn(move || {
+            *flash.lock().unwrap() = match me.set_game(&p) { Ok(v) => crate::i18n::trf("Eaglercraft {version} is ready.", &[("version", &v)]), Err(e) => e };
+            me.busy.store(false, SeqCst);
+            me.ctx.request_repaint();
+        });
     }
     pub fn cfg(&self) -> Cfg { self.cfg.lock().unwrap().clone() }
     pub fn set_cfg(&self, f: impl FnOnce(&mut Cfg)) {
@@ -189,7 +208,9 @@ impl World {
         let v = game_version(&b).ok_or("that isn't an Eaglercraft game file (one .html with the whole game)")?;
         if order(&v) < order(FIRST) { return Err(format!("that is Eaglercraft {v}; worlds need {FIRST} or newer")); }
         let to = self.game_path(&v);
-        std::fs::create_dir_all(to.parent().unwrap()).and_then(|_| std::fs::write(to, b)).map_err(|e| e.to_string())?;
+        // (Complete or not at all.)
+        let tmp = to.with_extension("part");
+        std::fs::create_dir_all(to.parent().unwrap()).and_then(|_| std::fs::write(&tmp, b)).and_then(|_| std::fs::rename(&tmp, to)).map_err(|e| e.to_string())?;
         Ok(v)
     }
     fn skin_path(&self) -> PathBuf { self.dir.join("skin.png") }

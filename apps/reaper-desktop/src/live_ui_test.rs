@@ -18,7 +18,10 @@ impl eframe::App for Drive {
         self.frames += 1;
         // Before the app's frame, like a real click: what the app leaves over goes to the system's browser.
         if let Some(l) = self.click.take() { assert!(ui_ports::onion_host(&l).is_some()); ctx.open_url(egui::OpenUrl::new_tab(l)); }
+        let t = Instant::now();
         self.app.frame_update(ctx, frame);
+        let ms = t.elapsed().as_millis();
+        if ms > 150 { println!("slow frame: {ms} ms in step {}", self.step); }
         assert!(ctx.output(|o| o.open_url.is_none()), "nothing may reach the system's browser");
         ctx.request_repaint_after(Duration::from_millis(if self.away() { 1000 } else { 100 }));
         let img = ctx.input(|i| i.raw.events.iter().find_map(|e| if let egui::Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None }));
@@ -35,8 +38,9 @@ impl eframe::App for Drive {
                 let a = &mut self.app;
                 a.gate = Gate::Create; a.u_name = "Tomoko".into(); a.u_pass = "passphrase1".into(); a.u_pass2 = a.u_pass.clone();
                 a.data_dir = data_dir().join("id"); std::fs::create_dir_all(&a.data_dir).unwrap();
-                a.unlock();
-                assert!(a.be.is_some(), "{}", a.u_err);
+                if a.u_err.is_empty() && a.opening.is_none() && a.be.is_none() && secs == 0 { a.unlock(); }
+                assert!(a.u_err.is_empty(), "{}", a.u_err);
+                if a.be.is_none() { return; }
                 let w = a.world.clone().unwrap();
                 { let v = w.set_game(&self.live.join("game.html")).unwrap(); w.set_cfg(|c| c.version = Some(v)); } w.set_skin(Some(&self.live.join("skin.png"))).unwrap();
                 a.show_settings = true; a.settings_tab = ui_settings::STab::World;

@@ -126,6 +126,12 @@ pub fn install_store(node: &Node, link: &CloudLink, keys: &AppKeys, http: Arc<dy
 #[derive(Clone, PartialEq)]
 pub enum Modal { None, AddServer, ExportServer(ServerId), ServerSettings(ServerId), NewChannel(ServerId, Option<[u8; 8]>), NewCategory(ServerId), PostFile, ServerProfile(ServerId), Inbox, SharePicker, Transfer, LeaveServer(ServerId), Image(PathBuf), NewGroup, AddToGroup(ServerId) }
 
+/// An identity on its way to being open (see `unlock`).
+struct Opening {
+    rx: std::sync::mpsc::Receiver<Result<(Node, tokio::sync::mpsc::UnboundedReceiver<Event>), reaper_node::NodeError>>,
+    late: Arc<LateTransport>, fetcher: Arc<LateFetcher>, http: Arc<LateHttp>, in_tx: tokio::sync::mpsc::Sender<reaper_node::BoxIo>, auto: bool,
+}
+
 pub struct App {
     pub rt: Arc<tokio::runtime::Runtime>,
     pub ctx: egui::Context,
@@ -237,7 +243,7 @@ pub struct App {
     pub games: media::GameDetector, last_game_check: Instant, pub running_apps: Vec<String>, pub add_game_exe: String, pub add_game_name: String,
     pub unread_total: usize,
     /// "Remember my passphrase on this device" (the checkbox), it is saved, unlock with it once.
-    pub remember_pass: bool, pub pass_saved: bool, pub auto_unlock: bool, auto_used: bool,
+    pub remember_pass: bool, pub pass_saved: bool, pub auto_unlock: bool, auto_used: bool, opening: Option<Opening>, wallpaper_next: Option<(PathBuf, std::sync::mpsc::Receiver<Option<egui::ColorImage>>)>,
     pub wallpaper: Option<(PathBuf, egui::TextureHandle)>,
     /// Minecraft worlds (hosting mine, playing in friends'), and my skin's preview (Some(None) = no skin).
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -625,6 +631,7 @@ impl App {
             call_audio: None, group_audio: None, mixer_slot: Default::default(), share: None, share_sources: vec![], remote_screen: Default::default(), remote_cam: Default::default(), cam_tex: None, camera: None, cam_preview_tex: None, cam_test: None, cameras: vec![], screen_tex: None, play_slot: Default::default(),
             call_msg: String::new(), call_msg_at: Instant::now(), mic_test: None, mic_test_gain: Arc::new(media::AtomicF32::new(1.0)),
             games: media::GameDetector::new(), last_game_check: Instant::now() - Duration::from_secs(60), running_apps: vec![], add_game_exe: String::new(), add_game_name: String::new(),
+            opening: None, wallpaper_next: None,
             unread_total: 0, wallpaper: None, #[cfg(not(any(target_os = "android", target_os = "ios")))] world: None, skin_tex: None, #[cfg(not(any(target_os = "android", target_os = "ios")))] world_ui: Default::default(), #[cfg(windows)] tray: None, #[cfg(windows)] tray_tried: false, quit: false, srv_tex: HashMap::new(), remember_pass: false, pass_saved: false, auto_unlock: false, auto_used: false,
         }
     }
@@ -657,13 +664,34 @@ impl App {
         let http = LateHttp::new(); // cloud backups: nothing reaches a provider until Tor is up
         let (in_tx, in_rx) = tokio::sync::mpsc::channel(64);
         let cfg = self.node_config(fetcher.clone(), http.clone());
-        let _enter = self.rt.enter(); // Node::open spawns its background tasks
-        let (node, events) = match Node::open(&self.data_dir, &self.u_pass, self.u_name.trim(), late.clone(), in_rx, cfg) {
+        // On a thread of its own: stretching the passphrase and reading everything takes a moment.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (dir, pass, name, l, rt, ctx) = (self.data_dir.clone(), self.u_pass.clone(), self.u_name.trim().to_string(), late.clone(), self.rt.clone(), self.ctx.clone());
+        let r = std::thread::Builder::new().name("unlock".into()).spawn(move || {
+            let _enter = rt.enter(); // Node::open spawns its background tasks
+            let _ = tx.send(Node::open(&dir, &pass, &name, l, in_rx, cfg));
+            ctx.request_repaint();
+        });
+        if let Err(e) = r { self.u_err = e.to_string(); return; }
+        self.opening = Some(Opening { rx, late, fetcher, http, in_tx, auto: self.auto_used });
+    }
+
+    /// The identity that's being opened: is it ready?
+    fn poll_unlock(&mut self) {
+        let Some(o) = &self.opening else { return };
+        let r = match o.rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => { self.opening = None; self.u_err = tr("Opening it failed. Try again.").into(); return; }
+        };
+        let Some(Opening { late, fetcher, http, in_tx, auto, .. }) = self.opening.take() else { return };
+        let _enter = self.rt.enter();
+        let (node, events) = match r {
             Ok(x) => x,
             Err(e) => {
                 let bad = matches!(e, reaper_node::NodeError::Vault(reaper_node::VaultError::BadPassphrase));
                 // The saved one doesn't work (changed on another device?): forget it, ask.
-                if bad && self.auto_used { saved_pass::forget(&self.data_dir); self.pass_saved = false; self.remember_pass = false; self.u_pass.clear(); self.u_err = tr("The passphrase saved on this device didn't work (it was forgotten). Type it to unlock.").into(); return; }
+                if bad && auto { saved_pass::forget(&self.data_dir); self.pass_saved = false; self.remember_pass = false; self.u_pass.clear(); self.u_err = tr("The passphrase saved on this device didn't work (it was forgotten). Type it to unlock.").into(); return; }
                 self.u_err = if bad { tr("Wrong passphrase.").into() } else { e.to_string() };
                 return;
             }
@@ -672,6 +700,8 @@ impl App {
         // Never on the live USB — there is no saved login there, so the stick is useless without the passphrase.
         if is_live() {
             self.remember_pass = false;
+        } else if self.remember_pass && auto && self.pass_saved {
+            // It came from there.
         } else if self.remember_pass {
             match saved_pass::save(&self.data_dir, &self.u_pass) { Ok(()) => self.pass_saved = true, Err(e) => self.toast(format!("{}: {e}", tr("Couldn't save the passphrase on this device"))) }
         } else if self.pass_saved { saved_pass::forget(&self.data_dir); self.pass_saved = false; }
@@ -2216,6 +2246,8 @@ impl App {
     }
 
     fn unlock_screen(&mut self, ctx: &egui::Context) {
+        self.poll_unlock();
+        if self.be.is_some() { ctx.request_repaint(); }
         egui::CentralPanel::default().frame(egui::Frame::none().fill(RAIL)).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 // Live USB: a resolution picker right here, so a bad default can be fixed before
@@ -2251,6 +2283,10 @@ impl App {
                     // Saved passphrase: unlock right away (once; a failure falls back to typing it).
                     if self.auto_unlock && self.gate == Gate::Unlock { self.auto_unlock = false; self.auto_used = true; self.unlock(); self.auto_used = false; }
                     let remember_hint = tr("Anarchia opens without asking for it on this device. It's kept in the system's secure storage (Windows Credential Manager, macOS Keychain, Android Keystore), but anyone who can use this device can then open Anarchia.");
+                    if self.opening.is_some() {
+                        ui.vertical_centered(|ui| { ui.add_space(20.0); ui.add(egui::Spinner::new().size(32.0)); ui.add_space(8.0); ui.label(tr("Opening…")); ui.add_space(20.0); });
+                        return;
+                    }
                     match self.gate {
                         Gate::Pick if self.cloud_signin_active() => self.cloud_signin_ui(ui),
                         Gate::Create if self.cloud_signin_active() => self.cloud_signin_ui(ui),
@@ -2585,11 +2621,23 @@ impl App {
             Background::Color(c) => { ui.painter().rect_filled(rect, 0.0, hex(*c)); }
             Background::Image(p) => {
                 if self.wallpaper.as_ref().map_or(true, |(wp, _)| wp != p) {
-                    self.wallpaper = std::fs::read(p).ok().and_then(|b| image::load_from_memory(&b).ok()).map(|img| {
-                        let img = img.thumbnail(2560, 1440).to_rgba8();
-                        let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
-                        (p.clone(), ui.ctx().load_texture("wallpaper", ci, egui::TextureOptions::LINEAR))
-                    });
+                    // Read once, on a thread of its own (a big picture takes a while; a missing one isn't tried again).
+                    if self.wallpaper_next.as_ref().map_or(true, |(wp, _)| wp != p) {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let (p2, ctx) = (p.clone(), ui.ctx().clone());
+                        std::thread::spawn(move || {
+                            let _ = tx.send(std::fs::read(p2).ok().and_then(|b| image::load_from_memory(&b).ok()).map(|img| {
+                                let img = img.thumbnail(2560, 1440).to_rgba8();
+                                egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw())
+                            }));
+                            ctx.request_repaint();
+                        });
+                        self.wallpaper_next = Some((p.clone(), rx));
+                    }
+                    if let Some(ci) = self.wallpaper_next.as_ref().and_then(|(_, rx)| rx.try_recv().ok()).flatten() {
+                        self.wallpaper = Some((p.clone(), ui.ctx().load_texture("wallpaper", ci, egui::TextureOptions::LINEAR)));
+                        self.wallpaper_next = None;
+                    }
                 }
                 if let Some((_, t)) = &self.wallpaper {
                     // Cover the panel, keep aspect.

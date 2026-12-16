@@ -44,11 +44,11 @@ impl App {
         let _ = std::thread::Builder::new().name("find-games".into()).spawn(move || { let r = world::find_games(&dirs); *f2.lock().unwrap() = Some(r); ctx.request_repaint(); });
         f
     }
-    /// Files that were found, each with a "Use this one". `only` = just this version. True = one was taken.
-    fn found_games(&mut self, ui: &mut egui::Ui, w: &World, only: Option<&str>) -> bool {
+    /// Files that were found, each with a "Use this one". `only` = just this version.
+    fn found_games(&mut self, ui: &mut egui::Ui, w: &Arc<World>, only: Option<&str>) {
+        if w.busy() { ui.horizontal(|ui| { ui.spinner(); ui.label(tr("Copying the game file…")); }); return; }
         let finds = self.look_for_games();
         let found = finds.lock().unwrap().clone();
-        let mut took = false;
         match found {
             None => { ui.horizontal(|ui| { ui.spinner(); ui.label(tr("Looking for Eaglercraft files on this computer…")); }); }
             Some(all) => {
@@ -57,17 +57,16 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(trf("Found Eaglercraft {version}:", &[("version", &f.version)]));
                         ui.label(egui::RichText::new(f.path.display().to_string()).small().color(MUTED));
-                        if ui.button(tr("Use this one")).clicked() { match w.set_game(&f.path) { Ok(_) => took = true, Err(e) => self.toast(e) } }
+                        if ui.button(tr("Use this one")).clicked() { w.add_game(f.path.clone(), self.flash.clone()); }
                     });
                 }
                 if new.is_empty() && only.is_some() { ui.label(tr("No such file in your Downloads, Desktop or Documents.")); }
             }
         }
-        took
     }
-    fn pick_game(&mut self, w: &World) -> Option<String> {
-        let p = rfd::FileDialog::new().add_filter("Eaglercraft", &["html", "htm"]).pick_file()?;
-        match w.set_game(&p) { Ok(v) => Some(v), Err(e) => { self.toast(e); None } }
+    fn pick_game(&mut self, w: &Arc<World>) {
+        let p = rfd::FileDialog::new().add_filter("Eaglercraft", &["html", "htm"]).pick_file();
+        if let Some(p) = p { w.add_game(p, self.flash.clone()); }
     }
 
     /// The server console, and the question for a missing game file.
@@ -78,12 +77,11 @@ impl App {
             egui::Window::new(trf("Eaglercraft {version} needed", &[("version", &version)])).open(&mut open).collapsible(false).default_width(460.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                 ui.label(trf("This world is Minecraft {version}. To play in it you need the Eaglercraft {version} game file (one .html). You only choose it once.", &[("version", &version)]));
                 ui.add_space(6.0);
-                go |= self.found_games(ui, &w, Some(&version));
+                self.found_games(ui, &w, Some(&version));
+                go = !w.busy() && w.has_game(&version);
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button(tr("Choose game file…")).clicked() {
-                        match self.pick_game(&w) { Some(v) if v == version => go = true, Some(v) => self.toast(trf("That is Eaglercraft {got}. This world needs {version}.", &[("got", &v), ("version", &version)])), None => {} }
-                    }
+                    if ui.button(tr("Choose game file…")).clicked() { self.pick_game(&w); }
                     if ui.button(tr("Look again")).clicked() { self.world_ui.finds = None; }
                 });
             });
