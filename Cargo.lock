@@ -7344,6 +7344,7 @@ dependencies = [
  "jni 0.21.1",
  "keyring",
  "libc",
+ "memchr",
  "ndk-context",
  "nokhwa",
  "postcard",

@@ -533,6 +533,7 @@ impl App {
             if ui.add(add).clicked() { self.tab = Tab::AddFriend; }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if self.my_world_running() && ui.button(format!("🌍 {}", tr("Play in my world"))).clicked() { self.play_world(None); }
+            if self.my_world_running() && ui.button(tr("Server console")).clicked() { self.world_ui.console = true; }
         });
         ui.separator();
         match self.tab {

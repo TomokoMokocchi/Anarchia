@@ -65,6 +65,13 @@ pub fn find_links(text: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = linkpreview::extract_urls(text).into_iter().map(|u| (u.clone(), u)).collect();
     for tok in text.split(|c: char| c.is_whitespace() || c == '<' || c == '>' || c == '"' || c == '(' || c == ')') {
         let lower = tok.to_ascii_lowercase();
+        // A bare onion address (without a port: those are for other programs).
+        let site = tok.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '\'' | ']' | '}'));
+        if let Some(host) = site.split('/').next().and_then(|h| h.strip_suffix(".onion")) {
+            let host = host.rsplit('.').next().unwrap_or("");
+            if host.len() == 56 && host.chars().all(|c| c.is_ascii_alphanumeric()) && !out.iter().any(|(t, _)| t == site) { out.push((site.to_string(), format!("http://{site}"))); }
+            continue;
+        }
         let Some(start) = lower.find("www.") else { continue };
         if lower[..start].contains("://") || (start > 0 && !tok[..start].ends_with(|c: char| !c.is_alphanumeric())) { continue; }
         let mut u = &tok[start..];

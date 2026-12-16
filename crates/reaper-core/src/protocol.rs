@@ -73,8 +73,9 @@ pub enum Payload {
     /// (`Card`/`Avatar`/`Banner`/`Pronouns`) stay as the fallback when I have no cloud.
     ProfileCloud { ep: crate::mailbox::Endpoint, key: [u8; 32] },
     // ---- appended (game worlds) ----
-    /// My Minecraft world is open to you, on my device at this address (`None` = not any more).
-    World(Option<String>),
+    /// My Minecraft world is open to you, on my device at this address, and which Minecraft version
+    /// it is (`None` = not any more).
+    World(Option<(String, String)>),
 }
 
 /// A server a friend is in, as they chose to show it.
@@ -170,7 +171,7 @@ pub enum Wire {
     /// First frame on a stream into a friend's world. The keys come from our session and both nonces.
     WorldHi { tag: [u8; 16], nonce: [u8; 16] },
     /// Come in; `name` is the joiner's player name there.
-    WorldOk { nonce: [u8; 16], name: String },
+    WorldOk { nonce: [u8; 16], name: String, version: String },
     /// Sealed game bytes, numbered from 0 in each direction.
     WorldData { data: Vec<u8> },
 }

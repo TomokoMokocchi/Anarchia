@@ -12,23 +12,41 @@
   var real, over = { localStorageNamespace: ns, joinServer: C.join };
   Object.defineProperty(window, "eaglercraftXOpts", { configurable: true, get: function () { return real; }, set: function (v) { real = Object.assign(v, over); } });
 
+  // Without a graphics card (VMs) every pixel costs processor time: draw a quarter of them.
+  var soft = C.soft;
+  try {
+    var gl = document.createElement("canvas").getContext("webgl2"), inf = gl && gl.getExtension("WEBGL_debug_renderer_info");
+    if (inf && /swiftshader|llvmpipe|softpipe|basic render|warp/i.test(gl.getParameter(inf.UNMASKED_RENDERER_WEBGL))) soft = true;
+    var lose = gl && gl.getExtension("WEBGL_lose_context"); if (lose) lose.loseContext();
+  } catch (e) {}
+  if (soft) { var ratio = window.devicePixelRatio || 1; Object.defineProperty(window, "devicePixelRatio", { configurable: true, get: function () { return ratio / 2; }, set: function () {} }); }
+
   // Keep playing while the window is minimized or covered: a paused game stops answering the server,
   // which throws the player out after 30 seconds. Frames that the browser holds back come from a
   // worker's clock instead (page timers are slowed down in the background, a worker's aren't).
-  var raf = window.requestAnimationFrame.bind(window), caf = window.cancelAnimationFrame.bind(window);
-  var wait = new Map(), next = 1, seen = performance.now();
+  // A slow computer is not a held-back window: only time in which the page was idle counts, or the
+  // clock would take over there and nothing would ever be painted.
+  var raf = window.requestAnimationFrame.bind(window), caf = window.cancelAnimationFrame.bind(window), now = performance.now.bind(performance);
+  var wait = new Map(), next = 1, idle = now(), held = false;
+  function run(f, t) { try { f(t); } finally { idle = now(); } }
   window.requestAnimationFrame = function (f) {
     var id = next++, w = { f: f };
-    w.raf = raf(function (t) { seen = performance.now(); if (wait.delete(id)) f(t); });
+    w.raf = raf(function (t) { held = false; idle = now(); if (wait.delete(id)) run(f, t); });
     wait.set(id, w);
     return id;
   };
   window.cancelAnimationFrame = function (id) { var w = wait.get(id); if (w) { caf(w.raf); wait.delete(id); } };
   var clock = new Worker(URL.createObjectURL(new Blob(["setInterval(function(){postMessage(0)},50)"], { type: "text/javascript" })));
   clock.onmessage = function () {
-    if (performance.now() - seen < 400) return;
-    var now = Array.from(wait); wait.clear();
-    now.forEach(function (e) { caf(e[1].raf); try { e[1].f(performance.now()); } catch (x) { setTimeout(function () { throw x; }); } });
+    var t = now();
+    if (!wait.size) { idle = t; return; }
+    if (t - idle > 700) held = true;
+    // (Ticks that piled up behind a long frame are dropped, so real frames get their turn.)
+    if (!held || t - idle < 15) return;
+    var all = Array.from(wait); wait.clear();
+    all.forEach(function (e) { caf(e[1].raf); try { run(e[1].f, now()); } catch (x) { setTimeout(function () { throw x; }); } });
+    // Asks for a real frame, to notice when the window is back.
+    raf(function () { held = false; idle = now(); });
   };
   ["hidden", "webkitHidden"].forEach(function (k) { Object.defineProperty(document, k, { get: function () { return false; } }); });
   Object.defineProperty(document, "visibilityState", { get: function () { return "visible"; } });

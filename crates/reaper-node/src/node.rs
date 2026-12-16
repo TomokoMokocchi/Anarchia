@@ -1742,7 +1742,7 @@ impl Inner {
             Payload::Have { since, ids } => self.on_have(id, since, ids),
             Payload::GroupInvite { file } => { if file.len() <= 4 * 1024 * 1024 { self.on_group_invite(id, &file); } }
             Payload::Servers(list) => self.on_friend_servers(id, list),
-            Payload::World(onion) => self.on_friend_world(id, onion),
+            Payload::World(at) => self.on_friend_world(id, at),
             Payload::Devices { ver, devs } => self.on_friend_devices(id, ver, devs),
             Payload::Pronouns(p) => {
                 let p: String = p.trim().chars().take(40).collect();

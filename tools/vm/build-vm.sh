@@ -34,7 +34,7 @@ cleanup() {
 trap cleanup EXIT
 
 PKGS=(
-  linux-image-amd64 systemd-sysv systemd-resolved dbus libpam-systemd grub-pc locales ca-certificates zstd
+  linux-image-amd64 systemd-sysv systemd-resolved dbus libpam-systemd systemd-zram-generator grub-pc locales ca-certificates zstd
   xserver-xorg-legacy matchbox-window-manager
   xserver-xorg-core xserver-xorg-video-vmware xserver-xorg-video-fbdev xserver-xorg-input-libinput xinit x11-xserver-utils
   libgl1-mesa-dri libegl1 libgles2 libglx-mesa0
@@ -78,6 +78,8 @@ echo "anarchia-vm" > "$MNT/etc/hostname"
 printf '127.0.0.1 localhost\n127.0.1.1 anarchia-vm\n' > "$MNT/etc/hosts"
 echo "UUID=$UUID / ext4 errors=remount-ro 0 1" > "$MNT/etc/fstab"
 mkdir -p "$MNT/etc/systemd/network"
+# Compressed swap in memory: Minecraft (Eaglercraft) alone needs over 4 GB.
+printf '[zram0]\nzram-size = ram / 2\ncompression-algorithm = zstd\n' > "$MNT/etc/systemd/zram-generator.conf"
 printf '[Match]\nName=en* eth*\n\n[Network]\nDHCP=yes\n' > "$MNT/etc/systemd/network/20-wired.network"
 echo "en_US.UTF-8 UTF-8" > "$MNT/etc/locale.gen"
 

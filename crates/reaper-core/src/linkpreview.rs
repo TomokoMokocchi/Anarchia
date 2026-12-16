@@ -252,6 +252,8 @@ pub fn resolve(base: &str, u: &str) -> String {
 /// (reaper-media has the image codecs): fill `preview.thumb` afterwards.
 pub async fn fetch_preview(f: &dyn HttpFetcher, url: &str) -> Result<LinkPreview> {
     check_public_url(url)?;
+    // Opening an onion page is something people are asked about first, so nothing visits it on its own.
+    if host_of(url).map_or(false, |h| h.split(':').next().unwrap_or("").trim_end_matches('.').to_ascii_lowercase().ends_with(".onion")) { return Err(Error::FriendString("no previews for onion pages")); }
     match classify_url(url) {
         // A bare media/image URL has no metadata page; don't download the file itself.
         k @ (MediaKind::Image | MediaKind::Video { .. } | MediaKind::Audio { .. }) => {

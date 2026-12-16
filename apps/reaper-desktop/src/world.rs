@@ -9,6 +9,7 @@
 use base64::Engine;
 use reaper_core::identity::PublicId;
 use reaper_node::backup::{Http, HttpRequest};
+use reaper_node::world::good_version;
 use reaper_node::Node;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
@@ -16,17 +17,32 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// The server that speaks the game file's version (26.2, protocol 776), from Mojang's version manifest.
-const JAR_URL: &str = "https://piston-data.mojang.com/v1/objects/823e2250d24b3ddac457a60c92a6a941943fcd6a/server.jar";
-const JAR_SHA1: &str = "823e2250d24b3ddac457a60c92a6a941943fcd6a";
-const JAR_SIZE: usize = 60_894_273;
-const JAVA_MIN: u32 = 25;
+/// Mojang's list of every Minecraft version.
+const LIST_URL: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+/// Where everything else may come from.
+const META_HOST: &str = "https://piston-meta.mojang.com/";
+const JAR_HOST: &str = "https://piston-data.mojang.com/";
+/// Versions before this one connect in another way (older Eaglercraft needs a server of its own).
+const FIRST: &str = "26.1";
 pub const EULA_URL: &str = "https://aka.ms/MinecraftEULA";
-pub const JAVA_URL: &str = "https://adoptium.net/temurin/releases/?version=25";
+pub fn java_url(min: u32) -> String { format!("https://adoptium.net/temurin/releases/?version={min}") }
+/// Lines of the server's output kept for the console.
+const LOG_LINES: usize = 1000;
+
+/// One version in Mojang's list.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct Version { pub id: String, url: String, sha1: String }
+/// Its server.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+struct ServerFile { url: String, sha1: String, size: usize, java: u32 }
+/// An Eaglercraft file found on this computer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found { pub path: PathBuf, pub version: String }
 
 /// This device's settings (not synced: the world lives on this device).
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -36,6 +52,8 @@ pub struct Cfg {
     pub host: bool,
     /// The user accepted Mojang's EULA in Settings.
     pub eula: bool,
+    /// The Minecraft version I host (None = the newest one I have the game for).
+    pub version: Option<String>,
     /// Java picked by hand.
     pub java: Option<PathBuf>,
     pub slim: bool,
@@ -44,13 +62,14 @@ pub struct Cfg {
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
-pub enum Stage { #[default] Off, Downloading(u8), Starting, Running, Stopping, NoJava, Failed(String) }
+pub enum Stage { #[default] Off, Downloading(u8), Starting, Running, Stopping, /// The Java version it takes.
+    NoJava(u32), Failed(String) }
 
 #[derive(Default)]
 struct Host { stage: Stage, stdin: Option<ChildStdin>, want: bool, running: bool, log: VecDeque<String> }
 
 /// One click on "Join world": whose world (None = mine) and my name there.
-struct Visit { peer: Option<PublicId>, name: String }
+struct Visit { peer: Option<PublicId>, name: String, version: String }
 
 pub struct World {
     dir: PathBuf,
@@ -58,6 +77,10 @@ pub struct World {
     host: Mutex<Host>,
     visits: Mutex<HashMap<String, Visit>>,
     games: Mutex<Vec<std::process::Child>>,
+    /// Mojang's list, newest first, and how asking for it went.
+    versions: Mutex<Vec<Version>>,
+    versions_err: Mutex<String>,
+    versions_busy: AtomicBool,
     port: tokio::sync::Mutex<Option<u16>>,
     rt: tokio::runtime::Handle,
     node: Node,
@@ -69,7 +92,12 @@ impl World {
     pub fn new(data: &Path, node: Node, http: Arc<dyn Http>, rt: tokio::runtime::Handle, ctx: eframe::egui::Context) -> Arc<World> {
         let dir = data.join("eaglercraft");
         let cfg: Cfg = std::fs::read(dir.join("world.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let w = Arc::new(World { dir, cfg: Mutex::new(cfg.clone()), host: Default::default(), visits: Default::default(), games: Default::default(), port: Default::default(), rt, node, http, ctx });
+        let w = Arc::new(World { dir, cfg: Mutex::new(cfg.clone()), host: Default::default(), visits: Default::default(), games: Default::default(), versions: Default::default(), versions_err: Default::default(), versions_busy: Default::default(), port: Default::default(), rt, node, http, ctx });
+        if let Some(v) = std::fs::read(w.dir.join("versions.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()) { *w.versions.lock().unwrap() = v; }
+        // The first builds with worlds kept one game file and one world, both 26.2 unless the file says otherwise.
+        let old = w.dir.join("game.html");
+        if old.is_file() && w.set_game(&old).is_ok() { let _ = std::fs::remove_file(&old); }
+        if w.dir.join("server").is_dir() && !w.server_dir_of("26.2").exists() { let _ = std::fs::rename(w.dir.join("server"), w.server_dir_of("26.2")); }
         if cfg.host && cfg.eula { w.start(); }
         w
     }
@@ -81,16 +109,88 @@ impl World {
     }
     pub fn stage(&self) -> Stage { self.host.lock().unwrap().stage.clone() }
     pub fn log_tail(&self) -> Vec<String> { self.host.lock().unwrap().log.iter().cloned().collect() }
-    pub fn server_dir(&self) -> PathBuf { self.dir.join("server") }
+    /// Every version has a world of its own: a world opened by a newer one can't go back.
+    fn server_dir_of(&self, version: &str) -> PathBuf { self.dir.join(format!("server-{version}")) }
+    pub fn server_dir(&self) -> PathBuf { self.server_dir_of(&self.version()) }
+
+    // ---------------- which Minecraft version ----------------
+    /// The version I host.
+    pub fn version(&self) -> String { self.cfg().version.filter(|v| good_version(v)).or_else(|| self.game_versions().into_iter().next()).unwrap_or_else(|| "26.2".into()) }
+    /// The versions there are, newest first (empty until `load_versions` got them once).
+    pub fn versions(&self) -> Vec<Version> { self.versions.lock().unwrap().clone() }
+    /// (being asked for right now, what went wrong last time)
+    pub fn versions_state(&self) -> (bool, String) { (self.versions_busy.load(SeqCst), self.versions_err.lock().unwrap().clone()) }
+    /// Ask Mojang for its list, over Tor.
+    pub fn load_versions(self: &Arc<Self>) {
+        if self.versions_busy.swap(true, SeqCst) { return; }
+        let me = self.clone();
+        self.rt.spawn(async move {
+            let r = async { version_list(&me.get(LIST_URL, 8 << 20).await?) }.await;
+            match r {
+                Ok(v) => {
+                    let _ = std::fs::create_dir_all(&me.dir).and_then(|_| std::fs::write(me.dir.join("versions.json"), serde_json::to_vec(&v).unwrap_or_default()));
+                    *me.versions.lock().unwrap() = v;
+                    me.versions_err.lock().unwrap().clear();
+                }
+                Err(e) => *me.versions_err.lock().unwrap() = e,
+            }
+            me.versions_busy.store(false, SeqCst);
+            me.ctx.request_repaint();
+        });
+    }
+    async fn get(&self, url: &str, max: usize) -> Result<Vec<u8>, String> {
+        let req = HttpRequest { method: "GET".into(), url: url.into(), headers: vec![], body: vec![] };
+        match self.http.send(req, max).await { Ok(r) if r.status == 200 => Ok(r.body), Ok(r) => Err(format!("Mojang's server answered {}", r.status)), Err(e) => Err(e.to_string()) }
+    }
+    /// Where the server of `version` is (asked once, then kept next to it).
+    fn server_file(self: &Arc<Self>, dir: &Path, version: &str) -> Result<ServerFile, String> {
+        let kept = dir.join("server-file.json");
+        if let Some(f) = std::fs::read(&kept).ok().and_then(|b| serde_json::from_slice::<ServerFile>(&b).ok()) { if f.ok() { return Ok(f); } }
+        let find = || self.versions().into_iter().find(|v| v.id == version);
+        let v = match find() {
+            Some(v) => v,
+            None => { let l = version_list(&self.rt.block_on(self.get(LIST_URL, 8 << 20))?)?; *self.versions.lock().unwrap() = l; find().ok_or("Mojang has no such version")? }
+        };
+        if !v.url.starts_with(META_HOST) { return Err("Mojang's version list looks wrong".into()); }
+        // (The checksum can be out of date in a kept list: then ask for the list again, once.)
+        let b = self.rt.block_on(self.get(&v.url, 4 << 20))?;
+        if sha1_hex(&b) != v.sha1 { self.load_versions(); return Err("Mojang's version details changed; try again".into()); }
+        let f = server_file(&b).ok_or("that version has no server")?;
+        std::fs::write(&kept, serde_json::to_vec(&f).unwrap_or_default()).map_err(|e| e.to_string())?;
+        Ok(f)
+    }
+
+    // ---------------- the console ----------------
+    /// Type a command into the server's console. Only the host has this; friends never reach it.
+    pub fn command(self: &Arc<Self>, line: &str) {
+        let line: String = line.trim().trim_start_matches('/').chars().filter(|c| !c.is_control()).take(1000).collect();
+        if line.is_empty() { return; }
+        // Stopping the server means hosting is off: it would only be started again otherwise.
+        if line.eq_ignore_ascii_case("stop") { self.say(format!("> {line}")); self.set_hosting(false); return; }
+        let sent = { let mut h = self.host.lock().unwrap(); h.stdin.as_mut().map_or(false, |i| writeln!(i, "{line}").and_then(|_| i.flush()).is_ok()) };
+        self.say(if sent { format!("> {line}") } else { "(the server isn't running)".into() });
+    }
+    fn say(&self, line: String) { let mut h = self.host.lock().unwrap(); if h.log.len() >= LOG_LINES { h.log.pop_front(); } h.log.push_back(line); }
 
     // ---------------- the game file and the skin ----------------
-    fn game_path(&self) -> PathBuf { self.dir.join("game.html") }
-    pub fn has_game(&self) -> bool { self.game_path().is_file() }
-    /// Keep a copy of the Eaglercraft file the user picked.
-    pub fn set_game(&self, p: &Path) -> Result<(), String> {
+    /// One file per Minecraft version: a world can only be played with its own.
+    fn game_path(&self, version: &str) -> PathBuf { self.dir.join("games").join(format!("{version}.html")) }
+    pub fn has_game(&self, version: &str) -> bool { good_version(version) && self.game_path(version).is_file() }
+    /// The versions I have the game for, newest first.
+    pub fn game_versions(&self) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(self.dir.join("games")).into_iter().flatten().flatten().filter_map(|e| e.file_name().to_str()?.strip_suffix(".html").map(String::from)).filter(|v| good_version(v)).collect();
+        v.sort_by_key(|v| std::cmp::Reverse(order(v)));
+        v
+    }
+    /// Keep a copy of the Eaglercraft file the user picked. Returns its version.
+    pub fn set_game(&self, p: &Path) -> Result<String, String> {
+        if std::fs::metadata(p).map_err(|e| e.to_string())?.len() > MAX_GAME { return Err("that file is too big for an Eaglercraft game".into()); }
         let b = std::fs::read(p).map_err(|e| e.to_string())?;
-        if head_end(&b).is_none() || !has(&b, b"eaglercraftXOpts") { return Err("that isn't an Eaglercraft game file (one .html with the whole game)".into()); }
-        std::fs::create_dir_all(&self.dir).and_then(|_| std::fs::write(self.game_path(), b)).map_err(|e| e.to_string())
+        let v = game_version(&b).ok_or("that isn't an Eaglercraft game file (one .html with the whole game)")?;
+        if order(&v) < order(FIRST) { return Err(format!("that is Eaglercraft {v}; worlds need {FIRST} or newer")); }
+        let to = self.game_path(&v);
+        std::fs::create_dir_all(to.parent().unwrap()).and_then(|_| std::fs::write(to, b)).map_err(|e| e.to_string())?;
+        Ok(v)
     }
     fn skin_path(&self) -> PathBuf { self.dir.join("skin.png") }
     pub fn skin(&self) -> Option<image::RgbaImage> { read_skin(&std::fs::read(self.skin_path()).ok()?).ok() }
@@ -138,7 +238,7 @@ impl World {
             last = self.run_once().err().unwrap_or(Stage::Off);
             self.node.set_world(None);
             self.host.lock().unwrap().stdin = None;
-            if !self.wanted() || last == Stage::NoJava { break; }
+            if !self.wanted() || matches!(last, Stage::NoJava(_)) { break; }
             // It stopped by itself. Try again, unless it keeps failing right away.
             quick = if began.elapsed() < Duration::from_secs(120) { quick + 1 } else { 1 };
             if quick >= 4 { if last == Stage::Off { last = Stage::Failed(self.why()); } break; }
@@ -160,12 +260,24 @@ impl World {
         let h = self.host.lock().unwrap();
         h.log.iter().rev().find(|l| l.contains("ERROR") || l.contains("Exception") || l.contains("FATAL")).or(h.log.back()).cloned().unwrap_or_else(|| "the server stopped".into())
     }
-    fn run_once(&self) -> Result<(), Stage> {
+    fn run_once(self: &Arc<Self>) -> Result<(), Stage> {
         let fail = |e: String| Stage::Failed(e);
-        let java = find_java(self.cfg().java.as_deref()).ok_or(Stage::NoJava)?;
-        let dir = self.server_dir();
+        let version = self.version();
+        let dir = self.server_dir_of(&version);
         std::fs::create_dir_all(&dir).map_err(|e| fail(e.to_string()))?;
-        self.fetch_jar(&dir).map_err(fail)?;
+        let file = {
+            // (Tor may still be starting.)
+            let mut n = 0;
+            loop {
+                match self.server_file(&dir, &version) {
+                    Ok(f) => break f,
+                    Err(e) => { n += 1; if n >= 5 { return Err(fail(format!("couldn't ask Mojang about Minecraft {version}: {e}"))); } }
+                }
+                for _ in 0..6 { if !self.wanted() { return Ok(()); } std::thread::sleep(Duration::from_millis(500)); }
+            }
+        };
+        let java = find_java(self.cfg().java.as_deref(), file.java).ok_or(Stage::NoJava(file.java))?;
+        self.fetch_jar(&dir, &file).map_err(fail)?;
         if !self.wanted() { return Ok(()); }
         self.set_stage(Stage::Starting);
         // Only ever written after the user ticked the box.
@@ -189,7 +301,7 @@ impl World {
             let name = if ready { self.node.my_world_name() } else { String::new() };
             let up = {
                 let mut h = self.host.lock().unwrap();
-                if h.log.len() >= 200 { h.log.pop_front(); }
+                if h.log.len() >= LOG_LINES { h.log.pop_front(); }
                 h.log.push_back(line);
                 let up = ready && h.want;
                 if up {
@@ -199,26 +311,27 @@ impl World {
                 }
                 up
             };
-            if up { self.node.set_world(Some(port)); self.ctx.request_repaint(); }
+            if up { self.node.set_world(Some((port, &version))); }
+            self.ctx.request_repaint();
         }
         let _ = child.wait();
         Ok(())
     }
     /// The official server, over Tor, in pieces (a Tor circuit may not last for all of it), checked
     /// against Mojang's checksum every time.
-    fn fetch_jar(&self, dir: &Path) -> Result<(), String> {
+    fn fetch_jar(&self, dir: &Path, file: &ServerFile) -> Result<(), String> {
         let jar = dir.join("server.jar");
-        if std::fs::read(&jar).map_or(false, |b| sha1_hex(&b) == JAR_SHA1) { return Ok(()); }
+        if std::fs::read(&jar).map_or(false, |b| sha1_hex(&b) == file.sha1) { return Ok(()); }
         const PIECE: usize = 4 * 1024 * 1024;
         let part = dir.join("server.jar.part");
         let mut got = std::fs::read(&part).unwrap_or_default();
-        if got.len() > JAR_SIZE { got.clear(); }
+        if got.len() > file.size { got.clear(); }
         let mut fails = 0;
-        while got.len() < JAR_SIZE {
+        while got.len() < file.size {
             if !self.wanted() { return Ok(()); }
-            self.set_stage(Stage::Downloading((got.len() * 100 / JAR_SIZE) as u8));
-            let to = (got.len() + PIECE).min(JAR_SIZE);
-            let req = HttpRequest { method: "GET".into(), url: JAR_URL.into(), headers: vec![("Range".into(), format!("bytes={}-{}", got.len(), to - 1))], body: vec![] };
+            self.set_stage(Stage::Downloading((got.len() * 100 / file.size) as u8));
+            let to = (got.len() + PIECE).min(file.size);
+            let req = HttpRequest { method: "GET".into(), url: file.url.clone(), headers: vec![("Range".into(), format!("bytes={}-{}", got.len(), to - 1))], body: vec![] };
             let err = match self.rt.block_on(self.http.send(req, PIECE + 1024)) {
                 Ok(r) if r.status == 206 && r.body.len() == to - got.len() => {
                     got.extend_from_slice(&r.body);
@@ -234,17 +347,20 @@ impl World {
             std::thread::sleep(Duration::from_secs(3));
         }
         let _ = std::fs::remove_file(&part);
-        if sha1_hex(&got) != JAR_SHA1 { return Err("the downloaded Minecraft server is damaged; try again".into()); }
+        if sha1_hex(&got) != file.sha1 { return Err("the downloaded Minecraft server is damaged; try again".into()); }
         std::fs::write(&jar, &got).map_err(|e| e.to_string())
     }
 
     // ---------------- playing ----------------
     /// Open the game in a friend's world (`None` = my own), as me.
-    pub async fn play(self: &Arc<Self>, peer: Option<PublicId>, title: String) -> Result<(), String> {
-        let url = self.visit(peer).await?;
+    pub async fn play(self: &Arc<Self>, peer: Option<PublicId>) -> Result<(), String> {
+        let (url, version) = self.visit(peer).await?;
+        let title = format!("Minecraft {version}");
         let mut c = Command::new(this_exe().map_err(|e| e.to_string())?);
         // By environment, not arguments: other programs can list those.
-        c.arg("--game-window").env("ANARCHIA_GAME_URL", url).env("ANARCHIA_GAME_TITLE", title).env("ANARCHIA_GAME_DIR", self.dir.join("web"));
+        c.arg("--game-window").env("ANARCHIA_GAME_URL", url).env("ANARCHIA_GAME_TITLE", title).env("ANARCHIA_GAME_DIR", self.dir.join("web")).env("ANARCHIA_GAME_BACK", crate::i18n::tr("Back to Anarchia"));
+        // In VMs Anarchia's own web views draw without GL (videos need that); the game can't.
+        c.env_remove("WEBKIT_DISABLE_COMPOSITING_MODE");
         let game = c.spawn().map_err(|e| e.to_string())?;
         let mut g = self.games.lock().unwrap();
         g.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
@@ -252,16 +368,17 @@ impl World {
         Ok(())
     }
     /// The address of a game page that joins that world.
-    async fn visit(self: &Arc<Self>, peer: Option<PublicId>) -> Result<String, String> {
-        let name = match peer {
+    async fn visit(self: &Arc<Self>, peer: Option<PublicId>) -> Result<(String, String), String> {
+        let (name, version) = match peer {
             // Ask first, so a closed world is said here and not by the game half a minute later.
-            Some(p) => self.node.join_world(p).await.map_err(|e| e.to_string())?.1,
-            None => { self.node.open_my_world().await.map_err(|e| e.to_string())?; self.node.my_world_name() }
+            Some(p) => { let (_, n, v) = self.node.join_world(p).await.map_err(|e| e.to_string())?; (n, v) }
+            None => { self.node.open_my_world().await.map_err(|e| e.to_string())?; (self.node.my_world_name(), self.version()) }
         };
+        if !self.has_game(&version) { return Err(format!("that world is Minecraft {version}: add the Eaglercraft {version} file in Settings > Minecraft world")); }
         let port = self.serve().await?;
         let token = format!("w{}", hex(&rand16()));
-        self.visits.lock().unwrap().insert(token.clone(), Visit { peer, name });
-        Ok(format!("http://127.0.0.1:{port}/play/{token}"))
+        self.visits.lock().unwrap().insert(token.clone(), Visit { peer, name, version: version.clone() });
+        Ok((format!("http://127.0.0.1:{port}/play/{token}"), version))
     }
     /// The local page and bridge (started the first time it's needed).
     async fn serve(self: &Arc<Self>) -> Result<u16, String> {
@@ -300,8 +417,8 @@ impl World {
         match request(&head, port) {
             None => s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await,
             Some(Request::Page(token)) => {
-                let Some(name) = self.visits.lock().unwrap().get(&token).map(|v| v.name.clone()) else { return not_found(&mut s).await };
-                let Ok(page) = tokio::fs::read(self.game_path()).await else { return not_found(&mut s).await };
+                let Some((name, version)) = self.visits.lock().unwrap().get(&token).map(|v| (v.name.clone(), v.version.clone())) else { return not_found(&mut s).await };
+                let Ok(page) = tokio::fs::read(self.game_path(&version)).await else { return not_found(&mut s).await };
                 let Some(at) = head_end(&page) else { return not_found(&mut s).await };
                 let boot = self.boot(&token, &name, port);
                 // The game may only talk to this address: nothing about the player or the world goes
@@ -328,7 +445,7 @@ impl World {
     /// What goes into the page before the game starts: who I am and where to connect.
     fn boot(&self, token: &str, name: &str, port: u16) -> String {
         let skin = self.skin().map(|i| base64::engine::general_purpose::STANDARD.encode(i.as_raw()));
-        let cfg = serde_json::json!({ "name": name, "join": token, "relay": format!("ws://127.0.0.1:{port}"), "skin": skin, "slim": self.cfg().slim }).to_string().replace('<', "\\u003c");
+        let cfg = serde_json::json!({ "name": name, "join": token, "relay": format!("ws://127.0.0.1:{port}"), "skin": skin, "slim": self.cfg().slim, "soft": software_gl() }).to_string().replace('<', "\\u003c");
         format!("<script>{}</script><script>{}</script>", include_str!("../../../tools/eaglercraft/anarchia-eagler-identity.js"), include_str!("world_boot.js").replacen("__CFG__", &cfg, 1))
     }
 }
@@ -403,7 +520,46 @@ fn frame(op: u8, d: &[u8]) -> Vec<u8> {
     o
 }
 
-fn has(b: &[u8], what: &[u8]) -> bool { b.windows(what.len()).any(|w| w == what) }
+const MAX_GAME: u64 = 400 << 20;
+/// Which Eaglercraft is this file? (None = it isn't one.)
+fn game_version(b: &[u8]) -> Option<String> {
+    head_end(b)?;
+    memchr::memmem::find(b, b"eaglercraftXOpts")?;
+    let t = b"<title>Eaglercraft ";
+    let at = memchr::memmem::find(b, t)? + t.len();
+    let v: String = b[at..].iter().take(24).map(|c| *c as char).take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-').collect();
+    good_version(&v).then_some(v)
+}
+/// Eaglercraft files in the folders where downloads end up (slow: not on the screen's thread).
+pub fn find_games(dirs: &[PathBuf]) -> Vec<Found> {
+    let mut o: Vec<Found> = vec![];
+    for d in dirs {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten().take(5000) {
+            let path = e.path();
+            let html = path.extension().and_then(|x| x.to_str()).map_or(false, |x| x.eq_ignore_ascii_case("html") || x.eq_ignore_ascii_case("htm"));
+            if !html || !e.metadata().map_or(false, |m| m.is_file() && (5 << 20..MAX_GAME).contains(&m.len())) || o.iter().any(|f| f.path == path) { continue; }
+            if let Some(version) = std::fs::read(&path).ok().and_then(|b| game_version(&b)) { if order(&version) >= order(FIRST) { o.push(Found { path, version }); } }
+        }
+    }
+    o.sort_by_key(|f| std::cmp::Reverse(order(&f.version)));
+    o
+}
+/// "26.10" comes after "26.9".
+fn order(v: &str) -> Vec<u32> { v.split(['.', '-']).map(|p| p.parse().unwrap_or(0)).collect() }
+/// The full releases a world can run, from Mojang's list (which is newest first).
+fn version_list(b: &[u8]) -> Result<Vec<Version>, String> {
+    #[derive(Deserialize)] struct V { id: String, #[serde(rename = "type")] kind: String, url: String, sha1: String }
+    #[derive(Deserialize)] struct L { versions: Vec<V> }
+    let l: L = serde_json::from_slice(b).map_err(|_| "Mojang's version list can't be read")?;
+    Ok(l.versions.into_iter().filter(|v| v.kind == "release" && good_version(&v.id) && order(&v.id) >= order(FIRST)).map(|v| Version { id: v.id, url: v.url, sha1: v.sha1 }).collect())
+}
+impl ServerFile { fn ok(&self) -> bool { self.url.starts_with(JAR_HOST) && self.sha1.len() == 40 && (1..300 << 20).contains(&self.size) } }
+fn server_file(b: &[u8]) -> Option<ServerFile> {
+    let j: serde_json::Value = serde_json::from_slice(b).ok()?;
+    let s = &j["downloads"]["server"];
+    let f = ServerFile { url: s["url"].as_str()?.into(), sha1: s["sha1"].as_str()?.into(), size: s["size"].as_u64()? as usize, java: j["javaVersion"]["majorVersion"].as_u64().unwrap_or(25) as u32 };
+    f.ok().then_some(f)
+}
 /// Right after `<head>` (which is near the start).
 fn head_end(b: &[u8]) -> Option<usize> { b[..b.len().min(64 * 1024)].windows(6).position(|w| w.eq_ignore_ascii_case(b"<head>")).map(|i| i + 6) }
 fn read_skin(b: &[u8]) -> Result<image::RgbaImage, String> {
@@ -431,14 +587,15 @@ fn server_properties(old: &str, port: u16) -> String {
 
 // ---------------- Java ----------------
 /// The java program in this Java home, if it's new enough.
-fn java_in(home: &Path) -> Option<PathBuf> {
+fn java_in(home: &Path, min: u32) -> Option<PathBuf> {
     let rel = std::fs::read_to_string(home.join("release")).ok()?;
     let v = rel.lines().find_map(|l| l.strip_prefix("JAVA_VERSION="))?.trim_matches('"').split(['.', '-', '+']).next()?.parse::<u32>().ok()?;
     let exe = home.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" });
-    (v >= JAVA_MIN && exe.is_file()).then_some(exe)
+    (v >= min && exe.is_file()).then_some(exe)
 }
 fn home_of(exe: &Path) -> Option<PathBuf> { Some(std::fs::canonicalize(exe).ok()?.parent()?.parent()?.to_path_buf()) }
-fn find_java(picked: Option<&Path>) -> Option<PathBuf> {
+fn find_java(picked: Option<&Path>, min: u32) -> Option<PathBuf> {
+    let java_in = |h: &Path| java_in(h, min);
     if let Some(p) = picked.and_then(home_of).and_then(|h| java_in(&h)) { return Some(p); }
     if let Some(p) = std::env::var_os("JAVA_HOME").and_then(|h| java_in(Path::new(&h))) { return Some(p); }
     for d in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
@@ -454,7 +611,7 @@ fn find_java(picked: Option<&Path>) -> Option<PathBuf> {
     roots.iter().flat_map(|r| std::fs::read_dir(r).into_iter().flatten().flatten()).find_map(|e| java_in(&e.path()).or_else(|| java_in(&e.path().join("Contents/Home"))))
 }
 /// Is this a Java that can run the server?
-pub fn good_java(exe: &Path) -> bool { home_of(exe).and_then(|h| java_in(&h)).is_some() }
+pub fn good_java(exe: &Path, min: u32) -> bool { home_of(exe).and_then(|h| java_in(&h, min)).is_some() }
 
 fn no_window(_c: &mut Command) {
     #[cfg(windows)]
@@ -483,16 +640,123 @@ pub fn server_main(java: &std::ffi::OsStr, dir: &std::ffi::OsStr) -> i32 {
     }
 }
 
+/// No graphics card to draw with (most VMs): the game then draws fewer pixels.
+fn software_gl() -> bool {
+    cfg!(target_os = "linux") && (std::env::var_os("LIBGL_ALWAYS_SOFTWARE").map_or(false, |v| !v.is_empty() && v != "0")
+        || !std::fs::read_dir("/dev/dri").map_or(false, |d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("renderD"))))
+}
+
+/// This machine's memory, where that's easy to tell (Linux: VMs and the live USB).
+pub fn memory_gb() -> Option<f64> {
+    let t = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: f64 = t.lines().find(|l| l.starts_with("MemTotal:"))?.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb / 1024.0 / 1024.0)
+}
+
+/// The game window's icon: a cube of grass and earth, drawn here (no artwork of the game's).
+const ICON: usize = 128;
+fn block_icon() -> Vec<u8> {
+    const N: usize = 8;
+    const GRASS: [[f32; 3]; 4] = [[106.0, 168.0, 62.0], [94.0, 154.0, 54.0], [120.0, 184.0, 74.0], [84.0, 140.0, 48.0]];
+    const EARTH: [[f32; 3]; 4] = [[134.0, 96.0, 67.0], [121.0, 85.0, 58.0], [148.0, 108.0, 77.0], [108.0, 76.0, 52.0]];
+    let dice = |face: usize, x: usize, y: usize| { let mut h = (face * 977 + x * 131 + y * 31 + 7) as u32; for _ in 0..3 { h = (h ^ (h >> 7)).wrapping_mul(0x9E37_79B1); } (h >> 13) as usize };
+    let mut out = vec![0u8; ICON * ICON * 4];
+    let (half, slope, tall, top) = (0.45f32, 0.225f32, 0.47f32, 0.04f32);
+    for py in 0..ICON { for px in 0..ICON {
+        let mut sum = [0f32; 4];
+        for s in 0..9 {
+            let x = (px as f32 + (s % 3) as f32 / 3.0 + 0.17) / ICON as f32 - 0.5;
+            let y = (py as f32 + (s / 3) as f32 / 3.0 + 0.17) / ICON as f32 - top;
+            // Where on the top, left or right face this is (0..1 both ways).
+            let (a, b) = (x / half, (y / slope).max(0.0));
+            let (u, v) = ((a + b) / 2.0, (b - a) / 2.0);
+            let hit = if y >= 0.0 && (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) { Some((0, u, v, 1.08)) }
+                else if (-1.0..0.0).contains(&a) { Some((1, a + 1.0, (y - slope * (a + 2.0)) / tall, 0.84)) }
+                else if (0.0..1.0).contains(&a) { Some((2, a, (y - slope * (2.0 - a)) / tall, 0.62)) } else { None };
+            let Some((face, u, v, light)) = hit.filter(|h| (0.0..1.0).contains(&h.2)) else { continue };
+            let (u, v) = ((u * N as f32) as usize, (v * N as f32) as usize);
+            let grass = face == 0 || v < 1 + dice(face, u, 99) % 3;
+            let c = if grass { GRASS } else { EARTH }[dice(face, u, v) % 4];
+            for i in 0..3 { sum[i] += (c[i] * light).min(255.0); }
+            sum[3] += 1.0;
+        }
+        if sum[3] > 0.0 { let o = (py * ICON + px) * 4; for i in 0..3 { out[o + i] = (sum[i] / sum[3]) as u8; } out[o + 3] = (sum[3] * 255.0 / 9.0) as u8; }
+    } }
+    out
+}
+
+/// `--game-window` on Linux: a plain GTK window. It draws nothing itself (VMs need every bit of
+/// processor for the game), and works on X11 and Wayland.
+#[cfg(target_os = "linux")]
+pub fn game_window() -> eframe::Result<()> {
+    use gtk::prelude::*;
+    use wry::WebViewBuilderExtUnix;
+    let var = |k: &str| std::env::var(k).unwrap_or_default();
+    let (url, dir) = (var("ANARCHIA_GAME_URL"), PathBuf::from(var("ANARCHIA_GAME_DIR")));
+    if !url.starts_with("http://127.0.0.1:") || dir.as_os_str().is_empty() { return Ok(()); }
+    let _ = std::fs::create_dir_all(&dir);
+    let win = gtk::Window::new(gtk::WindowType::Toplevel);
+    win.set_title(&var("ANARCHIA_GAME_TITLE"));
+    win.set_default_size(1280, 720);
+    win.set_icon(Some(&gtk::gdk_pixbuf::Pixbuf::from_bytes(&gtk::glib::Bytes::from_owned(block_icon()), gtk::gdk_pixbuf::Colorspace::Rgb, true, 8, ICON as i32, ICON as i32, ICON as i32 * 4)));
+    win.connect_delete_event(|_, _| { gtk::main_quit(); gtk::glib::Propagation::Proceed });
+    let all = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    // The VM and the live USB have no title bars: a way out of the game.
+    if std::env::var_os("ANARCHIA_KIOSK").map_or(false, |v| !v.is_empty()) {
+        let back = gtk::Button::with_label(&format!("◀ {}", var("ANARCHIA_GAME_BACK")));
+        back.set_can_focus(false);
+        back.set_halign(gtk::Align::Start);
+        back.connect_clicked(|_| gtk::main_quit());
+        all.pack_start(&back, false, false, 0);
+        win.maximize();
+    }
+    win.add(&all);
+    let mut wc = wry::WebContext::new(Some(dir));
+    let origin = format!("{}/", url.split("/play/").next().unwrap_or_default());
+    let view = wry::WebViewBuilder::new_with_web_context(&mut wc)
+        .with_url(&url)
+        .with_autoplay(true)
+        .with_navigation_handler(move |u| u.starts_with(&origin) || u.starts_with("blob:") || u == "about:blank")
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+        .build_gtk(&all);
+    let _view = match view {
+        Ok(v) => {
+            // For finding out what goes wrong in there: the page's console on our output.
+            if std::env::var_os("ANARCHIA_GAME_DEBUG").is_some() {
+                use webkit2gtk::{SettingsExt, WebViewExt};
+                use wry::WebViewExtUnix;
+                if let Some(s) = WebViewExt::settings(&v.webview()) { s.set_enable_write_console_messages_to_stdout(true); }
+            }
+            // On X11, WebKit turns its view into a window of its own when the game captures the mouse.
+            // GTK paints into that one too, but leaves the pixels waiting in cairo: without this flush
+            // the picture freezes for as long as the mouse is captured.
+            {
+                use gtk::gdk::prelude::GdkContextExt;
+                use wry::WebViewExtUnix;
+                v.webview().connect_realize(|w| {
+                    let (Some(clock), w) = (w.frame_clock(), w.clone()) else { return };
+                    clock.connect_after_paint(move |_| if let Some(g) = w.window().filter(|g| g.has_native()) { gtk::cairo::Context::create_from_window(&g).target().flush(); });
+                });
+            }
+            let _ = v.focus();
+            Some(v)
+        }
+        Err(e) => { all.pack_start(&gtk::Label::new(Some(&format!("couldn't open the game: {e}"))), true, true, 0); None }
+    };
+    win.show_all();
+    gtk::main();
+    Ok(())
+}
+
 /// `--game-window`: the game, in a process of its own (it keeps running whatever Anarchia's window does).
+#[cfg(not(target_os = "linux"))]
 pub fn game_window() -> eframe::Result<()> {
     use eframe::egui;
     type View = (wry::WebView, Box<wry::WebContext>);
     struct Game { url: String, dir: PathBuf, view: Option<View>, err: String, size: egui::Rect, full: Arc<Mutex<Option<bool>>> }
     impl eframe::App for Game {
         fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-            #[cfg(target_os = "linux")]
-            while gtk::events_pending() { gtk::main_iteration_do(false); }
-            ctx.request_repaint_after(Duration::from_millis(if cfg!(target_os = "linux") { 10 } else { 200 }));
+            ctx.request_repaint_after(Duration::from_millis(200));
             if let Some(f) = self.full.lock().unwrap().take() { ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(f)); }
             if self.view.is_none() && self.err.is_empty() {
                 match self.open(frame, ctx) { Ok(v) => { let _ = v.0.focus(); self.view = Some(v); } Err(e) => self.err = e }
@@ -527,24 +791,43 @@ pub fn game_window() -> eframe::Result<()> {
             #[cfg(windows)]
             let b = {
                 use wry::WebViewBuilderExtWindows;
+                // (VMs without a graphics card draw in software, which Chromium only does when told to; the
+                // page is our own copy of the game, so that's fine here.)
                 // wry's own defaults, plus: a minimized or covered game goes on at full speed, and WebRTC
                 // can't go around the page's network rules.
-                b.with_additional_browser_args("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion --autoplay-policy=no-user-gesture-required --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --force-webrtc-ip-handling-policy=disable_non_proxied_udp")
+                b.with_additional_browser_args("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion --autoplay-policy=no-user-gesture-required --ignore-gpu-blocklist --enable-unsafe-swiftshader --disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --force-webrtc-ip-handling-policy=disable_non_proxied_udp")
             };
-            let v = b.build_as_child(frame).map_err(|e| format!("couldn't open the game window: {e}"))?;
+            let v = b.build_as_child(frame).map_err(|e| format!("couldn't open the game window: {e}{}", if cfg!(windows) { "\n\nThe game needs Microsoft's WebView2 Runtime (Evergreen), which this computer may not have:\nhttps://developer.microsoft.com/microsoft-edge/webview2/" } else { "" }))?;
             Ok((v, wc))
         }
     }
     let var = |k: &str| std::env::var_os(k).unwrap_or_default();
     let (url, title, dir) = (var("ANARCHIA_GAME_URL").to_string_lossy().into_owned(), var("ANARCHIA_GAME_TITLE").to_string_lossy().into_owned(), PathBuf::from(var("ANARCHIA_GAME_DIR")));
     if !url.starts_with("http://127.0.0.1:") || dir.as_os_str().is_empty() { return Ok(()); }
-    let opts = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 720.0]).with_title(title), ..Default::default() };
+    let opts = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 720.0]).with_title(title).with_icon(egui::IconData { rgba: block_icon(), width: ICON as u32, height: ICON as u32 }), ..Default::default() };
+    // Its own button in the taskbar, not grouped under Anarchia's.
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "shell32")]
+        extern "system" { fn SetCurrentProcessExplicitAppUserModelID(id: *const u16) -> i32; }
+        let id: Vec<u16> = "Anarchia.GameWindow\0".encode_utf16().collect();
+        SetCurrentProcessExplicitAppUserModelID(id.as_ptr());
+    }
     eframe::run_native("anarchia-game", opts, Box::new(move |_| Box::new(Game { url, dir, view: None, err: String::new(), size: egui::Rect::NOTHING, full: Default::default() })))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_icon_is_a_cube() {
+        let i = block_icon();
+        let at = |x: usize, y: usize| { let o = (y * ICON + x) * 4; [i[o], i[o + 1], i[o + 2], i[o + 3]] };
+        assert_eq!(at(2, 2)[3], 0);
+        assert!(at(64, 34)[1] > at(64, 34)[0]); // grass on top
+        assert!(at(40, 100)[0] > at(40, 100)[1]); // earth below
+        if let Some(p) = std::env::var_os("ICON_OUT") { image::RgbaImage::from_raw(ICON as u32, ICON as u32, i).unwrap().save(p).unwrap(); }
+    }
     #[test]
     fn only_the_game_page_gets_in() {
         let r = |path: &str, rest: &str| request(&format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:5000\r\n{rest}\r\n"), 5000);
@@ -574,7 +857,8 @@ mod tests {
             let (n, mut ev) = Node::open(&dir, "passphrase1", who, tr, incoming, NodeConfig { tick: Some(Duration::from_millis(200)), ..Default::default() }).unwrap();
             rt.spawn(async move { while ev.recv().await.is_some() {} });
             let w = World::new(&dir, n.clone(), reaper_node::backup::LateHttp::new(), rt.handle().clone(), Default::default());
-            w.set_game(&live.join("game.html")).unwrap();
+            let v = w.set_game(&live.join("game.html")).unwrap();
+            assert_eq!(w.version(), v);
             w.set_skin(Some(&live.join("skin.png"))).unwrap();
             (n, w)
         };
@@ -586,14 +870,18 @@ mod tests {
         host.accept_friend(friend.my_id()).unwrap();
         wait("accepted", 60, &|| friend.contacts().iter().any(|c| c.request == FriendState::Accepted));
         std::fs::create_dir_all(hw.server_dir()).unwrap();
-        std::fs::copy(live.join("server.jar"), hw.server_dir().join("server.jar")).unwrap();
+        let jar = std::fs::read(live.join("server.jar")).unwrap();
+        std::fs::write(hw.server_dir().join("server-file.json"), serde_json::to_vec(&ServerFile { url: format!("{JAR_HOST}x"), sha1: sha1_hex(&jar), size: jar.len(), java: 25 }).unwrap()).unwrap();
+        std::fs::write(hw.server_dir().join("server.jar"), jar).unwrap();
         hw.set_cfg(|c| c.eula = true);
         hw.set_hosting(true);
         wait("server up", 180, &|| { if let Stage::Failed(e) = hw.stage() { panic!("{e}"); } hw.stage() == Stage::Running });
         wait("friend told", 30, &|| friend.friend_world_open(host.my_id()));
-        let urls = rt.block_on(async { format!("{}\n{}\n", hw.visit(None).await.unwrap(), fw.visit(Some(host.my_id())).await.unwrap()) });
+        let urls = rt.block_on(async { format!("{}\n{}\n", hw.visit(None).await.unwrap().0, fw.visit(Some(host.my_id())).await.unwrap().0) });
         std::fs::write(live.join("urls.txt"), urls).unwrap();
-        if std::env::var_os("LIVE_WINDOWS").is_some() { rt.block_on(async { hw.play(None, "host-game".into()).await.unwrap(); fw.play(Some(host.my_id()), "friend-game".into()).await.unwrap(); }); }
+        if let Some(which) = std::env::var_os("LIVE_WINDOWS") { rt.block_on(async { if which != "friend" { hw.play(None).await.unwrap(); } fw.play(Some(host.my_id())).await.unwrap(); }); }
+        hw.command("/list");
+        wait("the console answers", 20, &|| hw.log_tail().iter().any(|l| l.contains("players online")));
         while !live.join("stop").exists() { std::fs::write(live.join("log.txt"), hw.log_tail().join("\n")).unwrap(); std::thread::sleep(Duration::from_millis(500)); }
         hw.stop();
         wait("server saved and stopped", 90, &|| hw.stage() == Stage::Off);

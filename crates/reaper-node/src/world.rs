@@ -27,10 +27,11 @@ const DENIED: &str = "world_denied";
 
 #[derive(Default)]
 pub(crate) struct World {
-    /// My world server's local port while it's up.
+    /// My world server's local port while it's up, and its Minecraft version.
     port: Mutex<Option<u16>>,
-    /// Friends whose world is open, as they told me: their device's address.
-    open: Mutex<HashMap<PublicId, String>>,
+    version: Mutex<String>,
+    /// Friends whose world is open, as they told me: their device's address, the Minecraft version.
+    open: Mutex<HashMap<PublicId, (String, String)>>,
     /// Players connected to my world, by stream.
     players: Mutex<HashMap<u64, PublicId>>,
 }
@@ -42,6 +43,9 @@ pub fn minecraft_name(name: &str) -> String {
     n
 }
 
+/// A Minecraft version's name ("26.2"). Friends send theirs, and it ends up in a file name.
+pub fn good_version(v: &str) -> bool { (1..=24).contains(&v.len()) && !v.starts_with('.') && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') }
+
 /// `want`, or with a number if somebody else already has it (case doesn't count).
 fn free_name(want: &str, taken: &HashMap<PublicId, String>) -> String {
     let used = |n: &str| taken.values().any(|t| t.eq_ignore_ascii_case(n));
@@ -50,9 +54,12 @@ fn free_name(want: &str, taken: &HashMap<PublicId, String>) -> String {
 }
 
 impl Node {
-    /// My world server is up on this local port (None = it stopped). Friends are told.
-    pub fn set_world(&self, port: Option<u16>) {
+    /// My world server is up on this local port, with this Minecraft version (None = it stopped).
+    /// Friends are told.
+    pub fn set_world(&self, world: Option<(u16, &str)>) {
         let i = &self.inner;
+        if let Some((_, v)) = world { *i.world.version.lock().unwrap() = v.into(); }
+        let port = world.map(|w| w.0);
         { let mut p = i.world.port.lock().unwrap(); if *p == port { return; } *p = port; }
         if port.is_some() { i.world_name(i.identity.public()); } // my own name is mine before anyone joins
         let i = i.clone();
@@ -62,6 +69,8 @@ impl Node {
     }
     /// Did this friend say their world is open?
     pub fn friend_world_open(&self, id: PublicId) -> bool { self.inner.world.open.lock().unwrap().contains_key(&id) }
+    /// The Minecraft version of a friend's open world.
+    pub fn friend_world_version(&self, id: PublicId) -> Option<String> { self.inner.world.open.lock().unwrap().get(&id).map(|w| w.1.clone()) }
     /// My name in my own world (it stays mine: friends with the same name get a number).
     pub fn my_world_name(&self) -> String { self.inner.world_name(self.inner.identity.public()) }
     /// Friends playing in my world right now.
@@ -95,13 +104,13 @@ impl Node {
         Ok(mine)
     }
 
-    /// Open a stream into a friend's world. Returns the stream and my name there.
-    pub async fn join_world(&self, id: PublicId) -> Result<(DuplexStream, String), NodeError> {
+    /// Open a stream into a friend's world. Returns the stream, my name there and the world's version.
+    pub async fn join_world(&self, id: PublicId) -> Result<(DuplexStream, String, String), NodeError> {
         let i = &self.inner;
         let (_, tag) = i.dial_info(id).ok_or(NodeError::NoSuchContact)?;
         let mut targets = i.dial_targets(id);
         // The device that hosts first (only ever one of their known addresses).
-        if let Some(o) = i.world.open.lock().unwrap().get(&id) { if let Some(p) = targets.iter().position(|t| t == o) { targets.swap(0, p); } }
+        if let Some((o, _)) = i.world.open.lock().unwrap().get(&id) { if let Some(p) = targets.iter().position(|t| t == o) { targets.swap(0, p); } }
         let mut why = None;
         for onion in targets {
             let Ok(Ok(io)) = timeout(DIAL_TIMEOUT, i.transport.connect(&onion)).await else { continue };
@@ -109,7 +118,7 @@ impl Node {
             let nonce = crate::node::rand_id();
             if !i.send_wire(&conn, &Wire::WorldHi { tag, nonce }).await { continue; }
             match timeout(Duration::from_secs(30), read_wire(&mut rd)).await {
-                Ok(Ok(Some(Wire::WorldOk { nonce: theirs, name }))) => {
+                Ok(Ok(Some(Wire::WorldOk { nonce: theirs, name, version }))) if good_version(&version) => {
                     let Some((tx_key, rx_key)) = i.world_keys(id, &nonce, &theirs) else { continue };
                     let (mine, far) = tokio::io::duplex(256 * 1024);
                     let (from_game, mut to_game) = tokio::io::split(far);
@@ -129,7 +138,7 @@ impl Node {
                         let _ = to_game.shutdown().await;
                         let _ = conn.w.lock().await.shutdown().await;
                     });
-                    return Ok((mine, minecraft_name(&name)));
+                    return Ok((mine, minecraft_name(&name), version));
                 }
                 Ok(Ok(Some(Wire::Refused { .. }))) => why = Some("their world isn't open to you right now"),
                 _ => {}
@@ -176,15 +185,15 @@ impl Inner {
     /// Tell a connected friend whether my world is open to them.
     pub(crate) async fn tell_world(self: &Arc<Self>, id: PublicId) {
         let on = self.world.port.lock().unwrap().is_some() && self.world_ok_for(id);
-        self.send_ephemeral(id, Payload::World(on.then(|| self.own_onion()))).await;
+        self.send_ephemeral(id, Payload::World(on.then(|| (self.own_onion(), self.world.version.lock().unwrap().clone())))).await;
     }
     /// A new stream: only worth a word if there's a world.
     pub(crate) async fn greet_world(self: &Arc<Self>, id: PublicId) {
         if self.world.port.lock().unwrap().is_some() { self.tell_world(id).await; }
     }
-    pub(crate) fn on_friend_world(&self, id: PublicId, onion: Option<String>) {
+    pub(crate) fn on_friend_world(&self, id: PublicId, at: Option<(String, String)>) {
         let mut m = self.world.open.lock().unwrap();
-        match onion { Some(o) if o.len() <= 80 => { m.insert(id, o); } _ => { m.remove(&id); } }
+        match at { Some((o, v)) if o.len() <= 80 && good_version(&v) => { m.insert(id, (o, v)); } _ => { m.remove(&id); } }
         drop(m);
         self.emit(Event::Activity(id));
     }
@@ -199,9 +208,10 @@ impl Inner {
             return false;
         };
         let name = self.world_name(id);
+        let version = self.world.version.lock().unwrap().clone();
         let nonce = crate::node::rand_id();
         let Some((tx_key, rx_key)) = self.world_keys(id, &theirs, &nonce) else { return false };
-        if !self.send_wire(conn, &Wire::WorldOk { nonce, name: name.clone() }).await { return false; }
+        if !self.send_wire(conn, &Wire::WorldOk { nonce, name: name.clone(), version }).await { return false; }
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
         *kind = Kind::World { key: rx_key, seq: 0, tx };
         self.world.players.lock().unwrap().insert(conn.id, id);

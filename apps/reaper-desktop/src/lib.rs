@@ -25,6 +25,7 @@ mod ui_profile;
 mod ui_roles;
 mod qr;
 mod ui_server;
+mod ui_ports;
 mod ui_settings;
 pub use ui_settings::STab;
 mod widgets;
@@ -153,6 +154,8 @@ pub struct App {
     pub browser_rect: Option<egui::Rect>,
     pub browser_url: String, pub browser_cookies: bool, pub browser_js: bool,
     pub browser_proxy: Arc<Mutex<Option<u16>>>,
+    /// Tor itself once it's ready (for sharing ports), those ports, and the .onion link that was clicked.
+    pub tor_client: Arc<Mutex<Option<Arc<reaper_tor::Client>>>>, pub ports: ui_ports::Ports, pub onion_ask: Option<String>,
     /// Saved bookmarks / history / downloads + the search-engine choice and history toggles.
     pub browser_store: browser::BrowserStore,
     /// Which slide-over list is open (bookmarks / history / downloads), and the drag-reorder source tab.
@@ -240,6 +243,8 @@ pub struct App {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub world: Option<Arc<world::World>>,
     pub skin_tex: Option<Option<egui::TextureHandle>>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub world_ui: ui_world::WorldUi,
     /// The icon in the notification area: closing the window leaves Anarchia running behind it.
     #[cfg(windows)]
     tray: Option<tray::Tray>, #[cfg(windows)] tray_tried: bool,
@@ -599,7 +604,7 @@ impl App {
             audio_sinks: vec![], audio_loaded: false,
             browser_tabs: Vec::new(), browser_active: 0, browser_open_tab: None, browser_close_tab: None,
             browser_rect: None, browser_url: String::new(), browser_cookies: true, browser_js: true,
-            browser_proxy: Arc::new(Mutex::new(None)),
+            browser_proxy: Arc::new(Mutex::new(None)), tor_client: Default::default(), ports: Default::default(), onion_ask: None,
             browser_store, browser_panel: BrowserPanel::None, browser_drag: None, browser_last_visit: None,
             show_tor_log: false, log_all: false, incoming: Incoming::default(), be: None,
             view: View::Friends, tab: Tab::Online, search: String::new(), input: String::new(),
@@ -620,7 +625,7 @@ impl App {
             call_audio: None, group_audio: None, mixer_slot: Default::default(), share: None, share_sources: vec![], remote_screen: Default::default(), remote_cam: Default::default(), cam_tex: None, camera: None, cam_preview_tex: None, cam_test: None, cameras: vec![], screen_tex: None, play_slot: Default::default(),
             call_msg: String::new(), call_msg_at: Instant::now(), mic_test: None, mic_test_gain: Arc::new(media::AtomicF32::new(1.0)),
             games: media::GameDetector::new(), last_game_check: Instant::now() - Duration::from_secs(60), running_apps: vec![], add_game_exe: String::new(), add_game_name: String::new(),
-            unread_total: 0, wallpaper: None, #[cfg(not(any(target_os = "android", target_os = "ios")))] world: None, skin_tex: None, #[cfg(windows)] tray: None, #[cfg(windows)] tray_tried: false, quit: false, srv_tex: HashMap::new(), remember_pass: false, pass_saved: false, auto_unlock: false, auto_used: false,
+            unread_total: 0, wallpaper: None, #[cfg(not(any(target_os = "android", target_os = "ios")))] world: None, skin_tex: None, #[cfg(not(any(target_os = "android", target_os = "ios")))] world_ui: Default::default(), #[cfg(windows)] tray: None, #[cfg(windows)] tray_tried: false, quit: false, srv_tex: HashMap::new(), remember_pass: false, pass_saved: false, auto_unlock: false, auto_used: false,
         }
     }
 
@@ -682,12 +687,13 @@ impl App {
         applog::push(applog::Source::Tor, "Starting Tor…");
         let tor = Arc::new(Mutex::new(TorStatus::Starting));
         {
-            let (tor2, node2, dir, ctx, http2, proxy) = (tor.clone(), node.clone(), self.data_dir.clone(), self.ctx.clone(), http.clone(), self.browser_proxy.clone());
+            let (tor2, node2, dir, ctx, http2, proxy, share) = (tor.clone(), node.clone(), self.data_dir.clone(), self.ctx.clone(), http.clone(), self.browser_proxy.clone(), self.tor_client.clone());
             self.rt.spawn(async move {
                 match TorTransport::start(&dir).await {
                     Ok((t, mut rx)) => {
                         fetcher.set(Arc::new(TorHttpFetcher::new(t.client())));
                         http2.set(Arc::new(TorHttp::new(t.client())));
+                        *share.lock().unwrap() = Some(t.client());
                         // Start the SOCKS bridge so the in-app media browser can route through Tor.
                         if proxy.lock().unwrap().is_none() {
                             match reaper_tor::socks::start(t.client()).await {
@@ -1012,7 +1018,7 @@ impl App {
 
     /// No cloud account linked yet: once per start, suggest Google Drive (dismissable for good).
     fn cloud_nag(&mut self, ctx: &egui::Context, node: &Node) {
-        if self.cloud_nag_done || self.prefs.cloud_nag_off || node.cloud_link().is_some() || self.modal != Modal::None { return; }
+        if self.cloud_nag_done || self.prefs.cloud_nag_off || node.cloud_link().is_some() || self.modal != Modal::None || self.view == View::Browser { return; }
         let mut open = true;
         let mut close = false;
         egui::Window::new(tr("Link Google Drive?")).open(&mut open).collapsible(false).resizable(false).default_width(420.0).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).fit(ctx).show(ctx, |ui| {
@@ -1271,7 +1277,7 @@ impl App {
         }
         let overlay = self.modal != Modal::None || self.pop.is_some() || self.show_settings || self.fullscreen.is_some()
             || self.confirm_delete.is_some() || self.safety_for.is_some() || self.backup_confirm.is_some() || self.show_tor_log
-            || ctx.memory(|m| m.any_popup_open()) || node_call_ringing(self);
+            || self.window_over_pages() || ctx.memory(|m| m.any_popup_open()) || node_call_ringing(self);
         let ppp = ctx.pixels_per_point();
         let rect = self.web_rect.filter(|_| !overlay);
         if let Some(p) = self.web_player.as_mut() { p.place(rect, ppp); }
@@ -1489,6 +1495,13 @@ impl App {
     /// Build / move the media-browser web views to match the tabs. The active tab sits over the
     /// reserved rect; every other tab (and all of them when the browser isn't the current view, or an
     /// overlay is up) is parked off-screen but kept playing, so audio/video continue in the background.
+    /// Windows of ours that web views (which are drawn on top of everything) would cover.
+    fn window_over_pages(&self) -> bool {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if self.world_ui.window_open() { return true; }
+        self.onion_ask.is_some()
+    }
+
     fn place_browser(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let on_tab = self.view == View::Browser && self.be.is_some();
         let port = *self.browser_proxy.lock().unwrap();
@@ -1527,7 +1540,8 @@ impl App {
         // The toolbar (tabs, address bar, buttons) sits ABOVE the view's area, so it's never covered.
         let needs_space = self.browser_panel != BrowserPanel::None
             || self.modal != Modal::None || self.pop.is_some() || self.show_settings || self.fullscreen.is_some()
-            || self.confirm_delete.is_some() || self.safety_for.is_some() || self.backup_confirm.is_some() || self.show_tor_log;
+            || self.confirm_delete.is_some() || self.safety_for.is_some() || self.backup_confirm.is_some() || self.show_tor_log
+            || self.window_over_pages();
         // If the user clicked the page itself, drop the address bar's focus so we stop pulling keyboard
         // focus off the page every frame (clicking off the URL bar releases it, like a real browser).
         if let Some(b) = self.browser_active() { if b.take_focus_request() { ctx.memory_mut(|m| m.surrender_focus(egui::Id::new("browser-addr"))); } }
@@ -1995,11 +2009,14 @@ impl App {
         if self.show_settings { self.settings_window(ctx, &node); }
         self.safety_window(ctx, &node);
         self.tor_log_window(ctx);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.world_windows(ctx, &node);
         self.delete_conversation_window(ctx, &node);
         self.backup_window(ctx, &node);
         self.modals(ctx, &node);
         self.profile_popup(ctx, &node);
         self.fullscreen_video(ctx);
+        self.onion_question(ctx);
         self.toast_ui(ctx);
         self.place_web_player(ctx, frame);
         self.place_browser(ctx, frame);
@@ -2649,7 +2666,8 @@ pub fn desktop_main() -> eframe::Result<()> {
         let vm = std::fs::read_to_string("/sys/class/dmi/id/product_name")
             .map(|s| { let s = s.to_lowercase(); ["virtualbox", "vmware", "qemu", "kvm", "bochs", "virtual machine"].iter().any(|v| s.contains(v)) })
             .unwrap_or(false);
-        if vm && std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").is_none() {
+        // (Not for the game's window: WebGL needs compositing.)
+        if vm && args.get(1).map(|a| a.as_str()) != Some("--game-window") && std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").is_none() {
             std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
         }
     }

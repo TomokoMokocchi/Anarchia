@@ -15,10 +15,16 @@ friend's menu, **Play in my world** for the host.
 - `apps/reaper-desktop/src/tray.rs` (Windows): closing Anarchia's window closes to the tray and the world keeps
   running. Exit in the tray menu saves and stops it. On Linux and macOS closing the window still exits.
 - The server's input is held by a helper process, so it saves and stops even if Anarchia crashes.
+- Minecraft version: chosen before the download; one world folder (`server-<version>`) and one game file
+  (`games/<version>.html`) each. Friends are told the world's version and asked for the matching file.
+- Server console: the server's log and its commands, for the host only.
+- VMs without a graphics card: the game draws in software, at half size (about 8-15 fps, over 4 GB of memory, so the
+  VM has 6 GB and 4 processors). On Linux the window is plain GTK, and flushes WebKit's view after each paint:
+  otherwise the picture freezes while the mouse is captured.
 - The host needs Java 25 or newer. The game HTML is never shipped: each player picks their own copy.
 
 Checked by hand-run tests: `world::tests::live_world` (real server, two players in real game windows) and
-`live_ui_test::live_tray` (download over real Tor, close to tray, start again, Exit). Two people playing over real
+`live_ui_test::live_tray` (console, a shared port over real Tor, close to tray, start again, Exit). Two people playing over real
 Tor hasn't been tried yet.
 
 The rest of this file is the research behind it; the scripts here are the prototypes.

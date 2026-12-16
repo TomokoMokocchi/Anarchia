@@ -48,7 +48,7 @@ async fn friends_play_under_their_own_name() {
     friends(&a, &c).await;
     assert!(b.join_world(a.my_id()).await.is_err(), "no world yet");
     let port = echo_server().await;
-    a.set_world(Some(port));
+    a.set_world(Some((port, "26.2")));
     wait_until("told it's open", || b.friend_world_open(a.my_id())).await;
 
     // The host joins too.
@@ -59,7 +59,8 @@ async fn friends_play_under_their_own_name() {
     assert_eq!(got, want);
 
     // Ray says he's Tomoko: the server sees Ray. Then plenty of bytes both ways, in order.
-    let (mut s, name) = b.join_world(a.my_id()).await.unwrap();
+    let (mut s, name, version) = b.join_world(a.my_id()).await.unwrap();
+    assert!(version == "26.2" && b.friend_world_version(a.my_id()).as_deref() == Some("26.2"));
     assert_eq!(name, "Ray");
     s.write_all(&login("Tomoko")).await.unwrap();
     let want = login("Ray"); let mut got = vec![0; want.len()];
@@ -76,7 +77,7 @@ async fn friends_play_under_their_own_name() {
     assert_eq!(a.world_players(), vec![b.my_id()]);
 
     // Another "ray" gets a number, not Ray's inventory.
-    let (_s2, name) = c.join_world(a.my_id()).await.unwrap();
+    let (_s2, name, _) = c.join_world(a.my_id()).await.unwrap();
     assert_eq!(name, "ray2");
 
     // Kept out: thrown out, told so, and can't come back until allowed.

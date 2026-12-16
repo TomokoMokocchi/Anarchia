@@ -50,6 +50,7 @@ xcap = "0.9"
 rfd = "0.18"
 # WebSocket handshake and the Minecraft server's checksum (world.rs).
 sha1 = "0.10"
+memchr = "2"
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 wry = "0.58"
