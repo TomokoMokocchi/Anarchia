@@ -1,22 +1,44 @@
-# Builds the macOS app on GitHub's Macs (Anarchia.dmg, universal: Apple Silicon + Intel).
-# Run it from the Actions tab (Run workflow); the .dmg is attached to the run as an artifact.
+# Builds the macOS app (Anarchia.dmg, universal) and the iOS app (.ipa + simulator) on GitHub's Macs.
+# Start it from the Actions tab or with `gh workflow run mac.yml`; the files are attached to the run.
+# (Codemagic does the same: codemagic.yaml. Tests run elsewhere, they never hold up a build.)
 name: macOS build
 on:
   workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   mac:
-    runs-on: macos-latest
+    runs-on: macos-15
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-      - name: Engine tests
-        run: cargo test --release --target aarch64-apple-darwin -p reaper-core -p reaper-node -p reaper-cloud
       - name: Build Anarchia.app and Anarchia.dmg
         run: bash tools/mac/build-mac.sh
       - uses: actions/upload-artifact@v4
         with:
           name: Anarchia-macOS
           path: dist/Anarchia.dmg
+          if-no-files-found: error
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the .ipa and the simulator app
+        # (The simulator app is in the repo: without this an old copy could pass for a new one.)
+        run: rm -f dist/Anarchia-simulator.app.zip && bash tools/ios/build-ios.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Anarchia-iOS
+          path: |
+            dist/Anarchia.ipa
+            dist/Anarchia-simulator.app.zip
+          if-no-files-found: error
