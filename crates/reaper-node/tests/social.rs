@@ -167,3 +167,81 @@ async fn nobody_has_to_pass_anything_on() {
     n[1].set_social_cfg(SocialCfg { on: false, ..n[1].social_info().cfg });
     assert!(n[1].social_posts().len() == 1 && n[1].social_posts()[0].mine && n[1].social_path(&other.media).is_none());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn who_comes_online_later_catches_up() {
+    let net = MemNet::new();
+    let d: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let names = ["Tomoko", "Ray", "Kim"];
+    let up = |i: usize| start(&net, d[i].path(), names[i], &format!("c{i}.onion"));
+    let (a, b, c) = (up(0), up(1), up(2));
+    friends(&a, &b).await;
+    friends(&b, &c).await;
+    for x in [&a, &b, &c] { on(x); }
+    let has = |n: &Node, id| n.social_posts().into_iter().find(|p| p.id == id);
+    let full = |n: &Node, id| has(n, id).map_or(false, |p| n.social_path(&p.media).is_some());
+
+    // Posted while Ray is away. Ray comes online afterwards and gets it, file and comment included.
+    b.shutdown(); drop(b);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let p = a.social_post("while you were away", info(MediaKind::Picture), &picture(1), false).unwrap();
+    let film = a.social_post("a film too", info(MediaKind::Mp4), &video(), false).unwrap();
+    a.social_comment(p, "first", false).unwrap();
+    let many: Vec<_> = (0..5).map(|n| a.social_post(&format!("post {n}"), info(MediaKind::Picture), &picture(10 + n), false).unwrap()).collect();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let b = up(1);
+    wait_until("everything Ray missed", || full(&b, p) && full(&b, film) && many.iter().all(|m| full(&b, *m)) && b.social_comments(p).len() == 1).await;
+
+    // Now Tomoko is gone, and Kim, who has never met Tomoko, comes online: it comes from Ray.
+    c.shutdown(); drop(c);
+    let late = a.social_post("one more before I go", info(MediaKind::Picture), &picture(99), false).unwrap();
+    wait_until("the last one at Ray's", || full(&b, late)).await;
+    a.shutdown(); drop(a);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let c = up(2);
+    wait_until("Kim has it all", || full(&c, p) && full(&c, film) && full(&c, late) && c.social_comments(p).len() == 1).await;
+
+    // And the other way round: who stayed online gets what the one coming back posts.
+    b.shutdown(); drop(b);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let b = up(1);
+    let back = b.social_post("I'm back", info(MediaKind::Picture), &picture(50), false).unwrap();
+    wait_until("Kim gets Ray's new one", || full(&c, back)).await;
+}
+
+/// An account on two devices shares one address, and whichever was started last answers there. The
+/// post is on the PC; the phone, with Media off, is the one that answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn catches_up_with_the_device_that_has_it() {
+    let net = MemNet::new();
+    let d: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let cfg = || NodeConfig { tick: Some(Duration::from_millis(200)), ..Default::default() };
+    let (pc, b) = (start(&net, d[0].path(), "Ann", "ann.onion"), start(&net, d[1].path(), "Bob", "bob.onion"));
+    pc.transport_ready();
+    friends(&pc, &b).await;
+    // The phone is linked.
+    let s = pc.start_link("passphrase1").unwrap();
+    let (tmp, _rx) = net.host("tmp.onion");
+    let code = Arc::new(std::sync::Mutex::new(None));
+    let h = { let (s, c, t) = (s.clone(), code.clone(), tmp.clone()); tokio::spawn(async move { reaper_node::receive_transfer(t, &s, c).await }) };
+    wait_until("code", || code.lock().unwrap().is_some()).await;
+    wait_until("asked for", || pc.transfer_stage() == Some(reaper_node::TransferStage::EnterCode)).await;
+    let typed = code.lock().unwrap().clone().unwrap();
+    pc.confirm_transfer(&typed).await.unwrap();
+    let bundle = h.await.unwrap().unwrap();
+    wait_until("linked", || pc.transfer_stage() == Some(reaper_node::TransferStage::Done)).await;
+    let (t, rx) = net.host("ann.onion");
+    let (phone, mut ev) = Node::open_from_transfer(d[2].path(), "second device pass", bundle, t, rx, cfg()).unwrap();
+    tokio::spawn(async move { while ev.recv().await.is_some() {} });
+    phone.transport_ready();
+    wait_until("Bob knows both devices", || b.friend_devices(pc.my_id()).len() == 2).await;
+    on(&pc); on(&b);
+
+    b.shutdown(); drop(b);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let p = pc.social_post("from my PC", info(MediaKind::Picture), &picture(1), false).unwrap();
+    let b = start(&net, d[1].path(), "Bob", "bob.onion");
+    b.transport_ready();
+    wait_until("Bob has the post and its picture", || b.social_posts().iter().any(|x| x.id == p && b.social_path(&x.media).is_some())).await;
+    assert!(!phone.social_on());
+}

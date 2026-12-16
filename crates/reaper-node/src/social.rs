@@ -21,6 +21,10 @@
 //! A heart is signed with a key only its giver can work out, a different one for every post: it counts
 //! once per person and can be taken back, but says nothing about who gave it.
 //!
+//! Catching up: whoever comes online asks the people they know for everything new since last time, and
+//! says "I'm here" (`Msg::Here`), so those ask back at once. The same goes to people who answered
+//! lately whenever there's something new here. Nobody has to be connected for anything else.
+//!
 //! Everything is counted against a daily data allowance, both directions together.
 use crate::node::{now, Conn, Event, Inner, Kind, Node, NodeError, DIAL_TIMEOUT};
 use crate::transport::read_wire;
@@ -66,6 +70,10 @@ const CHUNK: usize = 128 * 1024;
 const PER_ASK: usize = 2 * 1024 * 1024;
 const MAX_SERVING: usize = 12;
 const PEERS_PER_ROUND: usize = 8;
+/// Devices asked at the same time.
+const MAX_ASKING: usize = 24;
+/// Comments and hearts that came before their post.
+const MAX_EARLY: usize = 5000;
 /// A request for a file nobody nearby has travels at most this many people.
 const MAX_HOPS: u8 = 6;
 const PHONE: bool = cfg!(any(target_os = "android", target_os = "ios"));
@@ -118,6 +126,9 @@ enum Msg {
     Part(Vec<u8>),
     /// I don't have it (`soon`: but I'm getting it).
     NoFile { soon: bool },
+    /// I'm online at these addresses and have something you haven't heard about: ask me. (Only ever
+    /// makes them ask an address they know already.) Answered with an empty one.
+    Here(Vec<String>),
 }
 
 pub fn unix_now() -> u64 { now() }
@@ -217,12 +228,17 @@ struct Store {
     comments: HashMap<PostId, Vec<PostId>>,
     /// Post -> who (the key made for it) -> the heart.
     hearts: HashMap<PostId, HashMap<PublicId, PostId>>,
+    /// What came before the post it belongs to: post -> (id, item, who from).
+    early: HashMap<PostId, Vec<(PostId, Body, Vec<u8>, String)>>,
     epoch: u64,
     seq: u64,
+    /// Place of the newest post or comment in my list (hearts aren't worth telling people about).
+    news: u64,
     dirty: bool,
 }
 
-struct Peer { key: String, onions: Vec<String>, known: bool }
+#[derive(Clone)]
+struct Peer { key: String, onions: Vec<String>, known: bool, friend: bool }
 /// How getting a file is going.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Fetch { Asking, Getting { have: u32 }, Failed(String) }
@@ -234,9 +250,18 @@ pub(crate) struct Social {
     serving: AtomicUsize,
     /// Files being written whose post isn't there yet.
     posting: AtomicUsize,
-    round: AtomicBool,
+    ahead: AtomicBool,
     watching: AtomicBool,
-    /// Where I am in each person's list: (epoch, seq).
+    /// Devices being asked right now (true = they said there's more meanwhile: ask again).
+    asking: Mutex<HashMap<String, bool>>,
+    /// Who was there at the last look.
+    there: Mutex<HashSet<String>>,
+    /// How far my list was when I last told each device about it.
+    told: Mutex<HashMap<String, u64>>,
+    telling: AtomicBool,
+    /// Devices that answered, and when.
+    answered: Mutex<HashMap<String, u64>>,
+    /// Where I am in each device's list: (epoch, seq).
     cursors: Mutex<HashMap<String, (u64, u64)>>,
     /// People who didn't answer: (times, not before).
     retry: Mutex<HashMap<String, (u32, u64)>>,
@@ -284,6 +309,14 @@ impl Store {
         // (A heart has a key of its own: one per post, counted below.)
         let that_day = if body.is_heart() { 0 } else { self.items.values().filter(|x| x.body.key == body.key && x.body.at / 86_400 == body.at / 86_400 && x.body.is_post() == body.is_post()).count() };
         if that_day >= if body.is_post() { POSTS_A_DAY } else { COMMENTS_A_DAY } { return false; }
+        if let (What::Comment { post, .. } | What::Heart { post }, Some(from)) = (&body.what, &from) {
+            // Its post may still come (from somebody else).
+            if !self.items.contains_key(post) && !self.s.hidden.contains(post) && !self.gone.contains_key(post) {
+                let post = *post;
+                if self.early.values().map(|v| v.len()).sum::<usize>() < MAX_EARLY && !self.early.get(&post).map_or(false, |v| v.iter().any(|x| x.0 == id)) { self.early.entry(post).or_default().push((id, body, raw, from.clone())); }
+                return false;
+            }
+        }
         match &body.what {
             What::Post { .. } => {}
             What::Comment { post, .. } => {
@@ -301,6 +334,7 @@ impl Store {
             }
         }
         self.insert(id, Item { raw, hold, secret, body: Arc::new(body), seq: 0, from });
+        for (c, b, raw, from) in self.early.remove(&id).unwrap_or_default() { self.admit(c, b, raw, 0, None, Some(from)); }
         self.release();
         if self.items.len() > MAX_POSTS + MAX_OTHERS + MAX_HEARTS { self.trim(); }
         self.dirty = true;
@@ -332,7 +366,7 @@ impl Store {
             .filter(|(_, x)| match &x.body.what { What::Comment { post, .. } | What::Heart { post } => self.items.get(post).map_or(false, |p| p.hold <= t), _ => true })
             .map(|(id, x)| (!x.body.is_post(), x.body.at, *id)).collect();
         due.sort();
-        for (_, _, id) in &due { self.seq += 1; self.items.get_mut(id).unwrap().seq = self.seq; }
+        for (_, _, id) in &due { self.seq += 1; let x = self.items.get_mut(id).unwrap(); x.seq = self.seq; if !x.body.is_heart() { self.news = self.seq; } }
         !due.is_empty()
     }
     fn trim(&mut self) {
@@ -343,6 +377,7 @@ impl Store {
             let mut v: Vec<(u64, PostId)> = self.items.iter().filter(|(_, x)| x.body.sort() == sort).map(|(id, x)| (x.body.at, *id)).collect();
             if v.len() > max { v.sort(); for (_, id) in &v[..v.len() - max] { self.remove(id); } }
         }
+        self.early.retain(|_, v| { v.retain(|x| x.1.at + KEEP_SECS >= t); !v.is_empty() });
         let Store { s, items, .. } = self;
         s.seen.retain(|x| items.contains_key(x));
     }
@@ -374,13 +409,15 @@ impl Node {
             // come back when looked at).
             let me = self.inner.identity.public();
             let drop_files = !cfg.share && st.s.cfg.share;
-            if !cfg.on { let v: Vec<PostId> = st.items.iter().filter(|(_, x)| x.secret.is_none() && x.body.key != me).map(|(id, _)| *id).collect(); for id in v { st.remove(&id); } self.inner.social.cursors.lock().unwrap().clear(); }
+            if !cfg.on { let v: Vec<PostId> = st.items.iter().filter(|(_, x)| x.secret.is_none() && x.body.key != me).map(|(id, _)| *id).collect(); for id in v { st.remove(&id); } st.early.clear(); self.inner.social.cursors.lock().unwrap().clear(); }
             if drop_files { for x in st.items.values().filter(|x| x.secret.is_none() && x.body.key != me) { if let What::Post { media, .. } = &x.body.what { let _ = std::fs::remove_file(self.inner.social_file(media)); } } }
             st.s.cfg = cfg;
             st.dirty = true; }
         self.inner.social_sweep();
         self.inner.social_changed();
         self.inner.social_save();
+        // (Everyone hears about it again.)
+        self.inner.social.told.lock().unwrap().clear();
         self.social_look();
     }
     /// The feed is on screen (it's kept fresher then).
@@ -615,19 +652,19 @@ impl Inner {
     fn social_peers(&self) -> Vec<Peer> {
         let me = self.identity.public();
         let friends: Vec<PublicId> = self.st().contacts.values().filter(|c| c.accepted() && !c.blocked).map(|c| c.id).collect();
-        let mut v: Vec<Peer> = friends.iter().map(|id| Peer { key: crate::node::conv_key(id), onions: self.dial_targets(*id), known: self.conn_for(*id).is_some() }).collect();
+        let mut v: Vec<Peer> = friends.iter().map(|id| Peer { key: crate::node::conv_key(id), onions: self.dial_targets(*id), known: self.conn_for(*id).is_some(), friend: true }).collect();
         let mut done: HashSet<PublicId> = friends.into_iter().collect();
         done.insert(me);
         let seen = self.servers_rt.seen.lock().unwrap().clone();
         let own = self.own_onion();
-        for d in self.my_devices().devs { if !d.onion.is_empty() && d.onion != own { v.push(Peer { key: d.onion.clone(), onions: vec![d.onion], known: true }); } }
+        for d in self.my_devices().devs { if !d.onion.is_empty() && d.onion != own { v.push(Peer { key: d.onion.clone(), onions: vec![d.onion], known: true, friend: true }); } }
         let t = now();
         let st = self.st();
         done.extend(st.contacts.values().filter(|c| c.blocked).map(|c| c.id));
         for s in st.servers.iter().filter(|s| !s.left) {
             for m in s.file.members() {
                 if m.onion.is_empty() || s.file.is_banned(&m.id) || !done.insert(m.id) { continue; }
-                v.push(Peer { key: crate::node::conv_key(&m.id), onions: m.onion.split_whitespace().map(String::from).collect(), known: seen.get(&m.id).map_or(false, |at| t.saturating_sub(*at) < 600) });
+                v.push(Peer { key: crate::node::conv_key(&m.id), onions: m.onion.split_whitespace().map(String::from).collect(), known: seen.get(&m.id).map_or(false, |at| t.saturating_sub(*at) < 600), friend: false });
             }
         }
         v
@@ -637,68 +674,200 @@ impl Inner {
     pub(crate) async fn social_tick(self: &Arc<Self>, t: u64) {
         if self.social.st.lock().unwrap().release() { self.social_changed(); }
         if t.saturating_sub(self.social.saved_at.load(SeqCst)) >= 15 { self.social_save(); }
-        if !self.social.st.lock().unwrap().s.cfg.on || self.transport.onion().is_empty() || !crate::node::in_foreground() { return; }
+        if !self.social.st.lock().unwrap().s.cfg.on || self.transport.onion().is_empty() || !crate::node::in_foreground() { self.social.there.lock().unwrap().clear(); return; }
+        let mut peers = self.social_peers();
+        // Somebody came online (or I did): catch up with them now, whatever happened before.
+        let there: HashSet<String> = peers.iter().filter(|p| p.known && !p.onions.is_empty()).map(|p| p.key.clone()).collect();
+        let back: HashSet<String> = { let mut w = self.social.there.lock().unwrap(); let b = there.difference(&w).cloned().collect(); *w = there; b };
+        if !back.is_empty() {
+            self.social.missing.lock().unwrap().clear();
+            self.social.retry.lock().unwrap().retain(|k, _| !back.contains(k));
+            for p in peers.iter().filter(|p| back.contains(&p.key)) { tokio::spawn(self.clone().social_meet(p.clone(), true)); }
+        }
+        self.social_tell(&peers);
         let open = self.social.watching.load(SeqCst);
         let every = if self.fast() { 1 } else if open { 20 } else { 75 };
-        if t.saturating_sub(self.social.last.load(SeqCst)) < every || self.social.round.swap(true, SeqCst) { return; }
+        // (Right after starting there's the most to catch up with.)
+        let first = t.saturating_sub(self.started_at) < 180;
+        if t.saturating_sub(self.social.last.load(SeqCst)) < if first { every.min(15) } else { every } { return; }
         self.social.last.store(t, SeqCst);
         // People who are there first, then anyone, in a new order each time: that is what mixes the
         // whole network. Half of the places are for whoever comes up.
-        let mut peers = self.social_peers();
         {
             let r = self.social.retry.lock().unwrap();
-            peers.retain(|p| !p.onions.is_empty() && r.get(&p.key).map_or(true, |(_, at)| *at <= t));
+            peers.retain(|p| !p.onions.is_empty() && !back.contains(&p.key) && r.get(&p.key).map_or(true, |(_, at)| *at <= t));
             peers.shuffle(&mut rand::thread_rng());
+            // Who hasn't been asked at all yet comes first, friends before others.
+            let c = self.social.cursors.lock().unwrap();
+            peers.sort_by_key(|p| if p.onions.iter().any(|o| c.contains_key(o)) || r.contains_key(&p.key) { 2 } else if p.friend { 0 } else { 1 });
         }
         let (mut up, mut rest): (Vec<Peer>, Vec<Peer>) = peers.into_iter().partition(|p| p.known);
         let keep = (PEERS_PER_ROUND / 2).max(PEERS_PER_ROUND.saturating_sub(rest.len()));
         if up.len() > keep { rest.extend(up.split_off(keep)); }
         rest.truncate(PEERS_PER_ROUND - up.len());
-        let mut set = tokio::task::JoinSet::new();
-        for p in up.into_iter().chain(rest) { let i = self.clone(); set.spawn(async move { i.social_ask(p).await; }); }
-        while set.join_next().await.is_some() {}
-        self.social_ahead(open).await;
-        self.social.st.lock().unwrap().trim();
-        self.social_sweep();
-        self.social.round.store(false, SeqCst);
+        // (Nobody waits for the slowest one.)
+        for p in up.into_iter().chain(rest) { let i = self.clone(); tokio::spawn(async move { if i.social_ask(&p, true).await == Asked::Yes { i.social_get_ahead(); } }); }
+        self.social_get_ahead();
+    }
+    /// Files for what's new, and tidying up. One at a time.
+    fn social_get_ahead(self: &Arc<Self>) {
+        if self.social.ahead.swap(true, SeqCst) { return; }
+        let i = self.clone();
+        tokio::spawn(async move {
+            i.social_ahead(i.social.watching.load(SeqCst)).await;
+            i.social.st.lock().unwrap().trim();
+            i.social_sweep();
+            i.social.ahead.store(false, SeqCst);
+        });
+    }
+    /// Something new here: tell people who answered lately and haven't heard (friends first), so they
+    /// don't have to find out at their next turn.
+    fn social_tell(self: &Arc<Self>, peers: &[Peer]) {
+        let news = self.social.st.lock().unwrap().news;
+        if news == 0 || self.social.telling.load(SeqCst) { return; }
+        let t = now();
+        let mut v: Vec<(bool, String)> = {
+            let (a, told) = (self.social.answered.lock().unwrap(), self.social.told.lock().unwrap());
+            peers.iter().flat_map(|p| p.onions.iter().map(move |o| (!p.friend, o.clone())))
+                .filter(|(_, o)| a.get(o).map_or(false, |at| t.saturating_sub(*at) < 3600) && told.get(o) != Some(&news)).collect()
+        };
+        if v.is_empty() { return; }
+        v.shuffle(&mut rand::thread_rng());
+        v.sort_by_key(|x| x.0);
+        v.truncate(PEERS_PER_ROUND);
+        self.social.telling.store(true, SeqCst);
+        let i = self.clone();
+        tokio::spawn(async move {
+            let mut set = tokio::task::JoinSet::new();
+            for (_, o) in v { let i = i.clone(); set.spawn(async move {
+                let ok = match i.social_dial(&o, false).await { Some(mut s) => i.social_here(&mut s, &o).await, None => false };
+                let ok = ok || match i.social_dial(&o, true).await { Some(mut s) => i.social_here(&mut s, &o).await, None => false };
+                if !ok { i.social.answered.lock().unwrap().remove(&o); }
+            }); }
+            // (A slow one doesn't hold up the next news.)
+            let _ = timeout(Duration::from_secs(10), async { while set.join_next().await.is_some() {} }).await;
+            set.detach_all();
+            i.social.telling.store(false, SeqCst);
+        });
+    }
+    async fn social_here(self: &Arc<Self>, s: &mut SocialStream, onion: &str) -> bool {
+        let news = self.social.st.lock().unwrap().news;
+        if self.social.told.lock().unwrap().get(onion) == Some(&news) { return true; }
+        let mut at = vec![self.own_onion()];
+        let main = self.transport.onion();
+        if !at.contains(&main) { at.push(main); }
+        let ok = matches!(s.ask(&Msg::Here(at)).await, Some(Msg::Here(_)));
+        if ok { self.social.told.lock().unwrap().insert(onion.to_string(), news); }
+        ok
+    }
+    /// Somebody is there: catch up with them, and don't give up at the first failure (right after
+    /// starting, Tor often needs a few tries).
+    async fn social_meet(self: Arc<Self>, p: Peer, say: bool) {
+        for wait in [0u64, 2, 5, 10, 20, 40] {
+            tokio::time::sleep(if self.fast() { Duration::from_millis(wait * 100) } else { Duration::from_secs(wait) }).await;
+            if self.stopping() || !self.social.st.lock().unwrap().s.cfg.on { return; }
+            match self.social_ask(&p, say).await { Asked::Yes => { self.social_get_ahead(); return; } Asked::NotThere => {} Asked::No => return }
+        }
     }
 
-    /// Open a stream to one person.
-    async fn social_dial(self: &Arc<Self>, p: &Peer) -> Option<SocialStream> {
-        for o in &p.onions {
-            if let Ok(Ok(io)) = timeout(DIAL_TIMEOUT, self.transport.connect(o)).await {
-                let (conn, rd) = self.new_conn(io);
-                return Some(SocialStream { i: self.clone(), conn, rd });
+    /// Open a stream to one device.
+    /// `fresh`: not over a line that's already open to it.
+    async fn social_dial(self: &Arc<Self>, onion: &str, fresh: bool) -> Option<SocialStream> {
+        // One try can hang for a minute and a half while another gets through in seconds. For people
+        // worth it (friends, and who answered before), a slow one gets company.
+        let worth = fresh || self.social.cursors.lock().unwrap().contains_key(onion) || self.social_friend_at(onion);
+        let mut set = tokio::task::JoinSet::new();
+        let (mut n, until) = (0, tokio::time::Instant::now() + DIAL_TIMEOUT);
+        let io = loop {
+            if n == 0 || (worth && n < 4) {
+                let (t, o, new) = (self.transport.clone(), onion.to_string(), fresh || n > 0);
+                set.spawn(async move { if new { t.connect_fresh(&o).await } else { t.connect(&o).await } });
+                n += 1;
+            }
+            let next = if worth && n < 4 { until.min(tokio::time::Instant::now() + Duration::from_secs(12)) } else { until };
+            match tokio::time::timeout_at(next, set.join_next()).await {
+                Ok(Some(Ok(Ok(io)))) => break io,
+                // (That one failed: wait for the others, if there are any.)
+                Ok(Some(_)) => if set.is_empty() { return None },
+                Ok(None) => return None,
+                Err(_) => if tokio::time::Instant::now() >= until { return None },
+            }
+        };
+        set.abort_all();
+        let (conn, rd) = self.new_conn(io);
+        Some(SocialStream { i: self.clone(), conn, rd })
+    }
+    fn social_friend_at(&self, onion: &str) -> bool {
+        let ids: Vec<PublicId> = self.st().contacts.values().filter(|c| c.accepted() && !c.blocked).map(|c| c.id).collect();
+        ids.into_iter().any(|id| self.dial_targets(id).iter().any(|o| o == onion))
+    }
+    fn social_failed(&self, p: &Peer, there: bool) {
+        let mut r = self.social.retry.lock().unwrap();
+        let e = r.entry(p.key.clone()).or_insert((0, 0));
+        e.0 = (e.0 + 1).min(4);
+        e.1 = now() + if self.fast() { 1 } else if p.known && !there { 20 } else if p.friend && !there { 30u64 << e.0.min(3) } else { 60u64 << e.0 };
+    }
+
+    /// Ask every device somebody has (each keeps its own list).
+    async fn social_ask(self: &Arc<Self>, p: &Peer, say: bool) -> Asked {
+        let mut set = tokio::task::JoinSet::new();
+        for o in p.onions.clone() { let (i, key, known) = (self.clone(), p.key.clone(), p.known); set.spawn(async move { i.social_ask_device(&key, &o, known, say).await }); }
+        // (No from all of them, or is one that couldn't be reached worth another try?)
+        let mut best = if p.onions.is_empty() { Asked::NotThere } else { Asked::No };
+        while let Some(r) = set.join_next().await {
+            match r {
+                // (The others go on by themselves.)
+                Ok(Asked::Yes) => { set.detach_all(); self.social.retry.lock().unwrap().remove(&p.key); return Asked::Yes; }
+                Ok(Asked::No) => {}
+                _ => best = Asked::NotThere,
             }
         }
-        self.social_failed(&p.key);
-        None
+        self.social_failed(p, best == Asked::No);
+        best
     }
-    fn social_failed(&self, key: &str) {
-        let mut r = self.social.retry.lock().unwrap();
-        let e = r.entry(key.to_string()).or_insert((0, 0));
-        e.0 = (e.0 + 1).min(6);
-        e.1 = now() + if self.fast() { 1 } else { 60u64 << e.0 };
+    async fn social_ask_device(self: &Arc<Self>, key: &str, onion: &str, known: bool, say: bool) -> Asked {
+        {
+            let mut a = self.social.asking.lock().unwrap();
+            if let Some(again) = a.get_mut(onion) { *again = true; return Asked::Yes; }
+            if a.len() >= if known { MAX_ASKING } else { MAX_ASKING / 2 } { return Asked::NotThere; }
+            a.insert(onion.to_string(), false);
+        }
+        loop {
+            tracing::debug!("Media: {} asks {}", self.my_name(), onion.get(..6).unwrap_or_default());
+            let r = self.social_take(key, onion, say).await;
+            tracing::debug!("Media: {} asked {}: {r:?}", self.my_name(), onion.get(..6).unwrap_or_default());
+            let mut a = self.social.asking.lock().unwrap();
+            if r == Asked::Yes && a.get(onion) == Some(&true) { a.insert(onion.to_string(), false); continue; }
+            a.remove(onion);
+            return r;
+        }
     }
 
-    /// Take what one person has and I don't.
-    async fn social_ask(self: &Arc<Self>, p: Peer) {
-        let Some(mut s) = self.social_dial(&p).await else { return };
-        let (epoch, seq) = self.social.cursors.lock().unwrap().get(&p.key).copied().unwrap_or((0, 0));
-        let Some(Msg::News { epoch, seq, ids }) = s.ask(&Msg::Since { epoch, seq }).await else {
-            // An older Anarchia, or Media is off there.
-            self.social_failed(&p.key);
-            return;
-        };
-        self.social.retry.lock().unwrap().remove(&p.key);
-        self.social.reached.lock().unwrap().insert(p.key.clone(), now());
+    /// Take what one device has and I don't.
+    async fn social_take(self: &Arc<Self>, key: &str, onion: &str, say: bool) -> Asked {
+        let since = || { let (epoch, seq) = self.social.cursors.lock().unwrap().get(onion).copied().unwrap_or((0, 0)); Msg::Since { epoch, seq } };
+        let mut s = self.social_dial(onion, false).await;
+        let mut r = match &mut s { Some(s) => s.ask(&since()).await, None => None };
+        // It answered before, or has just said it's there: this may be a line from before one of us was
+        // away, which looks the same. A new one settles it.
+        if r.is_none() && (!say || self.social.cursors.lock().unwrap().contains_key(onion)) {
+            s = self.social_dial(onion, true).await;
+            r = match &mut s { Some(s) => s.ask(&since()).await, None => None };
+            if r.is_none() { self.social.answered.lock().unwrap().remove(onion); return Asked::NotThere; }
+        }
+        let Some(mut s) = s else { return Asked::NotThere };
+        // (No answer: an older Anarchia, or Media is off there.)
+        let Some(Msg::News { epoch, seq, ids }) = r else { return Asked::No };
+        self.social.reached.lock().unwrap().insert(key.to_string(), now());
+        self.social.answered.lock().unwrap().insert(onion.to_string(), now());
+        tracing::debug!("Media: {} is offered {} things", self.my_name(), ids.len());
         let want: Vec<PostId> = { let st = self.social.st.lock().unwrap(); ids.into_iter().take(MAX_POSTS + MAX_OTHERS + MAX_HEARTS).filter(|id| !st.items.contains_key(id) && !st.s.hidden.contains(id)).collect() };
         let mut at = 0;
         while at < want.len() {
-            if self.social.st.lock().unwrap().left() == 0 { return; }
+            if self.social.st.lock().unwrap().left() == 0 { return Asked::No; }
             let batch = &want[at..want.len().min(at + 60)];
-            let Some(Msg::Items(v)) = s.ask(&Msg::Get(batch.to_vec())).await else { return };
-            if v.is_empty() || v.len() > batch.len() { return; }
+            let Some(Msg::Items(v)) = s.ask(&Msg::Get(batch.to_vec())).await else { return Asked::NotThere };
+            if v.is_empty() || v.len() > batch.len() { return Asked::No; }
             // They answer in order, as many as fit: an empty one is one they don't have any more.
             at += v.len();
             // Checking signatures is work too: not on the network threads.
@@ -706,13 +875,16 @@ impl Inner {
             let mut new = false;
             for (id, b, raw) in opened {
                 if !batch.contains(&id) || self.st().contacts.get(&b.key).map_or(false, |c| c.blocked) { continue; }
-                if b.name.is_none() && !self.social_nameless_ok(&p.key, b.is_heart()) { continue; }
-                new |= self.social.st.lock().unwrap().admit(id, b, raw, 0, None, Some(p.key.clone()));
+                if b.name.is_none() && !self.social_nameless_ok(key, b.is_heart()) { continue; }
+                new |= self.social.st.lock().unwrap().admit(id, b, raw, 0, None, Some(key.to_string()));
             }
             if new { self.social_changed(); }
         }
         // Everything up to there was looked at (only now: a stream that broke starts over).
-        self.social.cursors.lock().unwrap().insert(p.key, (epoch, seq));
+        self.social.cursors.lock().unwrap().insert(onion.to_string(), (epoch, seq));
+        // My turn to be asked.
+        if say { self.social_here(&mut s, onion).await; }
+        Asked::Yes
     }
     fn social_nameless_ok(&self, key: &str, heart: bool) -> bool {
         let mut n = self.social.nameless.lock().unwrap();
@@ -779,8 +951,11 @@ impl Inner {
             // After the first turn, those who said they're getting it.
             peers.sort_by_key(|p| (!soon.contains(&p.key), Some(&p.key) != source.as_ref()));
             peers.truncate(if turn == 0 { 8 } else { 4 });
-            for p in peers {
-                let Some(mut s) = self.social_dial(&p).await else { continue };
+            // Their devices; those that answered lately first.
+            let mut at: Vec<(&Peer, String)> = peers.iter().flat_map(|p| p.onions.iter().map(move |o| (p, o.clone()))).collect();
+            { let a = self.social.answered.lock().unwrap(); let t = now(); at.sort_by_key(|(_, o)| a.get(o).map_or(true, |x| t.saturating_sub(*x) > 600)); }
+            for (p, onion) in at {
+                let Some(mut s) = self.social_dial(&onion, false).await else { continue };
                 loop {
                     if self.social.st.lock().unwrap().left() == 0 { return Err("today's data allowance for Media is used up".into()); }
                     if self.stopping() { return Err("closing".into()); }
@@ -879,6 +1054,12 @@ impl Inner {
                 }
                 self.social_send(conn, &Msg::Part(vec![])).await
             }
+            Msg::Here(at) => {
+                // Only somebody I know, at an address I know.
+                let p = self.social_peers().into_iter().find_map(|p| { let o = at.iter().take(4).find(|o| p.onions.contains(o))?.clone(); Some(Peer { onions: vec![o], known: true, ..p }) });
+                if let Some(p) = p { self.social.retry.lock().unwrap().remove(&p.key); tokio::spawn(self.clone().social_meet(p, false)); }
+                self.social_send(conn, &Msg::Here(vec![])).await
+            }
             _ => false,
         }
     }
@@ -889,6 +1070,10 @@ impl Inner {
         self.send_wire(conn, &Wire::Social(b)).await
     }
 }
+
+/// What came of asking somebody.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Asked { Yes, /** Reached, but no answer. */ No, NotThere }
 
 /// One stream I answer on (counted, so there are never too many).
 pub(crate) struct Serving(Arc<Inner>);
@@ -958,6 +1143,11 @@ mod tests {
         assert!(st.admit(d, b, raw, 0, None, None));
         assert!(!st.items.contains_key(&ids[0]) && !st.items.contains_key(&c));
         assert!(!st.admit(ids[0], (*back.body).clone(), back.raw, 0, None, None));
+        // A comment that comes before its post waits for it.
+        let (late, b, raw) = post(&other, Some("Kim"), "late", now());
+        let (c, cb, craw) = say(&k, What::Comment { post: late, text: "first".into() });
+        assert!(!st.admit(c, cb, craw, 0, None, Some("x".into())) && !st.items.contains_key(&c));
+        assert!(st.admit(late, b, raw, 0, None, Some("y".into())) && st.items.contains_key(&c) && st.early.is_empty());
         // What waits isn't in the list yet.
         let (w, b, raw) = post(&other, None, "wait", now());
         assert!(st.admit(w, b, raw, now() + 100, None, None));

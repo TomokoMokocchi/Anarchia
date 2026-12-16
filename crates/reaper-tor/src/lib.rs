@@ -106,11 +106,17 @@ impl Transport for TorTransport {
         Some(onion)
     }
 
-    async fn connect(&self, onion: &str) -> Result<BoxIo, TransportError> {
+    async fn connect(&self, onion: &str) -> Result<BoxIo, TransportError> { self.open(onion, false).await }
+    async fn connect_fresh(&self, onion: &str) -> Result<BoxIo, TransportError> { self.open(onion, true).await }
+}
+
+impl TorTransport {
+    async fn open(&self, onion: &str, fresh: bool) -> Result<BoxIo, TransportError> {
         let host = onion.trim().trim_end_matches('.').to_ascii_lowercase();
         if !host.ends_with(".onion") { return Err(TransportError::Connect("not an onion address".into())); }
         let mut prefs = StreamPrefs::new();
         prefs.connect_to_onion_services(BoolOrAuto::Explicit(true));
+        if fresh { prefs.new_isolation_group(); }
         let stream = self.client.connect_with_prefs((host.as_str(), REAPER_PORT), &prefs).await
             .map_err(|e| TransportError::Connect(e.to_string()))?;
         Ok(Box::new(stream))

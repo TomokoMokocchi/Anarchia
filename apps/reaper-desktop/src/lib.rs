@@ -2723,6 +2723,11 @@ pub fn desktop_main() -> eframe::Result<()> {
         let vm = std::fs::read_to_string("/sys/class/dmi/id/product_name")
             .map(|s| { let s = s.to_lowercase(); ["virtualbox", "vmware", "qemu", "kvm", "bochs", "virtual machine"].iter().any(|v| s.contains(v)) })
             .unwrap_or(false);
+        // VirtualBox on a Windows host that uses Hyper-V hides the processor's AVX instructions, and
+        // WebKit's quick WebAssembly compiler crashes without them (the game closed after some seconds).
+        // Without that compiler it starts more slowly, but runs.
+        let avx = std::fs::read_to_string("/proc/cpuinfo").map_or(true, |c| !c.contains("flags") || c.split_whitespace().any(|w| w == "avx"));
+        if !avx && std::env::var_os("JSC_useBBQJIT").is_none() { std::env::set_var("JSC_useBBQJIT", "0"); }
         // (Not for the game's window: WebGL needs compositing.)
         if vm && args.get(1).map(|a| a.as_str()) != Some("--game-window") && std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").is_none() {
             std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
