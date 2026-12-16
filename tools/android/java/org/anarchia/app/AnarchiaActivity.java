@@ -145,6 +145,7 @@ public class AnarchiaActivity extends NativeActivity {
             WebSettings s = wv.getSettings();
             s.setJavaScriptEnabled(true);
             s.setDomStorageEnabled(true);
+            s.setMediaPlaybackRequiresUserGesture(false); // the Media feed plays as it's scrolled
             // Look like the phone's normal browser (some sign-in pages refuse "embedded" browsers).
             s.setUserAgentString(s.getUserAgentString().replace("; wv", "").replaceAll("Version/[0-9.]+ ", ""));
             CookieManager.getInstance().setAcceptCookie(true);

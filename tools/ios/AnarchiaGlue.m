@@ -212,6 +212,7 @@ void anarchia_ios_web_close(void);
     self.view.backgroundColor = UIColor.blackColor;
     WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
     cfg.allowsInlineMediaPlayback = YES;
+    cfg.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone; // the Media feed plays as it's scrolled
     self.web = [[WKWebView alloc] initWithFrame:self.view.bounds configuration:cfg];
     self.web.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [self.view addSubview:self.web];

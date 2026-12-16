@@ -176,6 +176,7 @@ impl App {
         }
         let q = self.search.to_lowercase();
         let threads: Vec<_> = node.threads(s.id, chan.id).into_iter().filter(|t| q.is_empty() || t.0.body.to_lowercase().contains(&q)).collect();
+        let any = !threads.is_empty();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             if threads.is_empty() { ui.add_space(20.0); ui.label(egui::RichText::new(tr("No threads yet. Start one with New Post.")).color(MUTED)); }
             for (m, replies, last) in threads {
@@ -200,6 +201,7 @@ impl App {
                 if resp.clicked() { self.view = View::Server(s.id, reaper_core::server::thread_channel(&m.id)); self.dirty = true; }
                 ui.add_space(6.0);
             }
+            if any { older_button(ui, node, s.id, chan.id); }
         });
     }
 
@@ -499,6 +501,7 @@ impl App {
         let (start, scroll) = self.visible_from(runs.len(), runs.iter().position(|r| self.jump_to.map_or(false, |j| (r.0..r.0 + r.1).any(|k| msgs[k].id == j))));
         let out = scroll.id_source(("srv-scroll", sid, chan.id)).show(ui, |ui| {
             if start > 0 { ui.vertical_centered(|ui| { ui.spinner(); ui.label(egui::RichText::new(tr("Loading older messages…")).small().color(DIM)); }); }
+            else if !msgs.is_empty() { older_button(ui, node, sid, chan.id); }
             if msgs.is_empty() {
                 ui.add_space(20.0);
                 if group {
@@ -1096,4 +1099,20 @@ impl App {
 
     #[allow(dead_code)]
     fn _badge(ui: &mut egui::Ui, n: usize) { badge(ui, n) }
+}
+
+/// Above the oldest message I have: get the ones before it from other members.
+fn older_button(ui: &mut egui::Ui, node: &Node, sid: reaper_core::server::ServerId, ch: reaper_core::server::ChannelId) {
+    use reaper_node::older::Older;
+    let state = node.older_state(sid, ch);
+    if state == Some(Older::Start) { return; }
+    ui.vertical_centered(|ui| {
+        ui.add_space(6.0);
+        if state == Some(Older::Asking) { ui.spinner(); ui.label(egui::RichText::new(tr("Asking other members for older messages…")).small().color(DIM)); ui.ctx().request_repaint_after(std::time::Duration::from_millis(500)); }
+        else {
+            if state == Some(Older::Nobody) { ui.label(egui::RichText::new(tr("Nobody who could have them is online right now.")).small().color(MUTED)); }
+            if ui.button(tr("Load older messages")).on_hover_text(tr("You have the newest messages. Older ones are sent by other members only when you ask, 100 at a time.")).clicked() { node.ask_older(sid, ch); }
+        }
+        ui.add_space(6.0);
+    });
 }

@@ -201,7 +201,8 @@ pub fn system_notify(title: &str, body: &str) {
 
 /// What to pick.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum PickKind { AnyFile, Image, Camera }
+pub enum PickKind { AnyFile, Image, Camera, /// A picture or a video.
+    Media }
 /// Pick a file. Desktop: the dialog answers right away (`Some(Some(path))`, `Some(None)` =
 /// cancelled). Android: Android's picker/camera opens and this returns None; the answer comes
 /// later from `poll_pick`.
@@ -209,7 +210,7 @@ pub fn start_pick(kind: PickKind, title: &str) -> Option<Option<std::path::PathB
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let d = rfd::FileDialog::new().set_title(title);
-        let d = if kind == PickKind::AnyFile { d } else { d.add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif"]) };
+        let d = if kind == PickKind::AnyFile { d } else if kind == PickKind::Media { d.add_filter("Pictures and videos", &["png", "jpg", "jpeg", "webp", "gif", "mp4", "m4v", "mov", "webm", "mkv", "avi", "3gp"]) } else { d.add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif"]) };
         Some(d.pick_file())
     }
     // iOS: PHPickerViewController (images), UIDocumentPickerViewController (files) or the camera; the
@@ -217,7 +218,7 @@ pub fn start_pick(kind: PickKind, title: &str) -> Option<Option<std::path::PathB
     #[cfg(target_os = "ios")]
     {
         let _ = title;
-        ios::pick(match kind { PickKind::AnyFile => 0, PickKind::Image => 1, PickKind::Camera => 2 });
+        ios::pick(match kind { PickKind::AnyFile | PickKind::Media => 0, PickKind::Image => 1, PickKind::Camera => 2 });
         None
     }
     #[cfg(target_os = "android")]

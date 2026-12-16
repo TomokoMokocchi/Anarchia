@@ -2,7 +2,9 @@
 //!
 //! Sync is simple anti-entropy over Tor: whenever my copy of a server changes, I push my metadata
 //! and recent messages to every other member on a fresh stream (`Wire::ServerHi` + sealed
-//! packets). Receivers merge (dedupe by id, verify signatures, keep the newest 100 per channel)
+//! packets). Everyone keeps whatever they received. A new member gets the newest 100 per channel (from
+//! members or from the host's cloud file), and older ones only when they ask for them (`Older`).
+//! Receivers merge (dedupe by id, verify signatures)
 //! and confirm with `Done`. Members who are offline get it on a later retry, and anyone can relay
 //! anyone's messages, so a message reaches everybody as long as SOME member who has it is online
 //! at the same time as each of the others.
@@ -52,6 +54,7 @@ pub(crate) struct ServerRuntime {
     /// window and, past the newest 100 of its channel, never got passed on.
     arrived: Mutex<HashMap<[u8; 16], u64>>,
     pub(crate) seen: Mutex<HashMap<PublicId, u64>>,
+    pub(crate) older: crate::older::OlderRt,
     change_seq: Mutex<HashMap<ServerId, u64>>,
     /// Bulletins being uploaded (true = changed again meanwhile).
     publishing: Mutex<HashMap<ServerId, bool>>,
@@ -1203,7 +1206,12 @@ impl Inner {
                 if let Some(f) = frame { let _ = self.send_wire(conn, &Wire::ServerFrame(f)).await; }
                 return false; // that's all: close
             }
-            Packet::ThreadPeekReply { .. } => {}
+            Packet::ThreadPeekReply { .. } | Packet::Older { .. } => {}
+            Packet::OlderReq { channel, before } => {
+                let frame = self.older_answer(id, from, channel, before);
+                if let Some(f) = frame { let _ = self.send_wire(conn, &Wire::ServerFrame(f)).await; }
+                return false;
+            }
             Packet::RelayThread(m) => self.on_relay_thread(id, from, m),
             Packet::GroupMedia { channel, track, seq, data } => self.on_group_media(id, from, channel, track, seq, data),
             Packet::Card(c) => { if c.member == from && self.take_member_card(c) { self.emit(Event::Server(id)); } }
@@ -1279,18 +1287,18 @@ impl Inner {
             let friend = st.contacts.get(&who).map_or(false, |c| c.request == FriendState::Accepted && !c.blocked);
             let mut msgs: Vec<ServerMsg> = s.file.messages.iter().filter(|m| friend || s.file.lock_of(m) != server::ThreadLock::Friends).cloned().collect();
             if !s.file.is_community() {
-                // Devices keep the whole history: all of it the first time; after that what's new
-                // since their last sync, plus the newest 100 per channel (late arrivals).
-                if let Some(since) = s.synced.get(&who).map(|t| t.saturating_sub(600)) {
-                    let recent: HashSet<[u8; 16]> = s.file.for_cloud(msgs.clone()).iter().map(|m| m.id).collect();
-                    let arrived = self.servers_rt.arrived.lock().unwrap();
-                    msgs.retain(|m| m.sent_at >= since || recent.contains(&m.id) || arrived.get(&m.id).map_or(false, |at| *at >= since));
-                }
+                // The newest 100 per channel, and everything that's new since their last sync. Older
+                // ones stay here (devices keep everything) until they ask (`Older`).
+                let since = s.synced.get(&who).map(|t| t.saturating_sub(600));
+                let recent: HashSet<[u8; 16]> = s.file.for_cloud(msgs.clone()).iter().map(|m| m.id).collect();
+                let arrived = self.servers_rt.arrived.lock().unwrap();
+                msgs.retain(|m| recent.contains(&m.id) || since.map_or(false, |since| m.sent_at >= since || arrived.get(&m.id).map_or(false, |at| *at >= since)));
             } else {
                 // Community (P2P sync from the host): never locked/friends-only threads, and only
-                // what's new since their last sync (all of it the first time).
+                // what's new since their last sync (the first time: the newest 100 per channel).
                 let since = s.synced.get(&who).copied().unwrap_or(0).saturating_sub(600);
                 msgs.retain(|m| !s.file.p2p_only(m) && server::thread_lock(&m.body) != server::ThreadLock::Friends && m.sent_at >= since);
+                if since == 0 { msgs = s.file.for_cloud(msgs); }
                 // Member entries: the same 100 the bulletin lists.
                 frames[1] = s.file.seal(&Packet::Tickets(self.listed_tickets(&s.file)));
             }
@@ -1468,6 +1476,7 @@ impl Inner {
                     Some(Packet::Done) => true,
                     Some(Packet::Meta(m)) => { self.on_remote_meta(id, m); false } // e.g. I've been banned
                     Some(Packet::ThreadPeekReply { thread, msgs, busy }) => { self.on_peek_reply(id, thread, msgs, busy); true }
+                    Some(Packet::Older { channel, msgs, more }) => { self.on_older(id, m.id, channel, msgs, more); true }
                     Some(Packet::Rekey(r)) => { if self.adopt_rekey(id, &r) { self.servers_rt.retry.lock().unwrap().remove(&(id, m.id)); } false }
                     // Anarchy: I have no seat (it was full): who does.
                     Some(Packet::Tickets(ts)) => { self.on_remote_tickets(id, ts); true }

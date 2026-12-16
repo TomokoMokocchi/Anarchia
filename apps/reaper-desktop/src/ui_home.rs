@@ -258,6 +258,7 @@ impl App {
             if nav_item(ui, "🚫", tr("Blocked"), self.view == View::Blocked && !phone, 0) { self.view = View::Blocked; self.dirty = true; }
             if blocked > 0 { ui.label(egui::RichText::new(trf("{n} blocked", &[("n", &blocked.to_string())])).small().color(DIM)); }
             if nav_item(ui, "☁", tr("Cloud"), self.view == View::Cloud && !phone, 0) { self.view = View::Cloud; self.dirty = true; }
+            if !node.social_hidden() && nav_item(ui, "🎬", tr("Media"), self.view == View::Media && !phone, 0) { self.view = View::Media; self.dirty = true; }
             // Media browser: a Tor-routed web view for grabbing profile pictures / GIFs and browsing
             // onion sites. Native child window, desktop/live-USB only (phones use the system browser).
             if !phone && nav_item(ui, "🌐", tr("Browser"), self.view == View::Browser, 0) { self.view = View::Browser; self.dirty = true; }

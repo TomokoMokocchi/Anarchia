@@ -123,6 +123,8 @@ pub enum Event {
     Server(ServerId),
     Call(crate::calls::CallEvent),
     Transfer,
+    /// Media: posts, comments or files changed.
+    Social,
     /// Something the user should be told about (respects mutes; `ping` = they were mentioned;
     /// `from` = the person it's from, for their own sound).
     Notify { title: String, body: String, ping: bool, from: Option<PublicId> },
@@ -208,6 +210,8 @@ pub(crate) enum Kind {
     Sibling(u32),
     /// A friend's game, playing in my world (see `world.rs`).
     World { key: [u8; 32], seq: u64, tx: mpsc::Sender<Vec<u8>> },
+    /// Someone asking for Media posts (see `social.rs`).
+    Social(#[allow(dead_code)] crate::social::Serving),
 }
 
 pub(crate) struct Inner {
@@ -277,6 +281,7 @@ pub(crate) struct Inner {
     pub(crate) calls: crate::calls::Calls,
     pub(crate) voice: crate::voice::Voice,
     pub(crate) world: crate::world::World,
+    pub(crate) social: crate::social::Social,
     pub(crate) threads: crate::community::Threads,
     pub(crate) repos: crate::repos::Repos,
     pub(crate) limits: crate::ratelimit::Limits,
@@ -301,6 +306,8 @@ pub struct Node { pub(crate) inner: Arc<Inner> }
 /// Starts true (desktop stays true forever); phones flip it on background/foreground so that
 /// `Inner::my_status` broadcasts Offline while the app isn't actually on screen.
 static FOREGROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub(crate) fn in_foreground() -> bool { FOREGROUND.load(Ordering::Relaxed) }
 
 impl Node {
     /// Unlock (or create) the encrypted data file in `dir` and start the engine.
@@ -373,10 +380,11 @@ impl Node {
             locks: Default::default(), retry: Default::default(), catchup: Default::default(), typing_sent: Default::default(), events: etx, cfg,
             next_conn: AtomicU64::new(1), shutdown: watch::channel(false).0,
             store: RwLock::new(None), raw_store: RwLock::new(None), last_poll: Default::default(), friend_active: Default::default(), srv_list_at: Mutex::new(0), inbox_at: Mutex::new(0), queue_busy: Default::default(), queued_busy: Default::default(), gif_at: Mutex::new(0), sib_alive: Default::default(), sib_alive_sent: Mutex::new(0), was_writer: Default::default(), started_at: now(), repos_busy: Default::default(), gif_busy: Default::default(), gifs_pulled: Default::default(), sib_at: Mutex::new(0), sib_busy: Default::default(), ca_busy: Default::default(), old_copy_removed: Default::default(), comments_checked: Default::default(), restoring: Default::default(), to_scan: Mutex::new(None), backup_busy: AsyncMutex::new(()),
-            files: Default::default(), servers_rt: Default::default(), calls: Default::default(), voice: Default::default(), world: Default::default(), threads: Default::default(), repos: Default::default(), limits: Default::default(), pics: Default::default(), transfer: Mutex::new(None),
+            files: Default::default(), servers_rt: Default::default(), calls: Default::default(), voice: Default::default(), world: Default::default(), social: Default::default(), threads: Default::default(), repos: Default::default(), limits: Default::default(), pics: Default::default(), transfer: Mutex::new(None),
             open_conv: Default::default(), conv_seen: Default::default(), media_open: Default::default(),
             rt: tokio::runtime::Handle::current(),
         });
+        inner.social_load();
         tokio::spawn(inner.clone().accept_loop(incoming));
         tokio::spawn(inner.clone().maintenance());
         (Node { inner }, erx)
@@ -385,6 +393,7 @@ impl Node {
     /// Stop all background work and close every stream. State is already saved after each change.
     pub fn shutdown(&self) {
         self.inner.save_now();
+        self.inner.social_save();
         let _ = self.inner.shutdown.send(true);
         self.inner.conns.lock().unwrap().clear();
         self.inner.calls.clear();
@@ -1468,6 +1477,7 @@ impl Inner {
                 *kind = Kind::World { key, seq, tx: tx.clone() };
                 tx.send(plain).await.is_ok()
             }
+            (Wire::Social(data), Kind::Unknown | Kind::Social(_)) => self.on_social(data, conn, kind).await,
             (Wire::SyncDone, Kind::Sync) => { self.on_sync_done(); false }
             (Wire::SibHi { tag, dev }, Kind::Unknown) => self.on_sib_hi(tag, dev, kind),
             (Wire::SibFrame { seq, data }, Kind::Sibling(dev)) => { let dev = *dev; self.on_sib_frame(dev, seq, data, conn).await }
@@ -2052,6 +2062,7 @@ impl Inner {
             self.share_servers_tick(t);
             { let i = self.clone(); tokio::spawn(async move { i.friend_inbox_tick(t).await; }); }
             { let i = self.clone(); tokio::spawn(async move { i.gif_tick(t).await; }); }
+            { let i = self.clone(); tokio::spawn(async move { i.social_tick(t).await; }); }
             { let i = self.clone(); tokio::spawn(async move { i.devices_tick(t).await; }); }
             { let i = self.clone(); tokio::spawn(async move { i.cloud_account_tick(t, false).await; }); }
             if self.restore_pending() { let i = self.clone(); tokio::spawn(async move { i.restore_from_cloud().await; }); }

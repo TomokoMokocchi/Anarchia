@@ -174,6 +174,9 @@ pub enum Wire {
     WorldOk { nonce: [u8; 16], name: String, version: String },
     /// Sealed game bytes, numbered from 0 in each direction.
     WorldData { data: Vec<u8> },
+    // ---- appended (Media) ----
+    /// Media posts: see `reaper-node`'s `social.rs`. What's inside is public, so it isn't sealed.
+    Social(Vec<u8>),
 }
 
 pub const MAX_FRAME: usize = 1 << 20;

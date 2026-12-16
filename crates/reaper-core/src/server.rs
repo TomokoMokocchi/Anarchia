@@ -25,9 +25,9 @@ pub const MAX_GROUP_MEMBERS: usize = 10;
 pub const KEEP_PER_CHANNEL: usize = 100;
 /// Minigame moves kept per channel in cloud storage (on top of its messages; see `cloud_cut`).
 pub const KEEP_GAME_STEPS: usize = 600;
-/// Messages kept per channel on a device: effectively the whole history (a safety cap only).
+/// Messages kept per channel on a device: the whole history (nothing is ever dropped in practice).
 /// `KEEP_PER_CHANNEL` / `KEEP_THREADS` apply to cloud copies.
-pub const KEEP_ON_DEVICE: usize = 50_000;
+pub const KEEP_ON_DEVICE: usize = 5_000_000;
 pub const MAX_CHANNELS: usize = 20;
 pub const MAX_ICON: usize = 96 * 1024;
 pub const MAX_MSG: usize = 4000;
@@ -158,6 +158,11 @@ pub enum Packet {
     GitWant { channel: ChannelId, wants: Vec<String>, haves: Vec<String> },
     /// Git objects: (1 commit, 2 tree, 3 blob, 4 tag; raw data). Their ids are recomputed on arrival.
     GitObjects { channel: ChannelId, objs: Vec<(u8, Vec<u8>)> },
+    // ---- appended (older messages on request) ----
+    /// Someone scrolled up past what they have: the messages of `channel` before this one (time, id).
+    OlderReq { channel: ChannelId, before: (u64, [u8; 16]) },
+    /// Answer: up to 100 of them, the ones closest to it, and whether I have still older ones.
+    Older { channel: ChannelId, msgs: Vec<ServerMsg>, more: bool },
 }
 
 /// A branch of a repository channel moved: signed by the member who pushed it there.

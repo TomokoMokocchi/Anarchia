@@ -26,6 +26,8 @@ mod ui_roles;
 mod qr;
 mod ui_server;
 mod ui_ports;
+mod ui_media;
+mod media_prep;
 mod ui_settings;
 pub use ui_settings::STab;
 mod widgets;
@@ -37,6 +39,8 @@ mod ui_world;
 mod tray;
 #[cfg(all(test, windows))]
 mod live_ui_test;
+#[cfg(all(test, windows))]
+mod live_media_test;
 
 use eframe::egui::{self, Color32, Vec2};
 use i18n::{tr, trf};
@@ -56,7 +60,7 @@ use std::time::{Duration, Instant};
 use theme::*;
 
 #[derive(PartialEq, Clone, Copy, Debug)] pub enum Tab { Online, All, Pending, AddFriend }
-#[derive(PartialEq, Clone, Copy, Debug)] pub enum View { Friends, Blocked, Cloud, Browser, Dm(PublicId), Server(ServerId, ChannelId) }
+#[derive(PartialEq, Clone, Copy, Debug)] pub enum View { Friends, Blocked, Cloud, Browser, Media, Dm(PublicId), Server(ServerId, ChannelId) }
 /// Phones (narrow screens): one screen at a time.
 #[derive(PartialEq, Clone, Copy, Debug)] pub enum Pane { Nav, Chat, Members }
 /// Which browser slide-over list is open (none, bookmarks, history, downloads or search-engine).
@@ -81,7 +85,7 @@ impl<'a> Fit for egui::Window<'a> {
 
 /// Which video is showing fullscreen: a video attachment, or the player of a link-preview card.
 #[derive(PartialEq, Clone, Copy, Debug)]
-pub enum FsKey { File([u8; 16]), Card(MsgId, usize) }
+pub enum FsKey { File([u8; 16]), Card(MsgId, usize), Media }
 
 #[derive(Clone)]
 pub enum TorStatus { Starting, Ready(String), Failed(String) }
@@ -161,7 +165,7 @@ pub struct App {
     pub browser_url: String, pub browser_cookies: bool, pub browser_js: bool,
     pub browser_proxy: Arc<Mutex<Option<u16>>>,
     /// Tor itself once it's ready (for sharing ports), those ports, and the .onion link that was clicked.
-    pub tor_client: Arc<Mutex<Option<Arc<reaper_tor::Client>>>>, pub ports: ui_ports::Ports, pub onion_ask: Option<String>,
+    pub tor_client: Arc<Mutex<Option<Arc<reaper_tor::Client>>>>, pub ports: ui_ports::Ports, pub media: ui_media::MediaUi, pub onion_ask: Option<String>,
     /// Saved bookmarks / history / downloads + the search-engine choice and history toggles.
     pub browser_store: browser::BrowserStore,
     /// Which slide-over list is open (bookmarks / history / downloads), and the drag-reorder source tab.
@@ -610,7 +614,7 @@ impl App {
             audio_sinks: vec![], audio_loaded: false,
             browser_tabs: Vec::new(), browser_active: 0, browser_open_tab: None, browser_close_tab: None,
             browser_rect: None, browser_url: String::new(), browser_cookies: true, browser_js: true,
-            browser_proxy: Arc::new(Mutex::new(None)), tor_client: Default::default(), ports: Default::default(), onion_ask: None,
+            browser_proxy: Arc::new(Mutex::new(None)), tor_client: Default::default(), ports: Default::default(), media: Default::default(), onion_ask: None,
             browser_store, browser_panel: BrowserPanel::None, browser_drag: None, browser_last_visit: None,
             show_tor_log: false, log_all: false, incoming: Incoming::default(), be: None,
             view: View::Friends, tab: Tab::Online, search: String::new(), input: String::new(),
@@ -881,7 +885,7 @@ impl App {
         let node = be.node.clone();
         let mut notices = vec![];
         while let Ok(e) = be.events.try_recv() {
-            self.dirty = true;
+            if !matches!(e, Event::Social) { self.dirty = true; }
             match e {
                 Event::Typing(id) => { self.typing.insert(id, Instant::now()); }
                 Event::Notify { title, body, ping, from } => notices.push((title, body, ping, from.map(|f| node.ping_sound(f)))),
@@ -1529,7 +1533,7 @@ impl App {
     fn window_over_pages(&self) -> bool {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if self.world_ui.window_open() { return true; }
-        self.onion_ask.is_some()
+        self.onion_ask.is_some() || self.media_window_open()
     }
 
     fn place_browser(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
@@ -1880,6 +1884,7 @@ impl App {
                 View::Blocked => self.blocked_view(ui, &node),
                 View::Cloud => self.cloud_view(ui, &node),
                 View::Browser => self.browser_view(ui),
+                View::Media => self.media_view(ui, &node),
                 View::Dm(id) => self.dm_view(ui, &node, id),
                 View::Server(s, c) => self.channel_view(ui, &node, s, c),
             }
@@ -1957,6 +1962,7 @@ impl App {
                     View::Blocked => tr("Blocked").to_string(),
                     View::Cloud => tr("Cloud").to_string(),
                     View::Browser => tr("Browser").to_string(),
+                    View::Media => tr("Media").to_string(),
                     View::Dm(id) => self.contacts.iter().find(|c| c.id == id).map(|c| c.name.clone()).unwrap_or_default(),
                     View::Server(s, c) => self.server(s).map(|sv| { let ch = sv.channels.iter().find(|x| x.0.id == c).map(|x| x.0.name.clone()).unwrap_or_default(); if ch.is_empty() { sv.name.clone() } else { format!("#{ch}") } }).unwrap_or_default(),
                 };
@@ -1982,6 +1988,7 @@ impl App {
                             View::Blocked => self.blocked_view(ui, node),
                             View::Cloud => self.cloud_view(ui, node),
                             View::Browser => self.browser_view(ui),
+                            View::Media => self.media_view(ui, node),
                             View::Dm(id) => self.dm_view(ui, node, id),
                             View::Server(s, c) => self.channel_view(ui, node, s, c),
                         }
@@ -2047,6 +2054,7 @@ impl App {
         self.profile_popup(ctx, &node);
         self.fullscreen_video(ctx);
         self.onion_question(ctx);
+        self.media_windows(ctx, frame, &node);
         self.toast_ui(ctx);
         self.place_web_player(ctx, frame);
         self.place_browser(ctx, frame);
@@ -2513,6 +2521,7 @@ impl App {
         let pl = match key {
             FsKey::File(id) => self.videos.get_mut(&id),
             FsKey::Card(m, i) => self.cards.get_mut(&(m, i)).and_then(|c| c.player.as_mut()),
+            FsKey::Media => None,
         };
         let leave = |ctx: &egui::Context| ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         let Some(pl) = pl else { self.fullscreen = None; leave(ctx); return };
@@ -2548,7 +2557,7 @@ impl App {
         });
         ctx.request_repaint_after(Duration::from_millis(33));
         if stop {
-            match key { FsKey::File(id) => { self.videos.remove(&id); } FsKey::Card(m, i) => { if let Some(c) = self.cards.get_mut(&(m, i)) { c.player = None; } } }
+            match key { FsKey::File(id) => { self.videos.remove(&id); } FsKey::Card(m, i) => { if let Some(c) = self.cards.get_mut(&(m, i)) { c.player = None; } } FsKey::Media => {} }
             exit = true;
         }
         if exit { self.fullscreen = None; leave(ctx); }

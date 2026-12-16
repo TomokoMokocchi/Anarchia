@@ -8,6 +8,7 @@
 //! Untrusted sites never get here: they're previewed with ffmpeg after you OK it.
 use eframe::egui;
 use std::borrow::Cow;
+use std::sync::Arc;
 
 /// (site name, embed URL) for a page on a trusted video site; None = not trusted / not a video.
 pub fn trusted_embed(page_url: &str) -> Option<(&'static str, String)> {
@@ -98,7 +99,7 @@ fn allowed(url: &str) -> bool {
 pub fn tall_site(site: &str) -> bool { matches!(site, "X" | "Instagram" | "TikTok" | "Reddit") }
 
 /// What the embedded player shows.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone)]
 pub enum Content {
     /// A site's own player page (iframe).
     Embed(String),
@@ -106,6 +107,8 @@ pub enum Content {
     Remote { url: String, audio: bool },
     /// A file on this computer (an attachment), served to the player with seeking.
     File { path: std::path::PathBuf, audio: bool },
+    /// The Media tab: a whole page that asks for what it shows.
+    Feed(Arc<crate::ui_media::Feed>),
 }
 
 /// Audio files the player handles (by extension), and the type to serve them as.
@@ -169,11 +172,25 @@ fn share_file(p: &std::path::Path) -> u64 {
     f.push((n, p.to_path_buf()));
     n
 }
+/// Status, headers, body.
+pub type Answer = (u16, Vec<(&'static str, String)>, Vec<u8>);
+/// The Media feed on screen, for `/m/<its secret>/…`. Anything else on this computer can reach the
+/// local page server, so without the secret there's nothing to see.
+static FEED: std::sync::Mutex<Option<Arc<crate::ui_media::Feed>>> = std::sync::Mutex::new(None);
+fn feed_response(target: &str, range: Option<&str>, body: &[u8]) -> Option<Answer> {
+    let (key, rest) = target.strip_prefix("/m/")?.split_once('/')?;
+    let f = FEED.lock().unwrap().clone().filter(|f| f.key == key)?;
+    Some(f.answer(rest, range, body))
+}
+
 /// A served file: (status, headers, body). Range requests get one chunk at a time (seeking).
-fn file_response(n: u64, range: Option<&str>) -> (u16, Vec<(&'static str, String)>, Vec<u8>) {
+fn file_response(n: u64, range: Option<&str>) -> Answer {
+    let Some(path) = FILES.lock().unwrap().iter().find(|(k, _)| *k == n).map(|(_, p)| p.clone()) else { return (404, vec![], vec![]) };
+    serve_path(&path, range)
+}
+pub fn serve_path(path: &std::path::Path, range: Option<&str>) -> Answer {
     use std::io::{Read, Seek, SeekFrom};
     const CHUNK: u64 = 4 * 1024 * 1024;
-    let Some(path) = FILES.lock().unwrap().iter().find(|(k, _)| *k == n).map(|(_, p)| p.clone()) else { return (404, vec![], vec![]) };
     let Ok(mut f) = std::fs::File::open(&path) else { return (404, vec![], vec![]) };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let mime = media_mime(&path.to_string_lossy()).map(|m| m.0).unwrap_or("application/octet-stream");
@@ -202,7 +219,6 @@ fn page(embed: &str) -> String {
 /// Serves player pages on http://localhost:<port>/p/<n> (started on first use, one thread).
 fn local_page(html: String) -> Result<String, String> {
     use std::collections::HashMap;
-    use std::io::{BufRead, BufReader, Write};
     use std::sync::{Mutex, OnceLock};
     static PAGES: OnceLock<(u16, Mutex<HashMap<u64, String>>)> = OnceLock::new();
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -213,36 +229,8 @@ fn local_page(html: String) -> Result<String, String> {
             let port = l.local_addr().map_err(|e| e.to_string())?.port();
             let _ = PAGES.set((port, Mutex::new(HashMap::new())));
             std::thread::Builder::new().name("player-pages".into()).spawn(move || {
-                for c in l.incoming().flatten() {
-                    let mut line = String::new();
-                    let mut rd = BufReader::new(&c);
-                    if rd.read_line(&mut line).is_err() { continue; }
-                    // The headers (only Range matters).
-                    let mut range = None;
-                    loop {
-                        let mut h = String::new();
-                        if rd.read_line(&mut h).map_or(true, |n| n == 0) || h.trim().is_empty() { break; }
-                        if let Some((k, v)) = h.split_once(':') { if k.trim().eq_ignore_ascii_case("range") { range = Some(v.trim().to_string()); } }
-                    }
-                    let target = line.split_whitespace().nth(1).unwrap_or("").to_string();
-                    if let Some(fnum) = target.strip_prefix("/f/").and_then(|x| x.parse::<u64>().ok()) {
-                        let (code, headers, body) = file_response(fnum, range.as_deref());
-                        let mut c = &c;
-                        let mut head = format!("HTTP/1.1 {code} {}\r\nContent-Length: {}\r\nConnection: close\r\n", if code < 300 { "OK" } else { "Error" }, body.len());
-                        for (k, v) in headers { head.push_str(&format!("{k}: {v}\r\n")); }
-                        head.push_str("\r\n");
-                        let _ = c.write_all(head.as_bytes()).and_then(|_| c.write_all(&body));
-                        continue;
-                    }
-                    let n: Option<u64> = target.strip_prefix("/p/").and_then(|x| x.parse().ok());
-                    let body = n.and_then(|n| PAGES.get().and_then(|s| s.1.lock().unwrap().get(&n).cloned()));
-                    let mut c = &c;
-                    let crlf = "\r\n";
-                    let _ = match body {
-                        Some(b) => write!(c, "HTTP/1.1 200 OK{crlf}Content-Type: text/html; charset=utf-8{crlf}Content-Length: {}{crlf}Cache-Control: no-store{crlf}Connection: close{crlf}{crlf}{}", b.len(), b),
-                        None => write!(c, "HTTP/1.1 404 Not Found{crlf}Content-Length: 0{crlf}Connection: close{crlf}{crlf}"),
-                    };
-                }
+                // (A thread each: browsers open connections ahead of time and say nothing on them.)
+                for c in l.incoming().flatten() { let _ = std::thread::Builder::new().name("player-page".into()).spawn(move || local_answer(c, |n| PAGES.get().and_then(|s| s.1.lock().unwrap().get(&n).cloned()))); }
             }).map_err(|e| e.to_string())?;
             PAGES.get().unwrap()
         }
@@ -252,6 +240,41 @@ fn local_page(html: String) -> Result<String, String> {
     if m.len() > 32 { m.clear(); }
     m.insert(n, html);
     Ok(format!("http://localhost:{}/p/{n}", srv.0))
+}
+fn local_answer(c: std::net::TcpStream, page: impl Fn(u64) -> Option<String>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(20)));
+    let mut rd = BufReader::new((&c).take(256 * 1024));
+    let mut line = String::new();
+    if rd.read_line(&mut line).is_err() { return; }
+    let (mut range, mut len) = (None, 0usize);
+    loop {
+        let mut h = String::new();
+        if rd.read_line(&mut h).map_or(true, |n| n == 0) || h.trim().is_empty() { break; }
+        if let Some((k, v)) = h.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("range") { range = Some(v.trim().to_string()); }
+            if k.trim().eq_ignore_ascii_case("content-length") { len = v.trim().parse().unwrap_or(0); }
+        }
+    }
+    let mut sent = vec![0u8; len.min(64 * 1024)];
+    if rd.read_exact(&mut sent).is_err() { return; }
+    let target = line.split_whitespace().nth(1).unwrap_or("").to_string();
+    let (code, headers, body) = feed_response(&target, range.as_deref(), &sent)
+        .or_else(|| target.strip_prefix("/f/").and_then(|x| x.parse::<u64>().ok()).map(|n| file_response(n, range.as_deref())))
+        .or_else(|| target.strip_prefix("/p/").and_then(|x| x.parse().ok()).and_then(|n| page(n)).map(html_answer))
+        .unwrap_or((404, vec![], vec![]));
+    let mut c = &c;
+    let mut head = format!("HTTP/1.1 {code} {}\r\nContent-Length: {}\r\nConnection: close\r\n", if code < 300 { "OK" } else { "Error" }, body.len());
+    for (k, v) in headers { head.push_str(&format!("{k}: {v}\r\n")); }
+    head.push_str("\r\n");
+    let _ = c.write_all(head.as_bytes()).and_then(|_| c.write_all(&body));
+}
+pub fn html_answer(b: String) -> Answer { (200, vec![("Content-Type", "text/html; charset=utf-8".into()), ("Cache-Control", "no-store".into())], b.into_bytes()) }
+/// Show this feed at its own address on the local page server.
+fn local_feed(f: &Arc<crate::ui_media::Feed>) -> Result<String, String> {
+    *FEED.lock().unwrap() = Some(f.clone());
+    let any = local_page(String::new())?;
+    Ok(format!("{}/m/{}/", any.split("/p/").next().unwrap_or(""), f.key))
 }
 /// Where the player reads a shared file: `/f/<n>` on the same origin as its page.
 fn file_url(n: u64) -> String { format!("/f/{n}") }
@@ -278,10 +301,15 @@ mod phone {
     pub struct WebPlayer { pub key: crate::FsKey, opened: std::time::Instant }
     impl WebPlayer {
         pub fn new<W>(_w: &W, key: crate::FsKey, content: super::Content, _ctx: egui::Context) -> Result<WebPlayer, String> {
+            if let super::Content::Feed(f) = &content {
+                crate::platform::open_web(&super::local_feed(f)?);
+                return Ok(WebPlayer { key, opened: std::time::Instant::now() });
+            }
             let html = match &content {
                 super::Content::Embed(u) => super::page(&u.replace("parent=anarchia.player", "parent=localhost")),
                 super::Content::Remote { url, audio } => super::media_page(url, *audio),
                 super::Content::File { path, audio } => super::media_page(&super::file_url(super::share_file(path)), *audio),
+                super::Content::Feed(_) => String::new(),
             };
             let url = super::local_page(html)?;
             crate::platform::open_web(&url);
@@ -338,6 +366,31 @@ impl SignInView {
     }
 }
 
+/// A page of our own that works on one local file (`__SRC__` in it), to be built as a child web view.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn page_with_file(html: String, file: &std::path::Path) -> Result<wry::WebViewBuilder<'static>, String> {
+    let html = html.replace("__SRC__", &file_url(share_file(file)));
+    let start = if cfg!(windows) { "https://anarchia.player/".to_string() } else { local_page(html.clone())? };
+    let b = wry::WebViewBuilder::new()
+        .with_custom_protocol("anarchia".into(), move |_id, req| {
+            if let Some(n) = req.uri().path().strip_prefix("/f/").and_then(|x| x.parse::<u64>().ok()) {
+                let range = req.headers().get("range").and_then(|v| v.to_str().ok()).map(String::from);
+                let (code, headers, body) = file_response(n, range.as_deref());
+                let mut b = wry::http::Response::builder().status(code);
+                for (k, v) in headers { b = b.header(k, v); }
+                return b.body(Cow::Owned(body)).unwrap();
+            }
+            wry::http::Response::builder().header("Content-Type", "text/html; charset=utf-8").body(Cow::Owned(html.clone().into_bytes())).unwrap()
+        })
+        .with_url(&start)
+        .with_autoplay(true)
+        .with_navigation_handler(|u| u.starts_with("https://anarchia.player") || u.starts_with("http://localhost:") || u.starts_with("anarchia:") || u.starts_with("about:") || u.starts_with("blob:"))
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny);
+    #[cfg(windows)]
+    let b = { use wry::WebViewBuilderExtWindows; b.with_https_scheme(true) };
+    Ok(b)
+}
+
 /// One running embedded player.
 pub struct WebPlayer { view: wry::WebView, pub key: crate::FsKey, shown: bool }
 
@@ -355,12 +408,23 @@ impl WebPlayer {
             }
             Content::Remote { url, audio } => (media_page(url, *audio), Some(site_domain(url))),
             Content::File { path, audio } => (media_page(&file_url(share_file(path)), *audio), None),
+            Content::Feed(_) => (String::new(), None),
         };
-        let start = if cfg!(windows) { "https://anarchia.player/".to_string() } else { local_page(html.clone())? };
+        let start = match &content {
+            Content::Feed(f) => { let u = local_feed(f)?; if cfg!(windows) { format!("https://anarchia.player/m/{}/", f.key) } else { u } }
+            _ => if cfg!(windows) { "https://anarchia.player/".to_string() } else { local_page(html.clone())? },
+        };
         let (ctx2, ctx3) = (ctx.clone(), ctx.clone());
         let builder = wry::WebViewBuilder::new()
             .with_custom_protocol("anarchia".into(), move |_id, req| {
-                // Windows: https://anarchia.player/ is the page, /f/<n> a shared file.
+                // Windows: https://anarchia.player/ is the page, /f/<n> a shared file, /m/… the Media feed.
+                let range = req.headers().get("range").and_then(|v| v.to_str().ok()).map(String::from);
+                let target = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
+                if let Some((code, headers, body)) = feed_response(&target, range.as_deref(), req.body()) {
+                    let mut b = wry::http::Response::builder().status(code);
+                    for (k, v) in headers { b = b.header(k, v); }
+                    return b.body(Cow::Owned(body)).unwrap();
+                }
                 if let Some(n) = req.uri().path().strip_prefix("/f/").and_then(|x| x.parse::<u64>().ok()) {
                     let range = req.headers().get("range").and_then(|v| v.to_str().ok()).map(String::from);
                     let (code, headers, body) = file_response(n, range.as_deref());
@@ -388,6 +452,8 @@ impl WebPlayer {
         Ok(WebPlayer { view, key, shown: false })
     }
 
+    #[cfg(test)]
+    pub fn script(&self, js: &str) { self.view.evaluate_script(js).unwrap(); }
     /// Put the player over `rect` (egui points), or hide it (None).
     pub fn place(&mut self, rect: Option<egui::Rect>, ppp: f32) {
         match rect {
