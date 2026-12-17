@@ -66,7 +66,14 @@ async fn friends_play_under_their_own_name() {
     let want = login("Ray"); let mut got = vec![0; want.len()];
     s.read_exact(&mut got).await.unwrap();
     assert_eq!(got, want);
-    let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    // (As packets of all sizes, like the game's: a length, then that many bytes.)
+    let mut big: Vec<u8> = vec![];
+    for size in [1u32, 9, 127, 128, 300, 16_383, 16_384, 900_000, 2_097_151] {
+        let mut n = size;
+        while n >= 0x80 { big.push(n as u8 | 0x80); n >>= 7; }
+        big.push(n as u8);
+        big.extend((0..size).map(|i| if i == 0 { 0x7f } else { (i % 251) as u8 }));
+    }
     let (mut r, mut w) = tokio::io::split(s);
     let sent = big.clone();
     let wr = tokio::spawn(async move { w.write_all(&sent).await.unwrap(); w });
