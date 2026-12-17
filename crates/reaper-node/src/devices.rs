@@ -710,10 +710,15 @@ impl Inner {
             i.sib_busy.store(false, Ordering::SeqCst);
         });
     }
-    /// Ask my other devices for imported pages. False if I have no other devices.
+    /// Ask my other devices that are on for imported pages. False if none are.
     pub(crate) fn hist_ask_siblings(self: &Arc<Self>, id: ServerId, want: &[reaper_core::history::BlobId]) -> bool {
-        if self.my_devices().devs.len() < 2 { return false; }
-        self.sib_now(SibMsg::HistoryAsk { id, want: want.iter().take(64).copied().collect() });
+        let me = my_dev(&self.st());
+        let t = now();
+        let on: Vec<u32> = { let a = self.sib_alive.lock().unwrap(); self.my_devices().devs.iter().map(|d| d.dev).filter(|d| *d != me && a.get(d).map_or(false, |at| t.saturating_sub(*at) < 3 * ALIVE_EVERY_SECS)).collect() };
+        if on.is_empty() { return false; }
+        let m = SibMsg::HistoryAsk { id, want: want.iter().take(64).copied().collect() };
+        for d in on { self.sib_enqueue(d, &m); }
+        self.sib_kick();
         true
     }
     pub(crate) fn ring_siblings(self: &Arc<Self>, peer: PublicId, call_id: [u8; 16], caller_dev: Option<String>) { self.sib_now(SibMsg::Ring { peer, call_id, caller_dev }); }
@@ -882,10 +887,8 @@ impl Inner {
                 for id in gone { have.servers.remove(&id); srv_out.push(SibMsg::LeftServer(id)); }
                 let live: HashSet<[u8; 16]> = st.servers.iter().flat_map(|s| s.file.messages.iter().map(|m| m.id)).collect();
                 have.srv_msgs.retain(|id| live.contains(id));
-                let heads_key = format!("sib_history:{dev}");
-                let mut told: HashMap<ServerId, u64> = st.ext7.get(&heads_key).unwrap_or_default();
-                for h in Inner::hist_heads(&st) { if told.insert(h.server, h.version) != Some(h.version) { srv_out.push(SibMsg::History(Box::new(h))); } }
-                st.ext7.set(&heads_key, &told);
+                // (Once per run, not once ever: a device with an older version skipped it and gets another chance.)
+                for h in Inner::hist_heads(&st) { if self.history.sib_told.lock().unwrap().insert((dev, h.server, h.version)) { srv_out.push(SibMsg::History(Box::new(h))); } }
                 out.extend(srv_out);
                 // Not the cloud writer: my undelivered texts go to device 0 for the cloud outbox.
                 if !i_write && dev == writer {
@@ -1250,10 +1253,7 @@ impl Inner {
             }
             SibMsg::RingStop(call_id) => self.ring_stopped(call_id),
             SibMsg::History(h) => {
-                let key = format!("sib_history:{from}");
-                let mut told: HashMap<ServerId, u64> = self.st().ext7.get(&key).unwrap_or_default();
-                told.insert(h.server, h.version); // (they have it: not sent back)
-                self.st().ext7.set(&key, &told);
+                self.history.sib_told.lock().unwrap().insert((from, h.server, h.version)); // (they have it: not sent back)
                 let id = h.server;
                 self.on_history_head(id, *h);
             }

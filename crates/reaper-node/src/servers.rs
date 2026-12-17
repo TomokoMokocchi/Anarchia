@@ -1112,7 +1112,8 @@ impl Inner {
         let mut st = self.st();
         let Some(s) = st.servers.iter().find(|s| &s.file.id() == server && !s.left) else { return Err(None) };
         let same = |want: [u8; 32]| want.iter().zip(proof.iter()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
-        if from == &self.identity.public() { return Err(None); }
+        // Another device of mine (it signed): it only gets files this way; the rest goes device to device.
+        if from == &self.identity.public() { return if matches!(sig, HiSig::Valid) && same(s.file.proof(from)) { Ok(false) } else { Err(None) }; }
         if same(s.file.proof(from)) {
             if s.file.is_banned(from) { return Err(Some(s.file.seal(&Packet::Meta(s.file.meta.clone())))); }
             // Once someone has signed a hello, an unsigned one in their name is a member posing as

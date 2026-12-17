@@ -69,6 +69,8 @@ pub(crate) struct HistoryRt {
     index: Mutex<HashMap<ServerId, Index>>,
     pics_asked: Mutex<HashSet<BlobId>>,
     head_sent: Mutex<HashSet<(ServerId, PublicId, u64)>>,
+    /// Heads my other devices have: (device, server, version).
+    pub(crate) sib_told: Mutex<HashSet<(u32, ServerId, u64)>>,
     answered: Mutex<Vec<u64>>,
     jobs: Mutex<HashMap<ServerId, (SaveJob, Arc<AtomicBool>)>>,
     pulls: Mutex<HashMap<ServerId, (usize, usize)>>,
@@ -779,6 +781,14 @@ impl Inner {
         let (proof, req) = { let st = self.st(); st.servers.iter().find(|s| s.file.id() == id).map(|s| (s.file.proof(&me), s.file.seal(&Packet::FileReq { att: a.id, start: 0 }))) }.ok_or(NodeError::other("no such server"))?;
         let mut left = self.hist_sources(id);
         left.truncate(ASK);
+        // My own other devices first.
+        let mine = self.my_devices();
+        if mine.devs.len() > 1 { if let Some(mut m) = { let st = self.st(); st.servers.iter().find(|s| s.file.id() == id).and_then(|s| s.file.member(&me)) } {
+            let here = [self.own_onion(), self.transport.onion()];
+            let own = crate::devices::my_dev(&self.st());
+            m.onion = mine.devs.iter().filter(|d| d.dev != own && !d.onion.is_empty() && !here.contains(&d.onion)).map(|d| d.onion.clone()).collect::<Vec<_>>().join(" ");
+            if !m.onion.is_empty() { left.insert(0, m); }
+        } }
         while !left.is_empty() {
             let some: Vec<Member> = left.drain(..left.len().min(4)).collect();
             let to = some.iter().flat_map(|m| m.onion.split_whitespace().map(|o| (o.to_string(), m.id))).collect();

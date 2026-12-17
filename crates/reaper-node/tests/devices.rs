@@ -586,3 +586,34 @@ async fn a_big_profile_reaches_the_other_device_and_doesnt_block_the_rest() {
     wait_until("and the message after it", || has_text(&a2, b.my_id(), "after the big profile")).await;
     a.shutdown(); a2.shutdown(); b.shutdown();
 }
+
+/// What I imported from Discord on the computer is on my phone too: the messages, and the files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn imported_history_is_on_my_other_device() {
+    let net = MemNet::new();
+    let (da, d2, x) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, _ea) = start(&net, da.path(), "Ann", "ann1.onion");
+    let (a2, _e2) = link(&net, &a, d2.path(), "ann2.onion").await;
+    let media = x.path().join("g.json_Files");
+    std::fs::create_dir_all(&media).unwrap();
+    std::fs::write(media.join("dog.png"), b"a dog").unwrap();
+    std::fs::write(x.path().join("g.json"), r#"{"guild":{"id":"7","name":"Old"},"channel":{"id":"5","type":"GuildTextChat","name":"general"},"messages":[{"id":"1174000000000000000","type":"Default","content":"hi","author":{"id":"9","name":"Bo"},"attachments":[{"id":"4","url":"g.json_Files/dog.png","fileName":"dog.png","fileSizeBytes":5}]}]}"#).unwrap();
+    let n = a.clone();
+    let path = x.path().join("g.json");
+    let id = tokio::task::spawn_blocking(move || {
+        use reaper_node::discord::*;
+        let pr = Progress::default();
+        let s = scan(&[path], &[], 0, &pr);
+        let small: reaper_node::history::Small = Arc::new(|b: &[u8]| Some(b.to_vec()));
+        n.import_discord(&Plan { server: None, new_name: "Old".into(), channels: s.channels.into_iter().map(|c| (c, Into_::New)).collect(), media: vec![], web: false }, &small, &pr).unwrap().server
+    }).await.unwrap();
+    wait_until("the phone knows", || a2.history_root(id).is_some()).await;
+    let ch = first_channel(&a2, id);
+    a2.history_more(id, ch);
+    wait_until("the message", || a2.server_messages(id, ch).len() == 1).await;
+    let m = a2.server_messages(id, ch).remove(0);
+    let att = reaper_core::server::ServerAtt::split(&m.body).1.remove(0);
+    a2.download_server_att(id, m.author, att.clone());
+    wait_until("the file", || a2.server_att_path(&att.id).is_some()).await;
+    assert_eq!(std::fs::read(a2.server_att_path(&att.id).unwrap()).unwrap(), b"a dog");
+}
