@@ -2061,8 +2061,10 @@ async fn server_history_is_kept_on_devices() {
     for i in 0..150 { h.send_server_message(sid, ch, &format!("msg {i}")).unwrap(); }
     wait_until("Bo has all 150", || b.server_messages(sid, ch).len() >= 150).await;
     assert_eq!(h.server_messages(sid, ch).len(), 150, "the host keeps them all too");
-    // Cy joins later and gets the whole history in her first sync.
+    // Cy joins later: the newest 100 at once, the rest when asked for.
     c.import_server_string(&h.export_server_string(sid, None, false).unwrap(), None).unwrap();
+    wait_until("Cy has the newest", || c.server_messages(sid, ch).len() >= 100).await;
+    c.ask_older(sid, ch);
     wait_until("Cy has all 150", || c.server_messages(sid, ch).len() >= 150).await;
     assert!(c.server_messages(sid, ch).iter().any(|m| m.body == "msg 0"));
     for (x, _) in &nodes { x.shutdown(); }

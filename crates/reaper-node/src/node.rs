@@ -395,9 +395,12 @@ impl Node {
 
     /// Stop all background work and close every stream. State is already saved after each change.
     pub fn shutdown(&self) {
+        // Stop first, save second: from here on nothing is confirmed to anyone any more, so whatever
+        // was confirmed is in this save. (The other way round, something arriving in between was
+        // confirmed and lost: the sender never sent it again.)
+        self.inner.shutdown.send_replace(true);
         self.inner.save_now();
         self.inner.social_save();
-        let _ = self.inner.shutdown.send(true);
         self.inner.conns.lock().unwrap().clear();
         self.inner.calls.clear();
     }
@@ -998,6 +1001,7 @@ impl Inner {
     /// Persist the state. Only the (fast) snapshot happens here, under the state lock; compressing,
     /// encrypting and writing happen on the writer thread, so a burst of messages never stalls the UI.
     pub(crate) fn save(&self) {
+        if self.stopping() { return; } // (the last save is `shutdown`'s; a late one could hit a newer run's file)
         let snap = { let st = self.st(); Vault::encode(&st) };
         match snap {
             Ok(pt) => { let seq = self.save_seq.fetch_add(1, Ordering::SeqCst) + 1; let _ = self.save_tx.lock().unwrap().send((seq, pt)); }
@@ -1246,6 +1250,7 @@ impl Inner {
     }
 
     pub(crate) async fn send_wire(&self, conn: &Conn, w: &Wire) -> bool {
+        if self.stopping() { return false; } // (see `shutdown`: no confirmations after the last save)
         let mut g = conn.w.lock().await;
         matches!(timeout(IO_TIMEOUT, write_wire(&mut *g, w)).await, Ok(Ok(())))
     }
