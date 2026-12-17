@@ -14,7 +14,8 @@ fn start(net: &Arc<MemNet>, dir: &Path, name: &str, onion: &str) -> Node {
 }
 fn on(n: &Node) { n.set_social_cfg(SocialCfg { on: true, share: true, hide_tab: false, daily_mb: 500, disk_mb: 100 }); }
 async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
-    for _ in 0..1200 { if f() { return; } tokio::time::sleep(Duration::from_millis(50)).await; }
+    let t = std::time::Instant::now();
+    for _ in 0..1200 { if f() { eprintln!("  {:>5.1} s  {what}", t.elapsed().as_secs_f32()); return; } tokio::time::sleep(Duration::from_millis(50)).await; }
     panic!("timed out waiting for: {what}");
 }
 async fn friends(a: &Node, b: &Node) {

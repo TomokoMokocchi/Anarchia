@@ -129,7 +129,7 @@ impl App {
                             });
                         }
                         let tm = node.threads_muted(sid);
-                        if ui.button(if tm { format!("🧵 {}", tr("Unmute threads")) } else { format!("🧵 {}", tr("Mute threads (pings still show up)")) }).clicked() { node.set_threads_muted(sid, !tm); ui.close_menu(); }
+                        if ui.button(if tm { format!("💬 {}", tr("Unmute threads")) } else { format!("💬 {}", tr("Mute threads (pings still show up)")) }).clicked() { node.set_threads_muted(sid, !tm); ui.close_menu(); }
                         let owner = s.owner == node.my_id();
                         let manage = s.anarchy.is_none() && (owner || s.my_perms & (reaper_core::server::perm::MANAGE_CHANNELS | reaper_core::server::perm::MANAGE_ROLES | reaper_core::server::perm::BAN) != 0);
                         if manage && ui.button(format!("⚙ {}", tr("Server settings"))).clicked() { self.modal = Modal::ServerSettings(sid); self.srv_tab = if owner { 0 } else { 1 }; self.srv_name = s.name.clone(); self.srv_icon = s.icon.clone(); self.srv_msg.clear(); ui.close_menu(); }
@@ -231,7 +231,7 @@ impl App {
                 Some(_) => p.label.clone(), // (a thread's title is its first line, which doesn't change)
                 None => srv.and_then(|s| s.channels.iter().find(|c| c.0.id == p.channel).map(|c| c.0.name.clone())).unwrap_or_else(|| p.label.clone()),
             };
-            let icon = if p.thread.is_some() { "🧵" } else if reaper_core::server::is_voice_channel(&name) { "🔊" } else { "#" };
+            let icon = if p.thread.is_some() { "💬" } else if reaper_core::server::is_voice_channel(&name) { "🔊" } else { "#" };
             let gone = server.is_none();
             let text = format!("{icon} {}  ·  {}", name.trim_start_matches(reaper_core::server::VOICE_PREFIX), server.unwrap_or_else(|| tr("server you left").to_string()));
             let sel = !phone && self.view == View::Server(p.server, p.channel);

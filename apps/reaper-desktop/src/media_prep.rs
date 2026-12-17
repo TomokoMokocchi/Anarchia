@@ -32,6 +32,8 @@ pub fn decode(b: &[u8]) -> Option<image::DynamicImage> {
     if let Some(t) = turn { img.apply_orientation(t); }
     Some(img)
 }
+/// Someone's picture (or a server's) as a small square.
+pub fn small_face(b: &[u8]) -> Option<Vec<u8>> { jpeg(&flat(decode(b)?.resize_to_fill(96, 96, image::imageops::FilterType::CatmullRom)), 82) }
 fn thumb(img: &image::RgbImage) -> Vec<u8> {
     let small = image::DynamicImage::ImageRgb8(img.clone()).thumbnail(360, 360).to_rgb8();
     [70, 50, 30, 15].iter().filter_map(|q| jpeg(&small, *q)).find(|b| b.len() <= MAX_THUMB).unwrap_or_default()

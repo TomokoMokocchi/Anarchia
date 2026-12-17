@@ -443,7 +443,7 @@ impl Node {
     }
     pub fn server_messages(&self, id: ServerId, ch: ChannelId) -> Vec<ServerMsg> {
         let raw = self.inner.st().servers.iter().find(|s| s.file.id() == id).map(|s| s.file.channel_msgs(ch)).unwrap_or_default();
-        server::apply_edits(self.readable(id, raw)).0
+        self.inner.hist_merge(id, ch, server::apply_edits(self.readable(id, raw)).0)
     }
     /// Which messages of a channel were edited (to show "(edited)").
     pub fn edited_server_messages(&self, id: ServerId, ch: ChannelId) -> HashSet<[u8; 16]> {
@@ -1140,7 +1140,7 @@ impl Inner {
         // Not proven to be `from` (see `Kind::Server`): only what carries its own signature, and
         // nothing that speaks for them (voice, video, presence, rosters, the host's vouching).
         if !trusted && !matches!(pkt, Packet::Meta(_) | Packet::Tickets(_) | Packet::Msgs(_) | Packet::Delete { .. } | Packet::Done | Packet::Rekey(_)
-            | Packet::Bulletin { .. } | Packet::Mailbox(_) | Packet::Layout(_) | Packet::Pic(_) | Packet::Card(_) | Packet::Joined { .. } | Packet::FileReq { .. }) {
+            | Packet::Bulletin { .. } | Packet::Mailbox(_) | Packet::Layout(_) | Packet::Pic(_) | Packet::Card(_) | Packet::Joined { .. } | Packet::FileReq { .. } | Packet::HistoryHead(_)) {
             return true;
         }
         self.servers_rt.seen.lock().unwrap().insert(from, now());
@@ -1206,7 +1206,16 @@ impl Inner {
                 if let Some(f) = frame { let _ = self.send_wire(conn, &Wire::ServerFrame(f)).await; }
                 return false; // that's all: close
             }
-            Packet::ThreadPeekReply { .. } | Packet::Older { .. } => {}
+            Packet::ThreadPeekReply { .. } | Packet::Older { .. } | Packet::HistoryData(_) => {}
+            Packet::HistoryHead(h) => self.on_history_head(id, h),
+            Packet::HistoryReq(want) => {
+                let blobs = self.hist_answer(id, &want);
+                let rate = self.st().ext6.up_kbps;
+                self.limits.up.take(blobs.iter().map(|b| b.len()).sum(), rate).await;
+                let frame = { let st = self.st(); st.servers.iter().find(|s| s.file.id() == id).map(|s| s.file.seal(&Packet::HistoryData(blobs))) };
+                if let Some(f) = frame { let _ = self.send_wire(conn, &Wire::ServerFrame(f)).await; }
+                return false;
+            }
             Packet::OlderReq { channel, before } => {
                 let frame = self.older_answer(id, from, channel, before);
                 if let Some(f) = frame { let _ = self.send_wire(conn, &Wire::ServerFrame(f)).await; }
@@ -1320,6 +1329,7 @@ impl Inner {
             if let Some(c) = &my_card { self.pics.cards_sent.lock().unwrap().insert((id, who, c.at)); }
             self.servers_rt.retry.lock().unwrap().remove(&(id, who));
             self.servers_rt.seen.lock().unwrap().insert(who, now());
+            self.hist_tell(id, &member);
             // Where my pings can wait (if I share it): once per member per run, on its own (an app
             // too old to know it then just drops that one packet).
             let inbox = { let st = self.st(); if st.ext7.get::<bool>(crate::community::PING_INBOX_ON).unwrap_or(false) { st.ext7.get::<reaper_core::mailbox::Endpoint>("inbox_ep") } else { None } };
@@ -1381,6 +1391,8 @@ impl Inner {
             // Anarchy: categories are never removed.
             if s.file.is_anarchy() && s.file.messages.iter().any(|m| m.id == mid && server::anarchy_undeletable(&m.body)) { return false; }
             let target = s.file.messages.iter().find(|m| m.id == mid).map(|m| m.author);
+            // Imported messages belong to nobody here: only moderators remove them.
+            if reaper_core::history::discord_msg(&mid).is_some() && !modr { return false; }
             // Allowed: the author, a moderator, or (message not here) remembered anyway in case it arrives later.
             let allowed = target.map_or(true, |a| a == author || modr);
             if !allowed { return false; }
@@ -1391,8 +1403,9 @@ impl Inner {
             let mut v: Vec<([u8; 16], PublicId, Vec<u8>)> = st.ext7.get(&del_key(&id)).unwrap_or_default();
             let fresh = !v.iter().any(|d| d.0 == mid);
             if fresh { v.push((mid, author, sig.to_vec())); if v.len() > MAX_DELETES { let k = v.len() - MAX_DELETES; v.drain(..k); } st.ext7.set(&del_key(&id), &v); }
-            (removed, fresh)
+            (removed || (fresh && reaper_core::history::discord_msg(&mid).is_some()), fresh)
         };
+        if reaper_core::history::discord_msg(&mid).is_some() { self.hist_drop(id, &mid); }
         if removed || allowed {
             self.save();
             self.touch(id);
@@ -1477,6 +1490,7 @@ impl Inner {
                     Some(Packet::Meta(m)) => { self.on_remote_meta(id, m); false } // e.g. I've been banned
                     Some(Packet::ThreadPeekReply { thread, msgs, busy }) => { self.on_peek_reply(id, thread, msgs, busy); true }
                     Some(Packet::Older { channel, msgs, more }) => { self.on_older(id, m.id, channel, msgs, more); true }
+                    Some(Packet::HistoryData(blobs)) => { self.on_history_data(id, blobs); true }
                     Some(Packet::Rekey(r)) => { if self.adopt_rekey(id, &r) { self.servers_rt.retry.lock().unwrap().remove(&(id, m.id)); } false }
                     // Anarchy: I have no seat (it was full): who does.
                     Some(Packet::Tickets(ts)) => { self.on_remote_tickets(id, ts); true }

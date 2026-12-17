@@ -53,7 +53,7 @@ impl Node {
     /// Image key of a server member's banner (people who aren't friends).
     pub fn member_banner_key(&self, id: PublicId) -> Option<u64> { self.inner.member_card_entry(&id).and_then(|e| e.2) }
     /// Image key of a server member's picture (None = none known), for people who aren't friends.
-    pub fn member_pic_key(&self, id: PublicId) -> Option<u64> { self.inner.member_pic_entry(&id, None).map(|e| e.1) }
+    pub fn member_pic_key(&self, id: PublicId) -> Option<u64> { self.history_pic_key(&id).or_else(|| self.inner.member_pic_entry(&id, None).map(|e| e.1)) }
     /// Someone's picture just for this server (mine included), if they set one.
     pub fn server_pic_key(&self, server: ServerId, id: PublicId) -> Option<u64> {
         if id == self.inner.identity.public() { return self.inner.st().ext6.server_pics.get(&server).map(|p| crate::state::image_key(&p.1)); }

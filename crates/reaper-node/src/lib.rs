@@ -32,6 +32,8 @@ pub mod ondemand;
 pub mod world;
 pub mod social;
 pub mod older;
+pub mod history;
+pub mod discord;
 
 pub use cloud_prefs::{CloudAction, CloudSync};
 pub use calls::{CallEvent, CallInfo, CallStage, MediaPacket};

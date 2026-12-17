@@ -143,6 +143,8 @@ pub struct NodeConfig {
     pub on_notify: Option<Arc<dyn Fn(&str, &str, bool) + Send + Sync>>,
     /// Reads friends' shared backup files (over Tor in the app).
     pub backup_reader: Option<Arc<dyn BackupReader>>,
+    /// Web requests (over Tor in the app): the files of imported Discord channels.
+    pub web: Option<Arc<dyn crate::backup::Http>>,
     /// Background loop period (default 5 s). Tests shorten it.
     pub tick: Option<Duration>,
     /// How long a text may sit unacknowledged before it goes into the cloud backup (default 20 s),
@@ -278,6 +280,7 @@ pub(crate) struct Inner {
     backup_busy: AsyncMutex<()>,
     pub(crate) files: crate::files::Files,
     pub(crate) servers_rt: crate::servers::ServerRuntime,
+    pub(crate) history: crate::history::HistoryRt,
     pub(crate) calls: crate::calls::Calls,
     pub(crate) voice: crate::voice::Voice,
     pub(crate) world: crate::world::World,
@@ -380,7 +383,7 @@ impl Node {
             locks: Default::default(), retry: Default::default(), catchup: Default::default(), typing_sent: Default::default(), events: etx, cfg,
             next_conn: AtomicU64::new(1), shutdown: watch::channel(false).0,
             store: RwLock::new(None), raw_store: RwLock::new(None), last_poll: Default::default(), friend_active: Default::default(), srv_list_at: Mutex::new(0), inbox_at: Mutex::new(0), queue_busy: Default::default(), queued_busy: Default::default(), gif_at: Mutex::new(0), sib_alive: Default::default(), sib_alive_sent: Mutex::new(0), was_writer: Default::default(), started_at: now(), repos_busy: Default::default(), gif_busy: Default::default(), gifs_pulled: Default::default(), sib_at: Mutex::new(0), sib_busy: Default::default(), ca_busy: Default::default(), old_copy_removed: Default::default(), comments_checked: Default::default(), restoring: Default::default(), to_scan: Mutex::new(None), backup_busy: AsyncMutex::new(()),
-            files: Default::default(), servers_rt: Default::default(), calls: Default::default(), voice: Default::default(), world: Default::default(), social: Default::default(), threads: Default::default(), repos: Default::default(), limits: Default::default(), pics: Default::default(), transfer: Mutex::new(None),
+            files: Default::default(), servers_rt: Default::default(), history: Default::default(), calls: Default::default(), voice: Default::default(), world: Default::default(), social: Default::default(), threads: Default::default(), repos: Default::default(), limits: Default::default(), pics: Default::default(), transfer: Mutex::new(None),
             open_conv: Default::default(), conv_seen: Default::default(), media_open: Default::default(),
             rt: tokio::runtime::Handle::current(),
         });
@@ -801,6 +804,7 @@ impl Node {
     }
     /// Picture bytes: `id` = a friend or me; `banner` picks the banner instead of the avatar.
     pub fn picture(&self, id: PublicId, banner: bool) -> Option<Vec<u8>> {
+        if let Some(b) = self.history_pic(&id).filter(|_| !banner) { return Some(b); }
         let st = self.inner.st();
         let p = if id == self.inner.identity.public() { &st.profile } else {
             match st.contacts.get(&id) {
@@ -2037,7 +2041,7 @@ impl Inner {
                 last_req = t;
                 let i = self.clone(); tokio::spawn(async move { i.retry_unanswered_requests().await; i.retry_queued_requests_pub().await; });
             }
-            if t.saturating_sub(last_sweep) >= 60 { last_sweep = t; self.sweep_files(); self.sweep_messages(); self.clone().sweep_ephemeral(); self.sweep_deleted(); let i = self.clone(); tokio::spawn(async move { i.backup_everyone().await; }); }
+            if t.saturating_sub(last_sweep) >= 60 { last_sweep = t; self.sweep_files(); self.sweep_messages(); self.clone().sweep_ephemeral(); self.sweep_deleted(); self.hist_sweep(); let i = self.clone(); tokio::spawn(async move { i.backup_everyone().await; }); }
             // Profiles from the cloud: once at start, then every 15 minutes - not every minute. Friends
             // I'm connected to send profile changes over Tor themselves, so only the others are read;
             // my own file only matters when I have other devices that may have changed it.

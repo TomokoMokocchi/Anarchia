@@ -133,7 +133,7 @@ impl Node {
     /// Where a server attachment is on this device (mine, or downloaded).
     pub fn server_att_path(&self, att: &[u8; 16]) -> Option<PathBuf> {
         let st = self.inner.st();
-        st.ext6.got_atts.get(att).cloned().or_else(|| st.ext6.local_atts.get(att).map(|x| x.1.clone())).filter(|p| p.exists())
+        st.ext6.got_atts.get(att).cloned().or_else(|| st.ext6.local_atts.get(att).map(|x| x.1.clone())).filter(|p| p.exists()).or_else(|| { drop(st); self.inner.hist_file_path(att) })
     }
     /// Download a server attachment (progress: `file_progress`, done: `server_att_path`).
     pub fn download_server_att(&self, id: ServerId, author: PublicId, a: ServerAtt) {
@@ -422,6 +422,7 @@ impl Inner {
         if let Some(p) = { let st = self.st(); st.ext6.got_atts.get(&a.id).cloned().or_else(|| st.ext6.local_atts.get(&a.id).map(|x| x.1.clone())) } {
             if p.exists() { self.st().ext6.got_atts.insert(a.id, p); self.save(); self.files.progress.lock().unwrap().remove(&a.id); return Ok(()); }
         }
+        if let Some((sid, f)) = self.hist_is_file(&a.id) { return self.hist_fetch_file(sid, f).await; }
         // Still uploading to the poster's cloud: that's where it comes from (the post updates when it's
         // there). Dialing the poster's device instead is what failed and stuck.
         if a.cloud_pending() { return Err(NodeError::other("still uploading to the poster's cloud")); }
@@ -482,35 +483,40 @@ impl Inner {
             // take tens of seconds, so trying them one-by-one (up to DIAL_TIMEOUT each) was the
             // "download stuck at 0%" on an otherwise-connected peer.
             let onions: Vec<String> = member.onion.split_whitespace().map(String::from).collect();
-            let Some((_conn, mut rd, first)) = self.race_file_source(id, onions, author, proof, req).await else {
+            let Some((_conn, mut rd, first)) = self.race_file_source(id, onions.into_iter().map(|o| (o, author)).collect(), proof, req).await else {
                 return Err(NodeError::other("the poster is offline, or none of their devices has the file"));
             };
-            let mut first = Some(first);
             let part = PathBuf::from(format!("{}.part", target.display()));
-            let mut out = std::fs::File::create(&part)?;
-            let mut have = 0u64;
-            while have < a.size {
-                let frame = match first.take() { Some(f) => f, None => match timeout(IO_TIMEOUT * 2, read_wire(&mut rd)).await { Ok(Ok(Some(Wire::ServerFrame(d)))) => d, _ => { let _ = std::fs::remove_file(&part); return Err(NodeError::other("download interrupted")); } } };
-                let pkt = { let st = self.st(); st.servers.iter().find(|s| s.file.id() == id).and_then(|s| s.file.open(&frame).ok()) };
-                match pkt {
-                    Some(Packet::FileData { att, offset, data, .. }) if att == a.id && offset == have => {
-                        let plain = a.open_chunk(offset, &data).ok_or(NodeError::other("the file is damaged"))?;
-                        let rate = self.st().ext6.down_kbps;
-                        self.limits.down.take(plain.len(), rate).await;
-                        out.write_all(&plain)?;
-                        have += plain.len() as u64;
-                        self.files.progress.lock().unwrap().insert(a.id, (have, a.size));
-                        self.emit(Event::Server(id));
-                    }
-                    Some(Packet::FileGone { .. }) => { let _ = std::fs::remove_file(&part); return Err(NodeError::other("the poster doesn't have the file any more")); }
-                    _ => { let _ = std::fs::remove_file(&part); return Err(NodeError::other("download interrupted")); }
-                }
-            }
-            drop(out);
+            self.recv_server_file(id, a, &mut rd, first, &part).await?;
             std::fs::rename(&part, &target)?;
         }
         self.st().ext6.got_atts.insert(a.id, target);
         self.save();
+        Ok(())
+    }
+
+    /// The rest of a file after its first frame, into `part`.
+    pub(crate) async fn recv_server_file(self: &Arc<Self>, id: ServerId, a: &ServerAtt, rd: &mut ReadHalf<BoxIo>, first: Vec<u8>, part: &Path) -> Result<(), NodeError> {
+        let mut first = Some(first);
+        let mut out = std::fs::File::create(part)?;
+        let mut have = 0u64;
+        while have < a.size {
+            let frame = match first.take() { Some(f) => f, None => match timeout(IO_TIMEOUT * 2, read_wire(rd)).await { Ok(Ok(Some(Wire::ServerFrame(d)))) => d, _ => { let _ = std::fs::remove_file(part); return Err(NodeError::other("download interrupted")); } } };
+            let pkt = { let st = self.st(); st.servers.iter().find(|s| s.file.id() == id).and_then(|s| s.file.open(&frame).ok()) };
+            match pkt {
+                Some(Packet::FileData { att, offset, data, .. }) if att == a.id && offset == have => {
+                    let plain = a.open_chunk(offset, &data).ok_or(NodeError::other("the file is damaged"))?;
+                    let rate = self.st().ext6.down_kbps;
+                    self.limits.down.take(plain.len(), rate).await;
+                    out.write_all(&plain)?;
+                    have += plain.len() as u64;
+                    self.files.progress.lock().unwrap().insert(a.id, (have, a.size));
+                    self.emit(Event::Server(id));
+                }
+                Some(Packet::FileGone { .. }) => { let _ = std::fs::remove_file(part); return Err(NodeError::other("the poster doesn't have the file any more")); }
+                _ => { let _ = std::fs::remove_file(part); return Err(NodeError::other("download interrupted")); }
+            }
+        }
         Ok(())
     }
 
@@ -519,9 +525,9 @@ impl Inner {
     /// fresh Tor circuit can take tens of seconds to build, so dialling the addresses one-by-one (up
     /// to `DIAL_TIMEOUT` each) made a download sit at 0% for ages even when a working address was in
     /// the list. Racing them means the first live device wins immediately.
-    async fn race_file_source(self: &Arc<Self>, id: ServerId, onions: Vec<String>, author: PublicId, proof: [u8; 32], req: Vec<u8>) -> Option<(Arc<Conn>, ReadHalf<BoxIo>, Vec<u8>)> {
+    pub(crate) async fn race_file_source(self: &Arc<Self>, id: ServerId, onions: Vec<(String, PublicId)>, proof: [u8; 32], req: Vec<u8>) -> Option<(Arc<Conn>, ReadHalf<BoxIo>, Vec<u8>)> {
         let mut set = tokio::task::JoinSet::new();
-        for onion in onions {
+        for (onion, author) in onions {
             let me2 = self.clone();
             let req = req.clone();
             set.spawn(async move {
@@ -545,6 +551,7 @@ impl Inner {
     pub(crate) async fn serve_server_file(self: &Arc<Self>, id: ServerId, from: PublicId, conn: &Arc<Conn>, att: [u8; 16], start: u64) {
         let seal = |p: &Packet| { let st = self.st(); st.servers.iter().find(|s| s.file.id() == id).map(|s| s.file.seal(p)) };
         let found = { let st = self.st(); if st.servers.iter().any(|s| s.file.id() == id && s.file.is_banned(&from)) { return; } st.ext6.local_atts.get(&att).cloned() };
+        let found = found.filter(|x| x.0 == id).or_else(|| self.hist_serve(&id, &att).map(|(p, a)| (id, p, a)));
         let gone = || async { if let Some(f) = seal(&Packet::FileGone { att }) { let _ = self.send_wire(conn, &Wire::ServerFrame(f)).await; } };
         let Some((sid, path, a)) = found.filter(|x| x.0 == id) else { gone().await; return };
         let _ = sid;

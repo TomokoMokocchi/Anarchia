@@ -5,6 +5,7 @@ pub mod call;
 pub mod error;
 pub mod friend;
 pub mod games;
+pub mod history;
 pub mod identity;
 pub mod linkpreview;
 pub mod media;

@@ -128,6 +128,10 @@ enum SibMsg {
     /// One part of a queued item too big for one frame (e.g. my profile with both a picture and a
     /// banner): parts share the item's `seq`, and the item is used once all have arrived.
     Part { index: u32, total: u32, data: Vec<u8> },
+    /// A server's imported history (signed by its owner); its pages are asked for when needed.
+    History(Box<reaper_core::history::HistoryHead>),
+    HistoryAsk { id: ServerId, want: Vec<reaper_core::history::BlobId> },
+    HistoryBlobs { id: ServerId, blobs: Vec<Vec<u8>> },
 }
 const GIF_PART: usize = 512 * 1024;
 /// Queued items bigger than this go in `SibMsg::Part`s (a frame holds at most 1 MB).
@@ -706,6 +710,12 @@ impl Inner {
             i.sib_busy.store(false, Ordering::SeqCst);
         });
     }
+    /// Ask my other devices for imported pages. False if I have no other devices.
+    pub(crate) fn hist_ask_siblings(self: &Arc<Self>, id: ServerId, want: &[reaper_core::history::BlobId]) -> bool {
+        if self.my_devices().devs.len() < 2 { return false; }
+        self.sib_now(SibMsg::HistoryAsk { id, want: want.iter().take(64).copied().collect() });
+        true
+    }
     pub(crate) fn ring_siblings(self: &Arc<Self>, peer: PublicId, call_id: [u8; 16], caller_dev: Option<String>) { self.sib_now(SibMsg::Ring { peer, call_id, caller_dev }); }
     pub(crate) fn ring_stop_siblings(self: &Arc<Self>, call_id: [u8; 16]) { self.sib_now(SibMsg::RingStop(call_id)); }
     fn sib_enqueue_with(&self, to: u32, m: &SibMsg, old_key: bool) {
@@ -872,6 +882,10 @@ impl Inner {
                 for id in gone { have.servers.remove(&id); srv_out.push(SibMsg::LeftServer(id)); }
                 let live: HashSet<[u8; 16]> = st.servers.iter().flat_map(|s| s.file.messages.iter().map(|m| m.id)).collect();
                 have.srv_msgs.retain(|id| live.contains(id));
+                let heads_key = format!("sib_history:{dev}");
+                let mut told: HashMap<ServerId, u64> = st.ext7.get(&heads_key).unwrap_or_default();
+                for h in Inner::hist_heads(&st) { if told.insert(h.server, h.version) != Some(h.version) { srv_out.push(SibMsg::History(Box::new(h))); } }
+                st.ext7.set(&heads_key, &told);
                 out.extend(srv_out);
                 // Not the cloud writer: my undelivered texts go to device 0 for the cloud outbox.
                 if !i_write && dev == writer {
@@ -1235,6 +1249,19 @@ impl Inner {
                 if self.st().contacts.get(&peer).map_or(false, |c| c.accepted() && !c.blocked) { self.ring_here(peer, call_id, caller_dev); }
             }
             SibMsg::RingStop(call_id) => self.ring_stopped(call_id),
+            SibMsg::History(h) => {
+                let key = format!("sib_history:{from}");
+                let mut told: HashMap<ServerId, u64> = self.st().ext7.get(&key).unwrap_or_default();
+                told.insert(h.server, h.version); // (they have it: not sent back)
+                self.st().ext7.set(&key, &told);
+                let id = h.server;
+                self.on_history_head(id, *h);
+            }
+            SibMsg::HistoryAsk { id, want } => {
+                let blobs = self.hist_read(id, &want, 500 * 1024);
+                if !blobs.is_empty() { self.sib_enqueue(from, &SibMsg::HistoryBlobs { id, blobs }); self.sib_kick(); }
+            }
+            SibMsg::HistoryBlobs { id, blobs } => self.on_history_data(id, blobs),
             SibMsg::GifGone(id) => {
                 self.gif_remove_local(&id);
                 let mut st = self.st();

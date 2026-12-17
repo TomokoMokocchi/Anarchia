@@ -163,6 +163,13 @@ pub enum Packet {
     OlderReq { channel: ChannelId, before: (u64, [u8; 16]) },
     /// Answer: up to 100 of them, the ones closest to it, and whether I have still older ones.
     Older { channel: ChannelId, msgs: Vec<ServerMsg>, more: bool },
+    // ---- appended (imported history, see `history`) ----
+    /// The owner brought in old messages from elsewhere: what there is (signed by the owner).
+    HistoryHead(crate::history::HistoryHead),
+    /// Send me these blobs of it.
+    HistoryReq(Vec<crate::history::BlobId>),
+    /// The ones I have (each is checked against its name).
+    HistoryData(Vec<Vec<u8>>),
 }
 
 /// A branch of a repository channel moved: signed by the member who pushed it there.

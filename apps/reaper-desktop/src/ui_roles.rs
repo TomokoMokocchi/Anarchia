@@ -42,6 +42,7 @@ impl App {
             if can_add { ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if (can || s.anarchy.is_some()) && ui.small_button("📁+").on_hover_text(tr("Create category")).clicked() { self.cat_name.clear(); self.modal = Modal::NewCategory(sid); }
                 if ui.small_button("+").on_hover_text(tr("Create channel")).clicked() { self.new_channel.clear(); self.modal = Modal::NewChannel(sid, None); }
+                if s.owner == node.my_id() && s.anarchy.is_none() && !s.is_community && !s.is_group && ui.small_button("📥").on_hover_text(tr("Import channels from Discord…")).clicked() { self.open_discord(Some(sid), None); }
             }); }
         });
         for ch in &loose { self.channel_row(ui, node, s, ch, cur, &mentions); }
@@ -98,8 +99,16 @@ impl App {
             if here { ui.painter().rect_filled(rect, 4.0, ACTIVE); } else if resp.hovered() { ui.painter().rect_filled(rect, 4.0, HOVER); }
             let name = ch.name.trim_start_matches(reaper_core::server::VOICE_PREFIX);
             ui.painter().text(rect.left_center() + Vec2::new(8.0, 0.0), egui::Align2::LEFT_CENTER, format!("🔊  {name}"), font, if here { BRIGHT } else { MUTED });
-            let resp = resp.on_hover_text(if here { tr("You're in this channel") } else { tr("Join voice") });
-            if resp.clicked() {
+            // 💬 = its text chat, without joining the voice.
+            let chat = egui::Rect::from_center_size(rect.right_center() - Vec2::new(18.0, 0.0), Vec2::splat(26.0));
+            let over = ui.input(|i| i.pointer.interact_pos()).map_or(false, |p| chat.contains(p)) && resp.hovered();
+            let pinged = if mentions.is_empty() { 0 } else { node.server_messages(sid, ch.id).iter().filter(|m| mentions.contains(&m.id)).count() };
+            if pinged > 0 { widgets::badge_at(ui.painter(), chat.center(), pinged, SIDEBAR); }
+            else { ui.painter().text(chat.center(), egui::Align2::CENTER_CENTER, "💬", egui::FontId::proportional(13.0), if over || (unread > 0 && !s.muted) { BRIGHT } else { DIM }); }
+            if unread > 0 && !s.muted && !here { ui.painter().rect_filled(egui::Rect::from_center_size(rect.left_center() - Vec2::new(10.0, 0.0), Vec2::new(4.0, 8.0)), 2.0, BRIGHT); }
+            let resp = resp.on_hover_text(if over { tr("Open its chat") } else if here { tr("You're in this channel") } else { tr("Join voice") });
+            if resp.clicked() && over { self.view = View::Server(sid, ch.id); self.dirty = true; }
+            else if resp.clicked() {
                 self.view = View::Server(sid, ch.id);
                 if !here && node.may_post(sid, ch.id) { if let Err(e) = node.join_voice(sid, ch.id) { self.toast(e.to_string()); } }
                 self.dirty = true;
@@ -126,9 +135,9 @@ impl App {
         if sel { ui.painter().rect_filled(rect, 4.0, ACTIVE); } else if resp.hovered() { ui.painter().rect_filled(rect, 4.0, HOVER); }
         let bright = sel || (unread > 0 && !s.muted) || ch_mentions > 0;
         if bright && !sel { ui.painter().rect_filled(egui::Rect::from_center_size(rect.left_center() - Vec2::new(10.0, 0.0), Vec2::new(4.0, 8.0)), 2.0, BRIGHT); }
-        // 📢 = only some people post here (announcements); 🧵 = threads; # = everyone talks.
+        // 📢 = only some people post here (announcements); 💬 = threads; # = everyone talks.
         let limited = !node.may_post(sid, ch.id) || s.layout.post_roles.iter().any(|(c, r)| *c == ch.id && !r.is_empty());
-        let label = match ch.name.strip_prefix(reaper_core::server::THREAD_PREFIX) { Some(n) => format!("🧵 {n}"), None if s.is_community || limited => format!("📢 {}", ch.name), None => format!("#  {}", ch.name) };
+        let label = match ch.name.strip_prefix(reaper_core::server::THREAD_PREFIX) { Some(n) => format!("💬 {n}"), None if s.is_community || limited => format!("📢 {}", ch.name), None => format!("#  {}", ch.name) };
         ui.painter().text(rect.left_center() + Vec2::new(8.0, 0.0), egui::Align2::LEFT_CENTER, label, font, if bright { BRIGHT } else { MUTED });
         if ch_mentions > 0 { widgets::badge_at(ui.painter(), rect.right_center() - Vec2::new(16.0, 0.0), ch_mentions, SIDEBAR); }
         if resp.clicked() { self.view = View::Server(sid, ch.id); self.dirty = true; }
@@ -162,6 +171,7 @@ impl App {
                     self.cat_name.clear(); ui.close_menu();
                 }
             });
+            if s.owner == node.my_id() && s.anarchy.is_none() && !s.is_community && !s.is_group && !reaper_core::server::is_thread_channel(&ch.name) && !reaper_core::server::is_repo_channel(&ch.name) && ui.button(format!("📥 {}", tr("Import from Discord…"))).clicked() { self.open_discord(Some(sid), Some(cid)); ui.close_menu(); }
             if can {
             ui.menu_button(tr("Move to category"), |ui| {
                 if ui.button(tr("(no category)")).clicked() { let _ = node.edit_layout(sid, |l| for c in l.categories.iter_mut() { c.channels.retain(|x| *x != cid); }); ui.close_menu(); }
@@ -412,6 +422,11 @@ impl App {
     fn server_att_card(&mut self, ui: &mut egui::Ui, node: &Node, sid: ServerId, author: PublicId, a: &ServerAtt) {
         let ctx = ui.ctx().clone();
         let path = node.server_att_path(&a.id);
+        // From Discord, never saved by anyone, and its link has ended: there's nothing to ask for.
+        if path.is_none() && node.history_file(&a.id).map_or(false, |f| f.hash.is_none() && !f.link_alive(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()))) {
+            ui.add(egui::Label::new(egui::RichText::new(format!("📄 {} · {}", a.name, tr("not saved before its Discord link ended"))).small().color(DIM)));
+            return;
+        }
         let image = a.mime.starts_with("image/");
         // Small images come down by themselves (from the cloud, or the poster while online).
         // (Not the host's images in a community's normal channels: those come with the cloud bulletin.)
@@ -465,7 +480,7 @@ impl App {
                 ui.vertical(|ui| {
                     ui.label(egui::RichText::new(&a.name).strong().color(BRIGHT));
                     if let Some(err) = node.server_att_error(&a.id).filter(|_| path.is_none() && !uploading) { ui.label(egui::RichText::new(format!("{}: {err}", tr("Download failed"))).small().color(DND)); }
-                    ui.label(egui::RichText::new(format!("{} · {}", fmt_size(a.size), if from_bulletin { tr("arrives with the server's cloud update") } else if uploading { tr("uploading to the poster's cloud…") } else if in_cloud { tr("in the poster's cloud") } else { tr("on the poster's device") })).small().color(DIM));
+                    ui.label(egui::RichText::new(format!("{} · {}", fmt_size(a.size), if from_bulletin { tr("arrives with the server's cloud update") } else if uploading { tr("uploading to the poster's cloud…") } else if in_cloud { tr("in the poster's cloud") } else if reaper_core::history::discord_person(&author).is_some() { tr("from Discord") } else { tr("on the poster's device") })).small().color(DIM));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(p) = &path {

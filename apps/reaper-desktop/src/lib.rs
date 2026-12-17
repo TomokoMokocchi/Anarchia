@@ -26,6 +26,7 @@ mod ui_roles;
 mod qr;
 mod ui_server;
 mod ui_ports;
+mod ui_discord;
 mod ui_media;
 mod media_prep;
 mod ui_settings;
@@ -41,6 +42,8 @@ mod tray;
 mod live_ui_test;
 #[cfg(all(test, windows))]
 mod live_media_test;
+#[cfg(all(test, windows))]
+mod live_discord_test;
 
 use eframe::egui::{self, Color32, Vec2};
 use i18n::{tr, trf};
@@ -128,7 +131,8 @@ pub fn install_store(node: &Node, link: &CloudLink, keys: &AppKeys, http: Arc<dy
 
 /// One-off popups.
 #[derive(Clone, PartialEq)]
-pub enum Modal { None, AddServer, ExportServer(ServerId), ServerSettings(ServerId), NewChannel(ServerId, Option<[u8; 8]>), NewCategory(ServerId), PostFile, ServerProfile(ServerId), Inbox, SharePicker, Transfer, LeaveServer(ServerId), Image(PathBuf), NewGroup, AddToGroup(ServerId) }
+pub enum Modal { None, AddServer, ExportServer(ServerId), ServerSettings(ServerId), NewChannel(ServerId, Option<[u8; 8]>), NewCategory(ServerId), PostFile, ServerProfile(ServerId), Inbox, SharePicker, Transfer, LeaveServer(ServerId), Image(PathBuf), NewGroup, AddToGroup(ServerId), /// Exported Discord channels (into this server and channel).
+    ImportDiscord }
 
 /// An identity on its way to being open (see `unlock`).
 struct Opening {
@@ -165,7 +169,7 @@ pub struct App {
     pub browser_url: String, pub browser_cookies: bool, pub browser_js: bool,
     pub browser_proxy: Arc<Mutex<Option<u16>>>,
     /// Tor itself once it's ready (for sharing ports), those ports, and the .onion link that was clicked.
-    pub tor_client: Arc<Mutex<Option<Arc<reaper_tor::Client>>>>, pub ports: ui_ports::Ports, pub media: ui_media::MediaUi, pub onion_ask: Option<String>,
+    pub tor_client: Arc<Mutex<Option<Arc<reaper_tor::Client>>>>, pub ports: ui_ports::Ports, pub media: ui_media::MediaUi, pub discord: ui_discord::DiscordUi, pub onion_ask: Option<String>,
     /// Saved bookmarks / history / downloads + the search-engine choice and history toggles.
     pub browser_store: browser::BrowserStore,
     /// Which slide-over list is open (bookmarks / history / downloads), and the drag-reorder source tab.
@@ -614,7 +618,7 @@ impl App {
             audio_sinks: vec![], audio_loaded: false,
             browser_tabs: Vec::new(), browser_active: 0, browser_open_tab: None, browser_close_tab: None,
             browser_rect: None, browser_url: String::new(), browser_cookies: true, browser_js: true,
-            browser_proxy: Arc::new(Mutex::new(None)), tor_client: Default::default(), ports: Default::default(), media: Default::default(), onion_ask: None,
+            browser_proxy: Arc::new(Mutex::new(None)), tor_client: Default::default(), ports: Default::default(), media: Default::default(), discord: Default::default(), onion_ask: None,
             browser_store, browser_panel: BrowserPanel::None, browser_drag: None, browser_last_visit: None,
             show_tor_log: false, log_all: false, incoming: Incoming::default(), be: None,
             view: View::Friends, tab: Tab::Online, search: String::new(), input: String::new(),
@@ -649,7 +653,7 @@ impl App {
         } else { None };
         let _ = ctx;
         // (Through REPAINT: on phones the screen can close and open again around the same engine.)
-        NodeConfig { fetcher: Some(fetcher), on_event: Some(Arc::new(|| { if let Some(c) = REPAINT.lock().unwrap().as_ref() { c.request_repaint(); } })), on_notify, backup_reader: Some(CloudReader::new(http)), ..Default::default() }
+        NodeConfig { fetcher: Some(fetcher), on_event: Some(Arc::new(|| { if let Some(c) = REPAINT.lock().unwrap().as_ref() { c.request_repaint(); } })), on_notify, web: Some(http.clone()), backup_reader: Some(CloudReader::new(http)), ..Default::default() }
     }
 
     /// Unlock (or create) the encrypted data file right away (so a wrong passphrase fails instantly), then bootstrap Tor in the background.
@@ -1104,12 +1108,13 @@ impl App {
     /// Files dragged onto the window: send them in the open DM, or post them in the open server
     /// channel / thread (one file: the caption box; several: posted straight away).
     fn drop_files(&mut self, ctx: &egui::Context, node: &Node) {
+        let importing = self.modal == Modal::ImportDiscord;
         let target = match self.view {
             View::Dm(id) => Some(Ok(id)),
             View::Server(s, c) => {
                 let sv = self.servers.iter().find(|x| x.id == s);
-                let forum_or_voice = sv.and_then(|x| x.channels.iter().find(|ch| ch.0.id == c)).map_or(false, |ch| reaper_core::server::is_thread_channel(&ch.0.name) || reaper_core::server::is_voice_channel(&ch.0.name));
-                if forum_or_voice || !node.may_post(s, c) { None } else { Some(Err((s, c))) }
+                let forum = sv.and_then(|x| x.channels.iter().find(|ch| ch.0.id == c)).map_or(false, |ch| reaper_core::server::is_thread_channel(&ch.0.name));
+                if forum || node.history_thread(s, c).is_some() || !node.may_post(s, c) { None } else { Some(Err((s, c))) }
             }
             _ => None,
         };
@@ -1118,11 +1123,12 @@ impl App {
             let rect = ctx.screen_rect();
             let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop-overlay")));
             p.rect_filled(rect, 0.0, Color32::from_black_alpha(170));
-            let text = if target.is_some() { tr("Drop to upload") } else { tr("Open a chat, channel or thread to upload here") };
+            let text = if importing { tr("Drop the exported files here") } else if target.is_some() { tr("Drop to upload") } else { tr("Open a chat, channel or thread to upload here") };
             p.text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(26.0), Color32::WHITE);
         }
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).filter(|p| p.is_file()).collect());
         if dropped.is_empty() { return; }
+        if self.modal == Modal::ImportDiscord { self.discord_add(dropped); return; }
         match target {
             None => self.toast(tr("Open a chat, channel or thread to upload files there.").to_string()),
             Some(Ok(id)) => { for p in dropped { self.send_file(node, id, p); } }
@@ -1150,7 +1156,8 @@ impl App {
         });
         let scope = if self.search_all { None } else { here };
         let key = format!("{}|{:?}", self.search_q, scope);
-        if key != self.search_ran { self.search_ran = key; self.search_hits = node.search(&self.search_q, scope, 300); }
+        if key != self.search_ran { self.search_ran = key; self.search_hits = node.search(&self.search_q, scope, 300); self.discord_search(node, scope); }
+        self.discord_search_ui(ui, node, scope);
         ui.separator();
         if self.search_q.trim().is_empty() { ui.label(egui::RichText::new(tr("Type to search your messages. Everything stays on this computer.")).small().color(DIM)); return; }
         ui.label(egui::RichText::new(trf("{n} results", &[("n", &self.search_hits.len().to_string())])).small().color(MUTED));
@@ -1159,7 +1166,7 @@ impl App {
             for h in hits {
                 let place = match h.place {
                     reaper_node::Place::Dm(id) => format!("@ {}", self.contacts.iter().find(|c| c.id == id).map(|c| c.name.clone()).unwrap_or_default()),
-                    reaper_node::Place::Channel(s, c) => { let sv = self.servers.iter().find(|x| x.id == s); format!("{} · #{}", sv.map(|x| x.name.clone()).unwrap_or_default(), sv.and_then(|x| x.channels.iter().find(|ch| ch.0.id == c)).map(|ch| ch.0.name.clone()).unwrap_or_default()) }
+                    reaper_node::Place::Channel(s, c) => { let sv = self.servers.iter().find(|x| x.id == s); format!("{} · #{}", sv.map(|x| x.name.clone()).unwrap_or_default(), sv.and_then(|x| x.channels.iter().find(|ch| ch.0.id == c)).map(|ch| ch.0.name.clone()).or_else(|| node.history_thread(s, c).map(|t| t.name)).unwrap_or_default()) }
                 };
                 let resp = widgets::row_behind(ui, egui::Id::new(("hit", h.id)), |ui| {
                     egui::Frame::none().fill(RAIL).rounding(6.0).inner_margin(8.0).show(ui, |ui| {
@@ -1175,7 +1182,7 @@ impl App {
                 });
                 if resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                 if resp.clicked() {
-                    match h.place { reaper_node::Place::Dm(id) => self.open_dm(id), reaper_node::Place::Channel(s, c) => { self.view = View::Server(s, c); self.dirty = true; } }
+                    match h.place { reaper_node::Place::Dm(id) => self.open_dm(id), reaper_node::Place::Channel(s, c) => { self.view = View::Server(s, c); self.dirty = true; if reaper_core::history::discord_msg(&h.id).is_some() { node.history_jump(s, c, h.id); } else if node.history_detached(s, c) { node.history_latest(s, c); } } }
                     self.jump_to = Some(h.id);
                     self.highlight = Some((h.id, Instant::now()));
                 }
