@@ -7357,6 +7357,7 @@ dependencies = [
  "chrono",
  "cpal",
  "eframe",
+ "flate2",
  "fxtranslate",
  "gtk",
  "image 0.25.10",

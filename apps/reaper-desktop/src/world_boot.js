@@ -20,6 +20,7 @@
     var lose = gl && gl.getExtension("WEBGL_lose_context"); if (lose) lose.loseContext();
   } catch (e) {}
   if (soft) { var ratio = window.devicePixelRatio || 1; Object.defineProperty(window, "devicePixelRatio", { configurable: true, get: function () { return ratio / 2; }, set: function () {} }); }
+  if (soft && !localStorage.getItem(ns + ".g")) localStorage.setItem(ns + ".g", C.light);
 
   // Keep playing while the window is minimized or covered: a paused game stops answering the server,
   // which throws the player out after 30 seconds. Frames that the browser holds back come from a

@@ -466,7 +466,7 @@ impl World {
     /// What goes into the page before the game starts: who I am and where to connect.
     fn boot(&self, token: &str, name: &str, port: u16) -> String {
         let skin = self.skin().map(|i| base64::engine::general_purpose::STANDARD.encode(i.as_raw()));
-        let cfg = serde_json::json!({ "name": name, "join": token, "relay": format!("ws://127.0.0.1:{port}"), "skin": skin, "slim": self.cfg().slim, "soft": software_gl() }).to_string().replace('<', "\\u003c");
+        let cfg = serde_json::json!({ "name": name, "join": token, "relay": format!("ws://127.0.0.1:{port}"), "skin": skin, "slim": self.cfg().slim, "soft": software_gl(), "light": light_settings() }).to_string().replace('<', "\\u003c");
         format!("<script>{}</script><script>{}</script>", include_str!("../../../tools/eaglercraft/anarchia-eagler-identity.js"), include_str!("world_boot.js").replacen("__CFG__", &cfg, 1))
     }
 }
@@ -665,6 +665,82 @@ pub fn server_main(java: &std::ffi::OsStr, dir: &std::ffi::OsStr) -> i32 {
 fn software_gl() -> bool {
     cfg!(target_os = "linux") && (std::env::var_os("LIBGL_ALWAYS_SOFTWARE").map_or(false, |v| !v.is_empty() && v != "0")
         || !std::fs::read_dir("/dev/dri").map_or(false, |d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("renderD"))))
+}
+
+/// The game's settings on a computer without a graphics card, the first time it runs there (as the
+/// game stores them: gzip, base64). What isn't named keeps the game's default.
+fn light_settings() -> String {
+    const LIGHT: &str = "version:4903\nrenderDistance:2\nsimulationDistance:2\nentityDistanceScaling:0.5\nmipmapLevels:0\ngraphicsPreset:\"fast\"\nrenderClouds:\"false\"\nweatherRadius:3\nparticles:2\nao:false\nbiomeBlendRadius:0\nentityShadows:false\nvignette:false\nbobView:false\nmenuBackgroundBlurriness:0\npanoramaScrollSpeed:0.0\nchunkSectionFadeInTime:0.0\n";
+    let mut z = flate2::write::GzEncoder::new(vec![], Default::default());
+    let _ = std::io::Write::write_all(&mut z, LIGHT.as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(z.finish().unwrap_or_default())
+}
+
+/// WebKit's library saves and loads the processor's vector registers with AVX instructions in two
+/// places without asking whether the processor has them. Rewrites those into the older instructions
+/// that do the same in as many bytes. Only whole blocks (4 or more in a row) are touched: anything
+/// shorter is ordinary data or code that does ask. Returns how many were rewritten.
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64")))]
+fn rewrite_avx(lib: &mut [u8]) -> usize {
+    // vmovaps/vmovups between memory at rsp/rbp + something and an xmm register: its length.
+    fn one(b: &[u8]) -> Option<usize> {
+        if b.len() < 5 || b[0] != 0xc5 || !matches!(b[1], 0xf8 | 0x78) || !matches!(b[2], 0x10 | 0x11 | 0x28 | 0x29) { return None; }
+        let (how, what) = (b[3] >> 6, b[3] & 7);
+        let len = match (how, what) {
+            (0..=2, 4) if b[4] == 0x24 => [5, 6, 9][how as usize],
+            (1, 5) => 5,
+            (2, 5) => 8,
+            _ => return None,
+        };
+        (b.len() >= len).then_some(len)
+    }
+    let (mut at, mut total) = (0, 0);
+    while at + 5 <= lib.len() {
+        if lib[at] != 0xc5 { at += 1; continue; }
+        let (mut end, mut starts) = (at, vec![]);
+        while let Some(n) = one(&lib[end..]) { starts.push(end); end += n; }
+        if starts.len() < 4 { at += 1; continue; }
+        for s in &starts {
+            lib[*s] = if lib[*s + 1] == 0xf8 { 0x40 } else { 0x44 };
+            lib[*s + 1] = 0x0f;
+        }
+        total += starts.len();
+        at = end;
+    }
+    total
+}
+
+/// Starts this program again with a copy of WebKit's script library that runs without AVX. Only
+/// returns if that can't be done.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn restart_without_avx() {
+    const NAME: &str = "libjavascriptcoregtk-4.1.so.0";
+    const DONE: &str = "ANARCHIA_NO_AVX";
+    if std::env::var_os(DONE).is_some() { std::env::set_var("JSC_useBBQJIT", "1"); return; }
+    let Some(data) = std::env::var_os("ANARCHIA_GAME_DIR").map(PathBuf::from) else { return };
+    let go = || -> Option<std::io::Error> {
+        use std::os::unix::{fs::MetadataExt, process::CommandExt};
+        let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+        let lib = maps.lines().filter_map(|l| l.find('/').map(|i| &l[i..])).find(|p| p.contains("/libjavascriptcoregtk-4.1.so"))?;
+        let m = std::fs::metadata(lib).ok()?;
+        let dir = data.join(format!("no-avx-{}-{}", m.len(), m.mtime()));
+        if !dir.join(NAME).exists() {
+            let mut b = std::fs::read(lib).ok()?;
+            let n = rewrite_avx(&mut b);
+            tracing::info!("game: {n} AVX instructions rewritten");
+            if n == 0 { return None; }
+            // Copies for older versions of the library.
+            for old in std::fs::read_dir(&data).into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("no-avx-")) { let _ = std::fs::remove_dir_all(old.path()); }
+            std::fs::create_dir_all(&dir).ok()?;
+            let part = dir.join(format!("part-{}", std::process::id()));
+            std::fs::write(&part, b).ok()?;
+            std::fs::rename(&part, dir.join(NAME)).ok()?;
+        }
+        let mut path = dir.into_os_string();
+        if let Some(p) = std::env::var_os("LD_LIBRARY_PATH").filter(|p| !p.is_empty()) { path.push(":"); path.push(p); }
+        Some(std::process::Command::new(std::env::current_exe().ok()?).args(std::env::args_os().skip(1)).env("LD_LIBRARY_PATH", path).env(DONE, "1").exec())
+    };
+    if let Some(e) = go() { tracing::warn!("game: {e}"); }
 }
 
 /// This machine's memory, where that's easy to tell (Linux: VMs and the live USB).
@@ -907,6 +983,16 @@ mod tests {
         hw.stop();
         wait("server saved and stopped", 90, &|| hw.stage() == Stage::Off);
         std::fs::write(live.join("log.txt"), hw.log_tail().join("\n")).unwrap();
+    }
+    #[test]
+    fn only_whole_blocks_of_avx_are_rewritten() {
+        // xmm0 to [rsp], xmm1 to [rsp+16], xmm8 to [rsp+128], xmm2 from [rbp-32]
+        let block: [&[u8]; 4] = [&[0xc5, 0xf8, 0x29, 0x04, 0x24], &[0xc5, 0xf8, 0x29, 0x4c, 0x24, 0x10], &[0xc5, 0x78, 0x29, 0x84, 0x24, 0x80, 0, 0, 0], &[0xc5, 0xf8, 0x28, 0x55, 0xe0]];
+        let want: [&[u8]; 4] = [&[0x40, 0x0f, 0x29, 0x04, 0x24], &[0x40, 0x0f, 0x29, 0x4c, 0x24, 0x10], &[0x44, 0x0f, 0x29, 0x84, 0x24, 0x80, 0, 0, 0], &[0x40, 0x0f, 0x28, 0x55, 0xe0]];
+        let few = block[..3].concat();
+        let mut b = [&[0x90, 0xc5], &block.concat()[..], &[0xc3], &few, &[0xc5]].concat();
+        assert_eq!(rewrite_avx(&mut b), 4);
+        assert_eq!(b, [&[0x90, 0xc5], &want.concat()[..], &[0xc3], &few, &[0xc5]].concat());
     }
     #[test]
     fn the_server_stays_private_and_keeps_my_settings() {

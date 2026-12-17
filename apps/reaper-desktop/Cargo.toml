@@ -35,6 +35,7 @@ whatlang = "0.18"
 rqrr = "0.9"
 blake3 = "1"
 base64 = "0.21"
+flate2 = "1"
 rand = "0.8"
 sys-locale = "0.3"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }

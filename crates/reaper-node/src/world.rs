@@ -12,7 +12,7 @@ use reaper_core::identity::PublicId;
 use reaper_core::protocol::{Payload, Wire};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -260,11 +260,159 @@ async fn serve_player<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(port: u16, na
     let _ = sock.set_nodelay(true);
     let (mut sr, mut sw) = sock.into_split();
     if sw.write_all(&hello).await.is_err() { return; }
-    tokio::select! {
-        _ = async { let _ = tokio::io::copy(&mut r, &mut sw).await; let _ = sw.shutdown().await; } => {}
-        _ = tokio::io::copy(&mut sr, w) => {}
+    match playing(&hello) {
+        Some(protocol) => play(protocol, r, w, sr, sw).await,
+        None => tokio::select! {
+            _ = async { let _ = tokio::io::copy(&mut r, &mut sw).await; let _ = sw.shutdown().await; } => {}
+            _ = tokio::io::copy(&mut sr, w) => {}
+        },
     }
     let _ = w.shutdown().await;
+}
+
+// A Minecraft server asks every 15 seconds "still there?" and throws out whoever hasn't answered by
+// the next time. On a slow computer the game freezes longer than that while it loads the world. So
+// when a player's game is late, the question is answered here for it (for a few minutes at most: a
+// game that is really gone still leaves).
+const LATE: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(8) };
+const GONE: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(180) };
+/// The biggest packet the protocol allows.
+const MAX_PACKET: usize = 1 << 21;
+/// Packet numbers of the question and its answer, by protocol version: 26.2's, from its server's own
+/// report. Others are learned from the first player whose game does answer.
+const KNOWN: (u32, (u8, u8)) = (776, (44, 28));
+static BEATS: Mutex<Vec<(u32, (u8, u8))>> = Mutex::new(Vec::new());
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase { Login, Config, Play }
+struct Beat {
+    protocol: u32,
+    packed: bool, // packets carry a "length when unpacked"
+    down: Phase,
+    up: Phase,
+    /// Questions without an answer yet: the answer's packet number, the value to send back, since when,
+    /// and in which phase the server understands it.
+    open: Vec<(u8, [u8; 8], Instant, Phase)>,
+    /// Answered here: the game's own late answer must not arrive a second time.
+    ours: Vec<[u8; 8]>,
+    /// Possible questions, while the packet numbers aren't known.
+    maybe: std::collections::VecDeque<(u8, [u8; 8])>,
+    heard: Instant,
+}
+impl Beat {
+    fn new(protocol: u32) -> Beat {
+        Beat { protocol, packed: false, down: Phase::Login, up: Phase::Login, open: vec![], ours: vec![], maybe: Default::default(), heard: Instant::now() }
+    }
+    fn numbers(&self) -> Option<(u8, u8)> { std::iter::once(&KNOWN).chain(BEATS.lock().unwrap().iter()).find(|b| b.0 == self.protocol).map(|b| b.1) }
+    /// The packet's number and contents, if it's one that isn't compressed.
+    fn open_up<'a>(&self, p: &'a [u8]) -> Option<(u8, &'a [u8])> {
+        let mut p = p;
+        if self.packed && varint(&mut p)? != 0 { return None; }
+        p.split_first().map(|(n, b)| (*n, b))
+    }
+    /// The server sent this.
+    fn from_server(&mut self, p: &[u8]) {
+        let Some((n, body)) = self.open_up(p) else { return };
+        let value: Option<[u8; 8]> = body.try_into().ok();
+        match (self.down, n, value) {
+            (Phase::Login, 3, _) => self.packed = true,
+            (Phase::Login, 2, _) => self.down = Phase::Config,
+            (Phase::Config, 3, _) => self.down = Phase::Play,
+            (Phase::Config, 4, Some(v)) => self.open.push((4, v, Instant::now(), Phase::Config)),
+            (Phase::Play, n, Some(v)) => match self.numbers() {
+                Some((ask, answer)) => if n == ask { self.open.push((answer, v, Instant::now(), Phase::Play)); },
+                None => { self.maybe.push_back((n, v)); if self.maybe.len() > 64 { self.maybe.pop_front(); } }
+            },
+            _ => {}
+        }
+    }
+    /// The game sent this. False = keep it from the server.
+    fn from_game(&mut self, p: &[u8]) -> bool {
+        self.heard = Instant::now();
+        let Some((n, body)) = self.open_up(p) else { return true };
+        match (self.up, n) {
+            (Phase::Login, 3) => { self.up = Phase::Config; return true; }
+            (Phase::Config, 3) => { self.up = Phase::Play; return true; }
+            (Phase::Login, _) => return true,
+            _ => {}
+        }
+        let Ok(v) = <[u8; 8]>::try_from(body) else { return true };
+        if self.up == Phase::Play && self.numbers().is_none() {
+            if let Some(&(ask, _)) = self.maybe.iter().find(|m| m.1 == v) {
+                BEATS.lock().unwrap().push((self.protocol, (ask, n)));
+                tracing::debug!("world: protocol {} asks with {ask}, answers with {n}", self.protocol);
+            }
+        }
+        if let Some(i) = self.ours.iter().position(|o| *o == v) { self.ours.remove(i); return false; }
+        self.open.retain(|o| !(o.0 == n && o.1 == v));
+        true
+    }
+    /// Answers that are due now, ready to send.
+    fn late(&mut self) -> Vec<u8> {
+        let mut out = vec![];
+        if self.heard.elapsed() > GONE { return out; }
+        let (packed, up) = (self.packed, self.up);
+        let ours = &mut self.ours;
+        self.open.retain(|(n, v, since, phase)| {
+            if since.elapsed() < LATE || *phase != up { return true; }
+            let mut p = if packed { vec![0u8] } else { vec![] };
+            p.push(*n);
+            p.extend(v);
+            out.extend(framed(&p));
+            ours.push(*v);
+            false
+        });
+        out
+    }
+}
+
+/// The protocol version, if this connection is a game (and not a look at the server list).
+fn playing(hello: &[u8]) -> Option<u32> {
+    let mut p = hello;
+    varint(&mut p)?;
+    varint(&mut p)?;
+    let protocol = varint(&mut p)?;
+    let n = varint(&mut p)? as usize;
+    p = p.get(n + 2..)?;
+    (varint(&mut p)? == 2).then_some(protocol)
+}
+
+async fn play<R, W, SR, SW>(protocol: u32, r: R, w: &mut W, sr: SR, sw: SW)
+where R: AsyncRead + Unpin, W: AsyncWrite + Unpin, SR: AsyncRead + Unpin, SW: AsyncWrite + Unpin {
+    let beat = Mutex::new(Beat::new(protocol));
+    let sw = tokio::sync::Mutex::new(sw);
+    let (mut r, mut sr) = (tokio::io::BufReader::new(r), tokio::io::BufReader::new(sr));
+    let up = async {
+        while let Ok(Some(p)) = any_packet(&mut r).await {
+            let pass = beat.lock().unwrap().from_game(&p);
+            if pass && sw.lock().await.write_all(&framed(&p)).await.is_err() { break; }
+        }
+        let _ = sw.lock().await.shutdown().await;
+    };
+    // (Read ahead of a frozen game, or its questions would wait unseen behind the world's data.)
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(4096);
+    let read = async {
+        let tx = tx;
+        while let Ok(Some(p)) = any_packet(&mut sr).await {
+            beat.lock().unwrap().from_server(&p);
+            if tx.send(framed(&p)).await.is_err() { break; }
+        }
+    };
+    let write = async {
+        while let Some(mut b) = rx.recv().await {
+            while b.len() < CHUNK { match rx.try_recv() { Ok(m) => b.extend(m), Err(_) => break } }
+            if w.write_all(&b).await.is_err() { break; }
+        }
+        rx.close();
+    };
+    let answer = async { loop {
+        tokio::time::sleep(LATE / 8).await;
+        // (Held until it's sent, so the game's own answer can't slip in between.)
+        let mut s = sw.lock().await;
+        let b = beat.lock().unwrap().late();
+        if !b.is_empty() && s.write_all(&b).await.is_err() { break; }
+    } };
+    tokio::select! { _ = up => {} _ = async { tokio::join!(read, write) } => {} _ = answer => {} }
 }
 
 /// The start of a Minecraft connection: a handshake, then (for a login) the login packet with the
@@ -298,7 +446,9 @@ async fn login_as<R: AsyncRead + Unpin>(r: &mut R, name: &str) -> std::io::Resul
     }
 }
 /// One length-prefixed packet (the two we look at are small).
-async fn packet<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Option<Vec<u8>>> {
+async fn packet<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Option<Vec<u8>>> { packet_up_to(r, 2048).await }
+async fn any_packet<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Option<Vec<u8>>> { packet_up_to(r, MAX_PACKET).await }
+async fn packet_up_to<R: AsyncRead + Unpin>(r: &mut R, max: usize) -> std::io::Result<Option<Vec<u8>>> {
     let (mut n, mut shift) = (0usize, 0);
     loop {
         let b = r.read_u8().await?;
@@ -307,7 +457,7 @@ async fn packet<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Option<Vec<u
         shift += 7;
         if shift > 14 { return Ok(None); }
     }
-    if n == 0 || n > 2048 { return Ok(None); }
+    if n == 0 || n > max { return Ok(None); }
     let mut b = vec![0u8; n];
     r.read_exact(&mut b).await?;
     Ok(Some(b))
@@ -342,6 +492,58 @@ mod tests {
         assert!(login_as(&mut &hello(3, "Notch")[..], "Friendo").await.unwrap().is_none()); // transfer
         assert!(login_as(&mut &b"\xfe\x01\xfa"[..], "Friendo").await.map_or(true, |o| o.is_none()));
         assert!(login_as(&mut &[5u8, 0, 0xff, 0xff, 0xff, 0xff][..], "Friendo").await.unwrap().is_none());
+    }
+    /// A server that asks "still there?", and a game that freezes (and one that is gone).
+    #[tokio::test]
+    async fn a_frozen_game_is_not_thrown_out() {
+        async fn send<W: AsyncWrite + Unpin>(w: &mut W, packed: bool, n: u8, body: &[u8]) {
+            let mut p = if packed { vec![0u8] } else { vec![] };
+            p.push(n);
+            p.extend(body);
+            w.write_all(&framed(&p)).await.unwrap();
+        }
+        let ask = |v: u64| [vec![0, 0x2c], v.to_be_bytes().to_vec()].concat();
+        let answer = |v: u64| [vec![0, 0x1b], v.to_be_bytes().to_vec()].concat();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (game, far) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move { let (r, mut w) = tokio::io::split(far); serve_player(port, "Friendo", r, &mut w).await; });
+        let (mut gr, mut gw) = tokio::io::split(game);
+        // (A version whose packet numbers aren't known yet.)
+        let mut h = hello(2, "x");
+        h[2] += 1;
+        gw.write_all(&h).await.unwrap();
+        let (mut sr, mut sw) = l.accept().await.unwrap().0.into_split();
+        packet(&mut sr).await.unwrap(); packet(&mut sr).await.unwrap();
+        // Logging in, settings, into the world.
+        send(&mut sw, false, 3, &[0x80, 2]).await;
+        send(&mut sw, true, 2, b"id").await;
+        send(&mut sw, true, 3, &[]).await;
+        for _ in 0..3 { packet(&mut gr).await.unwrap(); }
+        send(&mut gw, true, 3, &[]).await;
+        send(&mut gw, true, 3, &[]).await;
+        for _ in 0..2 { packet(&mut sr).await.unwrap(); }
+        // It answers once itself: passed on, once, and the numbers are known from now on.
+        sw.write_all(&framed(&ask(1))).await.unwrap();
+        assert_eq!(packet(&mut gr).await.unwrap().unwrap(), ask(1));
+        gw.write_all(&framed(&answer(1))).await.unwrap();
+        assert_eq!(packet(&mut sr).await.unwrap().unwrap(), answer(1));
+        // Frozen: answered for it. Its own late answer doesn't arrive as a second one.
+        sw.write_all(&framed(&ask(2))).await.unwrap();
+        assert_eq!(timeout(Duration::from_secs(5), packet(&mut sr)).await.unwrap().unwrap().unwrap(), answer(2));
+        gw.write_all(&framed(&answer(2))).await.unwrap();
+        gw.write_all(&framed(&[0, 9, 9])).await.unwrap();
+        assert_eq!(packet(&mut sr).await.unwrap().unwrap(), [0, 9, 9]);
+        // Gone for good: nobody answers.
+        tokio::time::sleep(GONE).await;
+        sw.write_all(&framed(&ask(3))).await.unwrap();
+        assert!(timeout(LATE * 4, packet(&mut sr)).await.is_err());
+        // The server's last words arrive.
+        send(&mut sw, true, 7, b"bye").await;
+        drop(sw);
+        assert_eq!(packet(&mut gr).await.unwrap().unwrap(), ask(2));
+        assert_eq!(packet(&mut gr).await.unwrap().unwrap(), ask(3));
+        assert_eq!(packet(&mut gr).await.unwrap().unwrap(), b"\0\x07bye");
     }
     #[test]
     fn names_fit_minecraft_and_stay_unique() {

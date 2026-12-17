@@ -2732,9 +2732,15 @@ pub fn desktop_main() -> eframe::Result<()> {
             .unwrap_or(false);
         // VirtualBox on a Windows host that uses Hyper-V hides the processor's AVX instructions, and
         // WebKit's quick WebAssembly compiler crashes without them (the game closed after some seconds).
-        // Without that compiler it starts more slowly, but runs.
+        // The game's window gets a repaired copy of that library; failing that, the compiler is turned
+        // off, which starts the game many times more slowly.
         let avx = std::fs::read_to_string("/proc/cpuinfo").map_or(true, |c| !c.contains("flags") || c.split_whitespace().any(|w| w == "avx"));
-        if !avx && std::env::var_os("JSC_useBBQJIT").is_none() { std::env::set_var("JSC_useBBQJIT", "0"); }
+        if !avx {
+            // (Whatever the variable says here: it comes from Anarchia's main window, see below.)
+            #[cfg(target_arch = "x86_64")]
+            if args.get(1).map(|a| a.as_str()) == Some("--game-window") { world::restart_without_avx(); }
+            if std::env::var_os("JSC_useBBQJIT").is_none() { std::env::set_var("JSC_useBBQJIT", "0"); }
+        }
         // (Not for the game's window: WebGL needs compositing.)
         if vm && args.get(1).map(|a| a.as_str()) != Some("--game-window") && std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").is_none() {
             std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
