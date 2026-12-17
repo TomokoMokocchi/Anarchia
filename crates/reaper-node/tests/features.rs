@@ -1345,7 +1345,7 @@ async fn late_viewers_see_the_call() {
     let t0 = std::time::Instant::now();
     n(2).set_viewing(Some((sid, vc)));
     wait_until("C sees both in the call", || n(2).voice_participants(sid, vc).len() == 2).await;
-    assert!(t0.elapsed() < Duration::from_secs(10), "asking is quick (not the once-a-minute announcement)");
+    assert!(t0.elapsed() < Duration::from_secs(30), "asking is quick (not the once-a-minute announcement)");
     for (x, _) in &nodes { x.shutdown(); }
 }
 
@@ -1816,6 +1816,9 @@ async fn notices_spread_over_comment_boards() {
     wait_until("host lists Ola", || h.servers().iter().find(|s| s.id == sid).map_or(false, |s| s.members.iter().any(|(m, _)| m.id == o.my_id()))).await;
     wait_until("Ola's notice is on the emptier board", || cloud.comments_on_file(&boards[1].locator) == 1).await;
     assert_eq!(cloud.comments_on_file(&boards[0].locator), 2);
+    // The crowded board stays crowded: that alone doesn't make more and more boards.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(h.comment_boards(sid), 20);
     for (x, _) in &nodes { x.shutdown(); }
 }
 

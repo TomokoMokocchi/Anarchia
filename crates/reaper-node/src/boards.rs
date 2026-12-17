@@ -4,7 +4,8 @@
 //! every member's comment on it gets slow for Google and for everyone reading it, so the host
 //! keeps `BOARDS_START` (10) commentable "board" files in the server's own folder, each linking to
 //! the next, and lists them in the (signed) bulletin. When a board gets crowded (`GROW_AT` kept
-//! notices on it), the host doubles the number of boards, up to `BOARDS_MAX`.
+//! notices on it), the host doubles the number of boards, up to `BOARDS_MAX`. That board stays
+//! crowded, so the next doubling waits until one of the NEW boards is crowded too.
 //!
 //! Members comment on the emptiest board they can use (they compare a few at random); for a
 //! host without boards (an older app, or not Google Drive) they use the bulletin as before.
@@ -29,6 +30,8 @@ pub(crate) const GRANT_BOARDS: usize = 5;
 fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
 fn boards_key(id: &ServerId) -> String { format!("boards:{}", hex(id)) }
 fn target_key(id: &ServerId) -> String { format!("boards_target:{}", hex(id)) }
+/// How many boards there were when the host last made more.
+fn grown_key(id: &ServerId) -> String { format!("boards_grown:{}", hex(id)) }
 fn known_key(id: &ServerId) -> String { format!("hboards:{}", hex(id)) }
 /// The server's folder on Google Drive (hex, like every name there).
 pub(crate) fn folder_of(id: &ServerId) -> String { hex(id) }
@@ -41,6 +44,9 @@ fn board_text(id: &ServerId, i: usize, next: Option<&Endpoint>) -> Vec<u8> {
 
 /// Members: how many comments a board had when last counted (locator -> (count, when)).
 static COUNTS: Mutex<Option<HashMap<String, (usize, u64)>>> = Mutex::new(None);
+
+/// One at a time: two rounds making the same boards would make them twice.
+static MAKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 impl Inner {
     fn board_name(&self, id: &ServerId, i: usize) -> String {
@@ -61,6 +67,8 @@ impl Inner {
         let is_host_community = { let st = self.st(); st.servers.iter().any(|s| s.file.id() == id && !s.left && (s.file.is_community() || s.file.is_anarchy()) && s.file.meta.owner == self.identity.public()) };
         if !is_host_community { return false; }
         let target = self.st().ext7.get::<usize>(&target_key(&id)).unwrap_or(BOARDS_START).clamp(BOARDS_START, BOARDS_MAX);
+        if self.host_boards(&id).len() >= target { return false; }
+        let _one = MAKING.lock().await;
         let mut boards = self.host_boards(&id);
         let mut made = false;
         let folder = folder_of(&id);
@@ -79,12 +87,20 @@ impl Inner {
         }
         made
     }
-    /// Host: a board is crowded. Twice as many boards (up to the maximum), then a new bulletin.
-    pub(crate) async fn grow_boards(self: &Arc<Self>, id: ServerId) {
-        let have = self.host_boards(&id).len();
+    /// Host: these boards (file names) are crowded. Twice as many boards (up to the maximum), then a
+    /// new bulletin, unless more were already made for them.
+    pub(crate) async fn grow_boards(self: &Arc<Self>, id: ServerId, crowded: Vec<String>) {
+        let boards = self.host_boards(&id);
+        let have = boards.len();
         if have >= BOARDS_MAX { return; }
         let target = (have * 2).clamp(BOARDS_START, BOARDS_MAX);
-        self.st().ext7.set(&target_key(&id), &target);
+        {
+            let mut st = self.st();
+            let grown = st.ext7.get::<usize>(&grown_key(&id)).unwrap_or(0);
+            if !boards.iter().skip(grown).any(|b| crowded.contains(&b.0)) { return; }
+            st.ext7.set(&grown_key(&id), &have);
+            st.ext7.set(&target_key(&id), &target);
+        }
         self.save();
         tracing::info!("comment boards for a server are getting full: {have} -> {target}");
         if self.ensure_boards(id).await { let _ = self.publish_bulletin(id).await; }

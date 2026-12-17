@@ -88,6 +88,9 @@ impl Inner {
         let t = now();
         let due: Vec<PublicId> = { let st = self.st(); st.ext7.get::<HashMap<PublicId, u64>>(WIPE_AT).unwrap_or_default().into_iter().filter(|(_, w)| *w <= t).map(|(id, _)| id).collect() };
         for id in due { self.wipe_person(id); }
+        // Nothing of theirs stays, however it got back.
+        let stray = { let mut st = self.st(); let w: HashSet<PublicId> = st.ext7.get(WIPED).unwrap_or_default(); let n = st.messages.len(); if !w.is_empty() { st.messages.retain(|m| m.outgoing || !w.contains(&m.contact)); } n != st.messages.len() };
+        if stray { self.save(); }
     }
     fn wipe_person(self: &Arc<Self>, id: PublicId) {
         let files: Vec<std::path::PathBuf> = {

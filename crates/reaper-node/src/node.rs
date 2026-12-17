@@ -239,6 +239,8 @@ pub(crate) struct Inner {
     pub(crate) cfg: NodeConfig,
     next_conn: AtomicU64,
     pub(crate) shutdown: watch::Sender<bool>,
+    /// Held while a message is opened and put in its chat (both or neither are in the last save).
+    taking_in: RwLock<()>,
     pub(crate) store: RwLock<Option<Arc<dyn BackupStore>>>,
     /// The cloud as linked (`store` may be a read-only view of it on a device that doesn't write).
     pub(crate) raw_store: RwLock<Option<Arc<dyn BackupStore>>>,
@@ -381,7 +383,7 @@ impl Node {
             transport, identity, vault: vault.clone(), save_tx: Mutex::new(save_tx), save_seq: AtomicU64::new(0), written_seq: written.clone(), dir: dir.to_path_buf(), state: Mutex::new(st),
             conns: Default::default(), presence: Default::default(), activities: Default::default(), my_activity: Default::default(),
             locks: Default::default(), retry: Default::default(), catchup: Default::default(), typing_sent: Default::default(), events: etx, cfg,
-            next_conn: AtomicU64::new(1), shutdown: watch::channel(false).0,
+            next_conn: AtomicU64::new(1), shutdown: watch::channel(false).0, taking_in: RwLock::new(()),
             store: RwLock::new(None), raw_store: RwLock::new(None), last_poll: Default::default(), friend_active: Default::default(), srv_list_at: Mutex::new(0), inbox_at: Mutex::new(0), queue_busy: Default::default(), queued_busy: Default::default(), gif_at: Mutex::new(0), sib_alive: Default::default(), sib_alive_sent: Mutex::new(0), was_writer: Default::default(), started_at: now(), repos_busy: Default::default(), gif_busy: Default::default(), gifs_pulled: Default::default(), sib_at: Mutex::new(0), sib_busy: Default::default(), ca_busy: Default::default(), old_copy_removed: Default::default(), comments_checked: Default::default(), restoring: Default::default(), to_scan: Mutex::new(None), backup_busy: AsyncMutex::new(()),
             files: Default::default(), servers_rt: Default::default(), history: Default::default(), calls: Default::default(), voice: Default::default(), world: Default::default(), social: Default::default(), threads: Default::default(), repos: Default::default(), limits: Default::default(), pics: Default::default(), transfer: Mutex::new(None),
             open_conv: Default::default(), conv_seen: Default::default(), media_open: Default::default(),
@@ -399,6 +401,7 @@ impl Node {
         // was confirmed is in this save. (The other way round, something arriving in between was
         // confirmed and lost: the sender never sent it again.)
         self.inner.shutdown.send_replace(true);
+        drop(self.inner.taking_in.write().unwrap_or_else(|e| e.into_inner())); // let one being taken in finish
         self.inner.save_now();
         self.inner.social_save();
         self.inner.conns.lock().unwrap().clear();
@@ -1573,29 +1576,35 @@ impl Inner {
 
     async fn on_sealed(self: &Arc<Self>, id: PublicId, frame: Vec<u8>, conn: &Arc<Conn>) {
         let Some(n) = frame_counter(&frame) else { return };
+        // (Confirmed only once it's in: the sender never sends a confirmed one again.)
+        if self.take_in(id, &frame) { let _ = self.send_wire(conn, &Wire::Ack { n }).await; }
+    }
+    /// Open a frame from a friend and use what's in it. True = confirm it.
+    fn take_in(self: &Arc<Self>, id: PublicId, frame: &[u8]) -> bool {
+        let _whole = self.taking_in.read().unwrap_or_else(|e| e.into_inner());
+        if self.stopping() { return false; }
         let (res, dup, blocked, refused) = {
             let mut st = self.st();
-            let Some(blocked) = st.contacts.get(&id).map(|c| c.blocked) else { return };
-            let (r, dup) = crate::devices::open_from(&mut st, id, &frame);
+            let Some(blocked) = st.contacts.get(&id).map(|c| c.blocked) else { return false };
+            let (r, dup) = crate::devices::open_from(&mut st, id, frame);
             // From a device they unlinked: acknowledged (so it stops resending) but not used.
-            let dev = reaper_core::session::frame_device(&frame);
+            let dev = reaper_core::session::frame_device(frame);
             let refused = matches!(&r, Ok(p) if !crate::devices::device_allowed(&st, id, dev, p));
             (r, dup, blocked, refused)
         };
-        if refused { self.save(); let _ = self.send_wire(conn, &Wire::Ack { n }).await; return; }
-        if blocked { return; }
+        if refused { self.save(); return true; }
+        if blocked { return false; }
         match res {
             Ok(p) => {
-                self.save(); // the ratchet moved: persist before we ack, so a crash can't desync us
-                let _ = self.send_wire(conn, &Wire::Ack { n }).await;
                 self.request_answered(id);
                 self.presence.lock().unwrap().entry(id).and_modify(|e| e.1 = now()).or_insert((Status::Online, now()));
                 if !matches!(p, Payload::Presence(_) | Payload::Activity(_)) { self.friend_active.lock().unwrap().insert(id, now()); }
                 self.on_payload(id, p);
+                self.save(); // the ratchet moved: persist before we ack, so a crash can't desync us
+                true
             }
             // Already processed (our ack was lost): re-ack so the sender stops resending.
-            Err(_) if dup => { let _ = self.send_wire(conn, &Wire::Ack { n }).await; }
-            Err(_) => {}
+            Err(_) => dup,
         }
     }
 
@@ -1639,6 +1648,8 @@ impl Inner {
             _ => false,
         };
         if request != FriendState::Accepted && !names_only && !early { return; }
+        // They deleted their identity and their messages are wiped: a late copy doesn't bring one back.
+        if matches!(p, Payload::Text { .. } | Payload::Attachment { .. }) && self.wiped_people().contains(&id) { return; }
         match p {
             Payload::Text { id: mid, body, reply_to, sent_at } => {
                 if body.len() > MAX_TEXT { return; }
@@ -2277,6 +2288,7 @@ impl Inner {
             }
             let Some(frames) = frames else { continue };
             for f in frames { self.ingest(id, f); }
+            if self.stopping() { return done; } // (some may not have been taken in: read it again next time)
             if let Some(c) = self.st().contacts.get_mut(&id) { c.their_digest = Some(digest); }
             self.save();
         }
@@ -2285,6 +2297,8 @@ impl Inner {
 
     /// Open a frame that arrived without a stream (from a friend's backup).
     fn ingest(self: &Arc<Self>, id: PublicId, frame: Vec<u8>) {
+        let _whole = self.taking_in.read().unwrap_or_else(|e| e.into_inner());
+        if self.stopping() { return; }
         let res = {
             let mut st = self.st();
             match st.contacts.get(&id).map(|c| !c.blocked && c.accepted()) {

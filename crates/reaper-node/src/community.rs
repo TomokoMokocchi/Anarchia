@@ -1492,13 +1492,13 @@ impl Inner {
         self.set_kept_joins(&id, &kept);
         self.save();
         // A board crowded with kept notices: more boards (members spread over them).
-        let crowded = {
+        let crowded: Vec<String> = {
             let mut per: HashMap<&str, usize> = HashMap::new();
             for (f, _) in kept.values() { if *f != bulletin { *per.entry(f.as_str()).or_default() += 1; } }
             let at = if self.fast() { 2 } else { crate::boards::GROW_AT }; // (tests: crowded sooner)
-            per.values().any(|n| *n >= at)
+            per.into_iter().filter(|(_, n)| *n >= at).map(|(f, _)| f.to_string()).collect()
         };
-        if crowded { let i = self.clone(); tokio::spawn(async move { i.grow_boards(id).await; }); }
+        if !crowded.is_empty() { let i = self.clone(); tokio::spawn(async move { i.grow_boards(id, crowded).await; }); }
         if !who.is_empty() { self.emit(Event::Server(id)); }
         if !threads.is_empty() { self.on_remote_msgs_pub(id, threads); }
         // Read exactly the files I was pointed at (new members), then the bulletin carries it all.
