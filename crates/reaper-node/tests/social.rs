@@ -247,3 +247,21 @@ async fn catches_up_with_the_device_that_has_it() {
     wait_until("Bob has the post and its picture", || b.social_posts().iter().any(|x| x.id == p && b.social_path(&x.media).is_some())).await;
     assert!(!phone.social_on());
 }
+
+/// Media's settings from before they were kept in the account get there by themselves.
+#[tokio::test(flavor = "multi_thread")]
+async fn older_settings_join_the_account() {
+    let net = MemNet::new();
+    let d = tempfile::tempdir().unwrap();
+    let a = start(&net, d.path(), "Tomoko", "s1.onion");
+    on(&a);
+    let cfg = a.social_cfg();
+    a.forget_account_media_settings();
+    assert!(!a.account_has_media_settings());
+    a.shutdown();
+    drop(a);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let a = start(&net, d.path(), "Tomoko", "s2.onion");
+    assert!(a.account_has_media_settings());
+    assert_eq!(a.social_cfg(), cfg);
+}

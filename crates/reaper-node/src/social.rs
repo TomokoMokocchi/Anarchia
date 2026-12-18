@@ -400,6 +400,11 @@ impl Node {
     pub fn social_cfg(&self) -> SocialCfg { self.inner.social.st.lock().unwrap().s.cfg.clone() }
     /// No Media in the sidebar.
     pub fn social_hidden(&self) -> bool { self.inner.social.st.lock().unwrap().s.cfg.hide_tab }
+    /// Tests: an account from before Media's settings were kept in it.
+    #[doc(hidden)]
+    pub fn forget_account_media_settings(&self) { self.inner.st().ext7.kv.remove(SETTINGS); self.inner.save(); }
+    #[doc(hidden)]
+    pub fn account_has_media_settings(&self) -> bool { self.inner.st().ext7.kv.contains_key(SETTINGS) }
     pub fn social_on(&self) -> bool { self.inner.social.st.lock().unwrap().s.cfg.on }
     pub fn set_social_cfg(&self, cfg: SocialCfg) {
         { let mut st = self.inner.social.st.lock().unwrap(); if st.s.cfg == cfg { return; }
@@ -583,6 +588,7 @@ impl Inner {
         let saved = std::fs::read(self.social_index()).ok().filter(|b| b.len() > 24)
             .and_then(|b| XChaCha20Poly1305::new((&self.social_key()).into()).decrypt(XNonce::from_slice(&b[..24]), &b[24..]).ok())
             .and_then(|b| postcard::from_bytes::<Saved>(&b).ok());
+        let known = saved.is_some();
         if let Some(s) = saved {
             st.s = s;
             for mut it in std::mem::take(&mut st.s.items) {
@@ -605,6 +611,8 @@ impl Inner {
             st.dirty = true;
         }
         *self.social.st.lock().unwrap() = st;
+        // (Settings made by a version that didn't keep them in the account yet.)
+        if known { self.social_settings_out(); }
     }
     pub(crate) fn social_save(&self) {
         let b = {
