@@ -55,6 +55,9 @@ memchr = "2"
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 wry = "0.58"
+zip = { version = "2", default-features = false, features = ["deflate-flate2", "flate2"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
 
 # iOS: eframe is declared here with the wgpu (Metal) renderer (winit still runs UIApplicationMain on
@@ -91,10 +94,15 @@ keyring = { version = "3", features = ["apple-native"] }
 keyring = { version = "3", features = ["async-secret-service", "tokio", "crypto-rust"] }
 webkit2gtk = { version = "3", features = ["v2_40"] }
 gtk = "0.19"
+# Webcams (cam_linux.rs).
+v4l = "0.14"
 
 # live_ui_test.rs runs the real window from a test thread.
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 winit = { version = "0.29", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
 
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }

@@ -12,6 +12,12 @@ mod applog;
 mod i18n;
 mod lang;
 mod media;
+#[cfg(target_os = "linux")]
+mod cam_linux;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod unzip;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod ui_files;
 mod player;
 mod prefs;
 mod theme;
@@ -172,6 +178,8 @@ pub struct App {
     pub tor_client: Arc<Mutex<Option<Arc<reaper_tor::Client>>>>, pub ports: ui_ports::Ports, pub media: ui_media::MediaUi, pub discord: ui_discord::DiscordUi, pub onion_ask: Option<String>,
     /// Saved bookmarks / history / downloads + the search-engine choice and history toggles.
     pub browser_store: browser::BrowserStore,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub files: ui_files::Files,
     /// Which slide-over list is open (bookmarks / history / downloads), and the drag-reorder source tab.
     pub browser_panel: BrowserPanel, pub browser_drag: Option<usize>,
     /// Last URL recorded to history (so a repaint doesn't log the same page twice).
@@ -292,6 +300,19 @@ fn data_dir() -> PathBuf {
 /// got the stick could otherwise open an account without the passphrase), and several separate
 /// identities can live side by side — each its own folder, so nothing is shared between them.
 pub fn is_live() -> bool { std::env::var_os("ANARCHIA_LIVE").is_some_and(|v| !v.is_empty()) }
+
+/// What draws the window ("Mesa Intel(R) UHD Graphics 630", "llvmpipe ..." = the processor does).
+static RENDERER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+pub fn renderer() -> &'static str { RENDERER.get().map_or("?", |s| s) }
+pub fn draws_in_software() -> bool { let r = renderer().to_lowercase(); ["llvmpipe", "softpipe", "swrast", "software"].iter().any(|n| r.contains(n)) }
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn note_renderer(cc: &eframe::CreationContext) {
+    use eframe::glow::{self, HasContext};
+    let Some(gl) = cc.gl.as_ref() else { return };
+    let r = unsafe { gl.get_parameter_string(glow::RENDERER) };
+    applog::push_level(applog::Source::App, applog::Level::Info, format!("Graphics: {r}"));
+    let _ = RENDERER.set(r);
+}
 
 /// Live USB display control (via `xrandr`). The live X session (xsession.sh) reads the saved choice
 /// from `~/.anarchia-display` at start and re-applies it; these let the in-app Settings change it
@@ -619,6 +640,8 @@ impl App {
             browser_tabs: Vec::new(), browser_active: 0, browser_open_tab: None, browser_close_tab: None,
             browser_rect: None, browser_url: String::new(), browser_cookies: true, browser_js: true,
             browser_proxy: Arc::new(Mutex::new(None)), tor_client: Default::default(), ports: Default::default(), media: Default::default(), discord: Default::default(), onion_ask: None,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            files: Default::default(),
             browser_store, browser_panel: BrowserPanel::None, browser_drag: None, browser_last_visit: None,
             show_tor_log: false, log_all: false, incoming: Incoming::default(), be: None,
             view: View::Friends, tab: Tab::Online, search: String::new(), input: String::new(),
@@ -1515,6 +1538,12 @@ impl App {
                     for d in self.browser_store.downloads.iter().rev().take(500).cloned().collect::<Vec<_>>() {
                         ui.horizontal(|ui| {
                             ui.label(&d.name);
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            {
+                                let p = Path::new(&d.path);
+                                if ui.small_button(tr("Show in folder")).clicked() { ui_chat::show_in_folder(p); }
+                                self.extract_button(ui, p);
+                            }
                             ui.label(egui::RichText::new(&d.path).small().color(theme::DIM));
                         });
                     }
@@ -1546,7 +1575,7 @@ impl App {
     /// Windows of ours that web views (which are drawn on top of everything) would cover.
     fn window_over_pages(&self) -> bool {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        if self.world_ui.window_open() { return true; }
+        if self.world_ui.window_open() || self.files.window_open() { return true; }
         self.onion_ask.is_some() || self.media_window_open()
     }
 
@@ -2068,7 +2097,7 @@ impl App {
         self.safety_window(ctx, &node);
         self.tor_log_window(ctx);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        self.world_windows(ctx, &node);
+        { self.world_windows(ctx, &node); self.files_window(ctx); }
         self.delete_conversation_window(ctx, &node);
         self.backup_window(ctx, &node);
         self.modals(ctx, &node);
@@ -2356,7 +2385,7 @@ impl App {
                         }
                         Gate::Receive => self.receive_ui(ui),
                     }
-                    if !self.u_err.is_empty() { ui.add_space(4.0); ui.colored_label(DND, &self.u_err); }
+                    if !self.u_err.is_empty() { ui.add_space(4.0); ui.colored_label(DND, i18n::tr_err(&self.u_err)); }
                     if go { self.unlock(); }
                 });
                 // Live USB build stamp + detected resolution, so it's unmistakable which build is
@@ -2365,7 +2394,8 @@ impl App {
                     let b = live_build_stamp().unwrap_or_else(|| "?".into());
                     let res = self.disp_modes.iter().find(|(_, c)| *c).map(|(m, _)| m.clone()).unwrap_or_else(|| "?".into());
                     ui.add_space(10.0);
-                    ui.label(egui::RichText::new(format!("live build {b}  ·  {res}")).small().color(IDLE));
+                    ui.label(egui::RichText::new(format!("live build {b}  ·  {res}  ·  {}", renderer())).small().color(IDLE));
+                    if draws_in_software() { ui.label(egui::RichText::new(tr("The graphics card isn't being used, so the processor draws everything. A lower resolution makes it faster.")).small().color(MUTED)); }
                 }
             });
         });
@@ -2636,7 +2666,7 @@ impl App {
         egui::Area::new(egui::Id::new("toast")).anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -90.0)).show(ctx, |ui| {
             egui::Frame::none().fill(RAIL).rounding(6.0).inner_margin(10.0).stroke(egui::Stroke::new(1.0_f32, accent())).show(ui, |ui| {
                 ui.set_max_width(420.0);
-                if ui.add(egui::Label::new(egui::RichText::new(&msg).color(BRIGHT)).sense(egui::Sense::click())).clicked() { self.flash.lock().unwrap().clear(); }
+                if ui.add(egui::Label::new(egui::RichText::new(i18n::tr_err(&msg)).color(BRIGHT)).sense(egui::Sense::click())).clicked() { self.flash.lock().unwrap().clear(); }
             });
         });
         ctx.request_repaint_after(Duration::from_millis(500));
@@ -2829,7 +2859,7 @@ pub fn desktop_main() -> eframe::Result<()> {
             .with_fullscreen(std::env::var("ANARCHIA_KIOSK").map_or(false, |v| !v.trim().is_empty())),
         ..Default::default()
     };
-    eframe::run_native("Anarchia", opts, Box::new(move |cc| Box::new(App::new(cc, rt))))
+    eframe::run_native("Anarchia", opts, Box::new(move |cc| { note_renderer(cc); Box::new(App::new(cc, rt)) }))
 }
 
 /// Android: the app, started by the Android crate's `android_main`.

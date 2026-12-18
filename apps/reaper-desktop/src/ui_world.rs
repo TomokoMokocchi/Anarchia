@@ -65,7 +65,7 @@ impl App {
         }
     }
     fn pick_game(&mut self, w: &Arc<World>) {
-        let p = rfd::FileDialog::new().add_filter("Eaglercraft", &["html", "htm"]).pick_file();
+        let p = rfd::FileDialog::new().add_filter("Eaglercraft", &["html", "htm", "zip"]).pick_file();
         if let Some(p) = p { w.add_game(p, self.flash.clone()); }
     }
 

@@ -582,6 +582,8 @@ impl App {
                 if crate::display_fixed() {
                     ui.label(egui::RichText::new(tr("This computer's graphics card has no driver on the live USB (basic display only), so the resolution can't be changed. Try the computer's other display output, or start it with the other graphics card.")).small().color(IDLE));
                 }
+                ui.label(egui::RichText::new(trf("Drawn by: {name}", &[("name", crate::renderer())])).small().color(MUTED));
+                if crate::draws_in_software() { ui.label(egui::RichText::new(tr("The graphics card isn't being used, so the processor draws everything. A lower resolution makes it faster.")).small().color(IDLE)); }
                 let current = self.disp_saved.clone();
                 let label = current.clone().unwrap_or_else(|| tr("Native (automatic)").to_string());
                 let mut pick: Option<Option<String>> = None;

@@ -176,7 +176,7 @@ impl App {
                 ui.label(egui::RichText::new(prev.map(gap).unwrap_or_default()).small().color(MUTED));
                 ui.label(egui::RichText::new(if e.kind == Kind::Account { "👤" } else { "🌐" }).small()).on_hover_text(if e.kind == Kind::Account { tr("Your account") } else { tr("Reading a shared file (no account)") });
                 ui.label(egui::RichText::new(e.what).small().color(BRIGHT)).on_hover_text(format!("{} {}{}", e.host, e.path, if e.waited_ms > 0 { format!("\n{}", trf("waited {t} for the limit", &[("t", &gap(e.waited_ms as u64))])) } else { String::new() }));
-                let res = if e.ok { format!("✔ {}", e.status) } else if e.status == 0 { "✖ no answer".to_string() } else { format!("✖ {}", e.status) };
+                let res = if e.ok { format!("✔ {}", e.status) } else if e.status == 0 { format!("✖ {}", tr("no answer")) } else { format!("✖ {}", e.status) };
                 let r = ui.label(egui::RichText::new(res).small().color(if e.ok { Color32::from_rgb(87, 242, 135) } else if meter::is_rate_limited(e) { Color32::from_rgb(240, 178, 50) } else { DND }));
                 if let Some(err) = &e.error { r.on_hover_text(err); }
                 ui.label(egui::RichText::new(gap(e.ms as u64)).small().color(MUTED));

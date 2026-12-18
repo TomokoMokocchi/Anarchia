@@ -450,14 +450,15 @@ pub fn list_cameras() -> Vec<String> {
         ASKED.call_once(|| nokhwa::nokhwa_initialize(|_granted| {}));
         if !nokhwa::nokhwa_check() { return vec![]; }
     }
-    nokhwa::query(nokhwa::utils::ApiBackend::Auto).map(|v| v.into_iter().map(|c| c.human_name()).collect()).unwrap_or_default()
+    #[cfg(target_os = "linux")] { crate::cam_linux::list().into_iter().map(|c| c.1).collect() }
+    #[cfg(not(target_os = "linux"))] { nokhwa::query(nokhwa::utils::ApiBackend::Auto).map(|v| v.into_iter().map(|c| c.human_name()).collect()).unwrap_or_default() }
 }
 
 const CAM_W: u32 = 640;
 const CAM_H: u32 = 360;
 
 /// One camera frame -> RGBA at its own size.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(any(windows, target_os = "macos"))]
 fn decode_frame(f: &nokhwa::Buffer) -> Option<image::RgbaImage> {
     use nokhwa::utils::FrameFormat;
     let (w, h) = (f.resolution().width(), f.resolution().height());
@@ -491,7 +492,7 @@ fn decode_frame(f: &nokhwa::Buffer) -> Option<image::RgbaImage> {
         FrameFormat::GRAY => image::GrayImage::from_raw(w, h, b.to_vec()).map(|i| image::DynamicImage::ImageLuma8(i).to_rgba8()),
     }
 }
-fn yuv(y: u8, u: u8, v: u8) -> [u8; 4] {
+pub(crate) fn yuv(y: u8, u: u8, v: u8) -> [u8; 4] {
     let (c, d, e) = (y as f32 - 16.0, u as f32 - 128.0, v as f32 - 128.0);
     let k = |x: f32| x.clamp(0.0, 255.0) as u8;
     [k(1.164 * c + 1.596 * e), k(1.164 * c - 0.392 * d - 0.813 * e), k(1.164 * c + 2.017 * d), 255]
@@ -505,6 +506,25 @@ fn letterbox(img: &image::RgbaImage) -> image::RgbaImage {
     image::imageops::overlay(&mut out, &small, ((CAM_W - w) / 2) as i64, ((CAM_H - h) / 2) as i64);
     out
 }
+
+#[cfg(target_os = "linux")]
+use crate::cam_linux::Cam as CamSource;
+#[cfg(any(windows, target_os = "macos"))]
+struct CamSource(nokhwa::Camera);
+#[cfg(any(windows, target_os = "macos"))]
+impl CamSource {
+    fn open(index: nokhwa::utils::CameraIndex) -> Result<Self, String> {
+        use nokhwa::utils::{CameraFormat, FrameFormat, RequestedFormat, RequestedFormatType, Resolution};
+        let want = RequestedFormat::new::<nokhwa::pixel_format::RgbFormat>(RequestedFormatType::Closest(CameraFormat::new(Resolution::new(CAM_W, 480), FrameFormat::MJPEG, 30)));
+        nokhwa::Camera::new(index, want).and_then(|mut c| c.open_stream().map(|_| CamSource(c))).map_err(|e| e.to_string())
+    }
+    fn next(&mut self, wanted: bool) -> Result<Option<image::RgbaImage>, String> {
+        let f = self.0.frame().map_err(|e| e.to_string())?;
+        Ok(if wanted { decode_frame(&f) } else { None })
+    }
+}
+#[cfg(any(windows, target_os = "macos"))]
+impl Drop for CamSource { fn drop(&mut self) { let _ = self.0.stop_stream(); } }
 
 /// Live camera-quality controls (changeable mid-call, like the screenshare knobs). `quality` is the
 /// outgoing JPEG quality (20–90); `fps` is how many frames per second we send (5–30).
@@ -551,28 +571,29 @@ impl Camera {
 impl Camera {
     /// `node` = None: preview only (camera test in Settings). `device` = a name from `list_cameras` (None = the first).
     pub fn start(node: Option<&Node>, device: Option<&str>, ctx: eframe::egui::Context) -> Result<Camera, String> {
-        use nokhwa::utils::{ApiBackend, CameraFormat, FrameFormat, RequestedFormat, RequestedFormatType, Resolution};
-        let cams = nokhwa::query(ApiBackend::Auto).map_err(|e| e.to_string())?;
-        let info = match device { Some(d) => cams.iter().find(|c| c.human_name() == d).or(cams.first()), None => cams.first() }.ok_or("no camera found")?;
-        let index = info.index().clone();
+        #[cfg(target_os = "linux")]
+        let index = { let cams = crate::cam_linux::list(); cams.iter().find(|c| Some(c.1.as_str()) == device).or(cams.first()).ok_or(crate::i18n::tr("No camera found."))?.0 };
+        #[cfg(not(target_os = "linux"))]
+        let index = {
+            let cams = nokhwa::query(nokhwa::utils::ApiBackend::Auto).map_err(|e| e.to_string())?;
+            cams.iter().find(|c| Some(c.human_name().as_str()) == device).or(cams.first()).ok_or(crate::i18n::tr("No camera found."))?.index().clone()
+        };
         let (stop, preview, error, sent, knobs) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)), Arc::new(AtomicU32::new(0)), Arc::new(CamKnobs::default()));
         let (st, pv, er, se, n, kn) = (stop.clone(), preview.clone(), error.clone(), sent.clone(), node.cloned(), knobs.clone());
         // The camera object stays on its own thread (it isn't Send on every OS).
         std::thread::Builder::new().name("camera".into()).spawn(move || {
-            let want = RequestedFormat::new::<nokhwa::pixel_format::RgbFormat>(RequestedFormatType::Closest(CameraFormat::new(Resolution::new(CAM_W, 480), FrameFormat::MJPEG, 30)));
-            let mut cam = match nokhwa::Camera::new(index, want).and_then(|mut c| c.open_stream().map(|_| c)) {
+            let mut cam = match CamSource::open(index) {
                 Ok(c) => c,
-                Err(e) => { *er.lock().unwrap() = Some(format!("couldn't open the camera: {e}")); ctx.request_repaint(); return; }
+                Err(e) => { *er.lock().unwrap() = Some(crate::i18n::trf("Couldn't open the camera: {error}", &[("error", &e)])); ctx.request_repaint(); return; }
             };
             let mut last = Instant::now() - Duration::from_millis(500);
             let mut fails = 0;
             while !st.load(Ordering::Relaxed) {
-                let f = match cam.frame() { Ok(f) => { fails = 0; f } Err(e) => { fails += 1; if fails > 30 { *er.lock().unwrap() = Some(e.to_string()); break; } continue; } };
                 // The camera may run at 30 FPS; we only send at the chosen rate.
                 let every = Duration::from_millis((1000 / kn.fps.load(Ordering::Relaxed).clamp(5, 30)) as u64);
-                if last.elapsed() < every { continue; }
+                let img = match cam.next(last.elapsed() >= every) { Ok(i) => { fails = 0; i } Err(e) => { fails += 1; if fails > 30 { *er.lock().unwrap() = Some(e); ctx.request_repaint(); break; } std::thread::sleep(Duration::from_millis(20)); continue; } };
+                let Some(img) = img else { continue };
                 last = Instant::now();
-                let Some(img) = decode_frame(&f) else { continue };
                 let img = letterbox(&img);
                 *pv.lock().unwrap() = Some(ColorImage::from_rgba_unmultiplied([CAM_W as usize, CAM_H as usize], img.as_raw()));
                 if let Some(n) = &n {
@@ -582,7 +603,6 @@ impl Camera {
                 }
                 ctx.request_repaint();
             }
-            let _ = cam.stop_stream();
         }).map_err(|e| e.to_string())?;
         Ok(Camera { stop, preview, error, sent, knobs })
     }

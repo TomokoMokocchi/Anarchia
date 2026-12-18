@@ -7,6 +7,7 @@
 //! - The game is an HTML file the user picks. It's served from 127.0.0.1 with the player's name and
 //!   skin put in, and told to join through a WebSocket on the same address, which is the bridge.
 use base64::Engine;
+use crate::i18n::{tr, trf};
 use reaper_core::identity::PublicId;
 use reaper_node::backup::{Http, HttpRequest};
 use reaper_node::world::good_version;
@@ -203,10 +204,12 @@ impl World {
     }
     /// Keep a copy of the Eaglercraft file the user picked. Returns its version.
     pub fn set_game(&self, p: &Path) -> Result<String, String> {
-        if std::fs::metadata(p).map_err(|e| e.to_string())?.len() > MAX_GAME { return Err("that file is too big for an Eaglercraft game".into()); }
-        let b = std::fs::read(p).map_err(|e| e.to_string())?;
-        let v = game_version(&b).ok_or("that isn't an Eaglercraft game file (one .html with the whole game)")?;
-        if order(&v) < order(FIRST) { return Err(format!("that is Eaglercraft {v}; worlds need {FIRST} or newer")); }
+        if std::fs::metadata(p).map_err(|e| e.to_string())?.len() > MAX_GAME { return Err(tr("That file is too big for an Eaglercraft game.").into()); }
+        // (Straight out of the zip it was downloaded in, too.)
+        let (v, b) = if crate::unzip::is_zip(p) { crate::unzip::find_page(p, 1 << 20, MAX_GAME, |b| game_version(&b).map(|v| (v, b)))? }
+            else { let b = std::fs::read(p).map_err(|e| e.to_string())?; game_version(&b).map(|v| (v, b)) }
+            .ok_or(tr("That isn't an Eaglercraft game file (one .html with the whole game, or a .zip with it)."))?;
+        if order(&v) < order(FIRST) { return Err(trf("That is Eaglercraft {version}. Worlds need {first} or newer.", &[("version", &v), ("first", FIRST)])); }
         let to = self.game_path(&v);
         // (Complete or not at all.)
         let tmp = to.with_extension("part");
@@ -558,8 +561,10 @@ pub fn find_games(dirs: &[PathBuf]) -> Vec<Found> {
         for e in std::fs::read_dir(d).into_iter().flatten().flatten().take(5000) {
             let path = e.path();
             let html = path.extension().and_then(|x| x.to_str()).map_or(false, |x| x.eq_ignore_ascii_case("html") || x.eq_ignore_ascii_case("htm"));
-            if !html || !e.metadata().map_or(false, |m| m.is_file() && (5 << 20..MAX_GAME).contains(&m.len())) || o.iter().any(|f| f.path == path) { continue; }
-            if let Some(version) = std::fs::read(&path).ok().and_then(|b| game_version(&b)) { if order(&version) >= order(FIRST) { o.push(Found { path, version }); } }
+            let zip = crate::unzip::is_zip(&path);
+            if !(html || zip) || !e.metadata().map_or(false, |m| m.is_file() && (5 << 20..MAX_GAME).contains(&m.len())) || o.iter().any(|f| f.path == path) { continue; }
+            let version = if zip { crate::unzip::find_page(&path, 5 << 20, MAX_GAME, |b| game_version(&b)).ok().flatten() } else { std::fs::read(&path).ok().and_then(|b| game_version(&b)) };
+            if let Some(version) = version { if order(&version) >= order(FIRST) { o.push(Found { path, version }); } }
         }
     }
     o.sort_by_key(|f| std::cmp::Reverse(order(&f.version)));

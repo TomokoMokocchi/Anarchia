@@ -486,6 +486,8 @@ impl App {
                     if let Some(p) = &path {
                         if ui.button(tr("Open")).clicked() { crate::ui_chat::open_path(p); }
                         if ui.button(tr("Show in folder")).clicked() { crate::ui_chat::show_in_folder(p); }
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        self.extract_button(ui, p);
                     } else if let Some((got, total)) = node.file_progress(&a.id) {
                         ui.add(egui::ProgressBar::new(got as f32 / total.max(1) as f32).desired_width(120.0).show_percentage());
                     } else if node.is_downloading(&a.id) || uploading { ui.spinner(); }

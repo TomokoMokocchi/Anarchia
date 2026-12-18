@@ -139,6 +139,19 @@ fn fix_bengali(s: &str) -> String {
 /// Translate.
 pub fn tr(s: &'static str) -> &'static str { CUR.with(|c| c.borrow().1.get(s).copied().unwrap_or(s)) }
 
+/// Translate a message that only exists while running: errors from the engine. Those are fixed texts too
+/// ("the poster is offline"), some after a prefix ("cloud backup: ..."). Anything unknown stays as it is.
+/// check_i18n.py collects them from the source.
+pub fn tr_err(s: &str) -> String {
+    let get = |k: &str| CUR.with(|c| c.borrow().1.get(k).copied());
+    if let Some(t) = get(s) { return t.to_string(); }
+    if let Some((a, b)) = s.split_once(": ") {
+        if let Some(t) = get(b) { return format!("{}: {t}", get(a).unwrap_or(a)); }
+        if let Some(t) = get(a) { return format!("{t}: {b}"); }
+    }
+    s.to_string()
+}
+
 /// Translate and fill placeholders: `trf("{n} is typing…", &[("n", &name)])`. The placeholders are
 /// filled in the stored (logical-order) translation and the result is shaped afterwards, so
 /// right-to-left reordering can't break `{name}` and names in Arabic script are joined too.

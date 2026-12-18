@@ -83,6 +83,43 @@ def used_keys():
     return keys
 
 
+# Error messages of the app and the engine that people get to see (shown through `tr_err`).
+ERR = re.compile(r'(?:\bErr\(|\bbad\(|\bok_or\(|\bNodeError::\w+\(|\|\| |\berror\()(?=")')
+ERR_FILES = [SRC / f for f in ("world.rs", "media.rs", "media_prep.rs", "qr.rs", "player.rs", "cloud_signin_ui.rs", "account_ui.rs")]
+NODE = HERE.parent.parent / "crates" / "reaper-node" / "src"
+# Talk between two copies of the app, or things nobody can run into.
+ERR_SKIP = ("bad commit id", "bad file name", "bad id", "bad transfer data", "closing", "not waiting for a code", "no transfer in progress",
+            "credentials or empty host", "local host not", "not an http", "numeric host", "private address", "bad conflict", "server name must", "1-20 channels", "encryption failed")
+
+
+def error_keys():
+    keys = {}
+    for f in ERR_FILES + sorted(NODE.glob("*.rs")):
+        text = f.read_text(encoding="utf-8").split("#[cfg(test)]\nmod ")[0]
+        for m in ERR.finditer(text):
+            if "//" in text[text.rfind("\n", 0, m.start()) + 1:m.start()]:
+                continue
+            k = read_literal(text, m.end())[0]
+            # A fixed sentence: something with a space in it and nothing to fill in.
+            if " " in k and "{" not in k and len(k) > 5 and not k.startswith(ERR_SKIP):
+                keys.setdefault(k, f"{f.name}:{text.count(chr(10), 0, m.start()) + 1}")
+    return keys
+
+
+def dynamic_keys():
+    """`tr(variable)`: the texts it can be."""
+    keys = {}
+    text = (SRC / "lib.rs").read_text(encoding="utf-8")
+    block = text[text.index("pub const KEEP_CHOICES"):]
+    for k in re.findall(r'"([^"]+)"', block[:block.index("];")]):
+        keys[k] = "lib.rs KEEP_CHOICES"
+    for k in ("last minute", "last hour", "failed (hour)", "provider said slow down (hour)", "Your account", "Reading shared files", "All",
+              "Tic-tac-toe", "Chess", "Waiting for you in the browser…", "Sending…", "cloud backup", "the other side refused",
+              "time", "ago", "after previous", "what", "result", "took", "size"):
+        keys[k] = "tr(variable)"
+    return keys
+
+
 def table(path):
     text = path.read_text(encoding="utf-8")
     entries, i = {}, 0
@@ -104,6 +141,9 @@ def placeholders(s):
 
 def main():
     keys = used_keys()
+    for more in (dynamic_keys(), error_keys()):
+        for k, where in more.items():
+            keys.setdefault(k, where)
     report, bad = {}, False
     print(f"{len(keys)} keys used by the app")
     for f in sorted((SRC / "lang").glob("*.rs")):

@@ -66,7 +66,10 @@ PKGS=(
   firmware-ti-connectivity firmware-libertas firmware-zd1211 firmware-mediatek
   xserver-xorg-core xserver-xorg-legacy xserver-xorg-video-all xserver-xorg-input-libinput
   xinit x11-xserver-utils matchbox-window-manager zenity pcmanfm
-  libgl1-mesa-dri libegl1 libgles2 libglx-mesa0
+  # (Vulkan: newer NVIDIA cards are drawn on through it.)
+  libgl1-mesa-dri libegl1 libgles2 libglx-mesa0 mesa-vulkan-drivers libvulkan1 mesa-utils
+  # Compressed swap in memory: Minecraft alone needs over 4 GB.
+  systemd-zram-generator
   libgtk-3-0t64 libwebkit2gtk-4.1-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-alsa
   libasound2t64 alsa-utils libv4l-0t64 libxdo3 libdbus-1-3 libxkbcommon0 libxkbcommon-x11-0
   # Sound server: without one, WebKit/GStreamer embeds have no audio sink and the app can hog ALSA.
@@ -88,10 +91,20 @@ SLIM=(--aptopt='APT::Install-Recommends "false"'
   --dpkgopt='path-exclude=/usr/share/locale/*' --dpkgopt='path-include=/usr/share/locale/en*'
   --dpkgopt='path-exclude=/usr/share/lintian/*'
   # (Java's installer links its manual page into this folder, and fails if it's missing.)
-  --setup-hook='mkdir -p "$1/usr/share/man/man1"')
+  --setup-hook='mkdir -p "$1/usr/share/man/man1"'
+  --setup-hook="cp $WORK/newer \"\$1/etc/apt/preferences.d/anarchia-newer\"")
+# The kernel, graphics drivers and firmware come from Debian's backports: the ones in the stable release
+# don't know recent graphics cards (the processor then draws everything, far too slowly for 4K).
+cat > "$WORK/newer" <<'EOF'
+Package: src:mesa src:libdrm src:linux src:linux-signed-amd64 src:linux-base src:firmware-nonfree src:firmware-free
+Pin: release n=trixie-backports
+Pin-Priority: 600
+EOF
+COMPS="main contrib non-free-firmware"
 mmdebstrap "${SLIM[@]}" --keyring="$KEYRING" --variant=minbase \
-  --components=main,contrib,non-free-firmware --include="$(IFS=,; echo "${PKGS[*]}")" \
-  "$SUITE" "$RFS" "$MIRROR"
+  --include="$(IFS=,; echo "${PKGS[*]}")" "$SUITE" "$RFS" \
+  "deb $MIRROR $SUITE $COMPS" "deb $MIRROR $SUITE-backports $COMPS"
+chroot "$RFS" dpkg-query -W -f '${Package} ${Version}\n' mesa-libgallium libdrm2 firmware-nvidia-graphics firmware-intel-graphics; ls "$RFS/boot"
 
 echo "== system setup"
 echo "anarchia" > "$RFS/etc/hostname"
@@ -100,6 +113,10 @@ printf '127.0.0.1 localhost\n127.0.1.1 anarchia\n' > "$RFS/etc/hosts"
 # ISO is actually booted. (.git is here on the host; the deb build root doesn't have it.)
 printf '%s  %s\n' "$(date -u '+%Y-%m-%d %H:%M UTC')" "$(git -C "$ROOT" -c safe.directory='*' rev-parse --short HEAD 2>/dev/null || echo nogit)" > "$RFS/etc/anarchia-build"
 echo "en_US.UTF-8 UTF-8" > "$RFS/etc/locale.gen"
+printf '[zram0]\nzram-size = ram / 2\ncompression-algorithm = zstd\n' > "$RFS/etc/systemd/zram-generator.conf"
+# Saving to a thumb drive is slow: little and often, so nothing waits long for a big pile.
+mkdir -p "$RFS/etc/sysctl.d"
+printf 'vm.dirty_background_bytes = 8388608\nvm.dirty_bytes = 67108864\n' > "$RFS/etc/sysctl.d/60-anarchia.conf"
 # Let a non-root user start X on a VT, and run the server with root rights (avoids logind/seat DRM
 # issues in a live session).
 mkdir -p "$RFS/etc/X11"
@@ -140,7 +157,7 @@ rm -f /tmp/anarchia.deb
 [ -d /opt/anarchia-models ] && mv /opt/anarchia-models /opt/anarchia/models || true
 apt-get clean; rm -rf /var/lib/apt/lists/* /var/cache/apt/*.bin
 
-useradd -m -s /bin/bash -G audio,video,dialout,tty,input,netdev anarchia
+useradd -m -s /bin/bash -G audio,video,render,dialout,tty,input,netdev anarchia
 passwd -d anarchia >/dev/null
 install -m644 -o anarchia -g anarchia /home-anarchia-profile /home/anarchia/.bash_profile
 rm -f /home-anarchia-profile
@@ -165,8 +182,9 @@ rm -f "$ISO/live/filesystem.squashfs"
 mksquashfs "$RFS" "$ISO/live/filesystem.squashfs" -comp zstd -Xcompression-level 19 -noappend -quiet \
   -e boot/vmlinuz-* -e boot/initrd.img-*
 
-# Shared kernel command line.
-CMDLINE="boot=live components persistence persistence-encryption=none console=tty0 console=ttyS0,115200"
+# Shared kernel command line. (NvGspRm: NVIDIA's own firmware sets the card's speed. Without it,
+# RTX 20 and 30 cards can stay at their slowest.)
+CMDLINE="boot=live components persistence persistence-encryption=none console=tty0 console=ttyS0,115200 nouveau.config=NvGspRm=1"
 SAFE="$CMDLINE nomodeset anarchia.softgl=1"
 
 echo "== isolinux (BIOS)"

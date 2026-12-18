@@ -28,11 +28,15 @@ fn state_label(s: MsgState) -> (&'static str, Color32) {
 
 /// Open a file or folder with the OS.
 pub fn open_path(p: &Path) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if crate::ui_files::built_in() { crate::ui_files::ask(p); return; }
     #[cfg(windows)] { let _ = std::process::Command::new("explorer").arg(p).spawn(); }
     #[cfg(target_os = "macos")] { let _ = std::process::Command::new("open").arg(p).spawn(); }
     #[cfg(all(unix, not(target_os = "macos")))] { let _ = std::process::Command::new("xdg-open").arg(p).spawn(); }
 }
 pub fn show_in_folder(p: &Path) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if crate::ui_files::built_in() { crate::ui_files::ask(p); return; }
     #[cfg(windows)] { let _ = std::process::Command::new("explorer").arg(format!("/select,{}", p.display())).spawn(); }
     #[cfg(not(windows))] { if let Some(d) = p.parent() { open_path(d); } }
 }
@@ -632,7 +636,8 @@ impl App {
                         FileState::Local | FileState::Missing => { ui.label(egui::RichText::new(tr("Missing from your PC: it was moved or deleted")).small().color(DND)); }
                         FileState::Gone => { ui.label(egui::RichText::new(trf("Missing from {name}'s PC", &[("name", &c.name)])).small().color(DND)); }
                         FileState::Done if a.available() => {
-                            ui.horizontal(|ui| { let p = a.path.clone().unwrap(); if ui.small_button(tr("Open")).clicked() { open_path(&p); } if ui.small_button(tr("Show in folder")).clicked() { show_in_folder(&p); } });
+                            ui.horizontal(|ui| { let p = a.path.clone().unwrap(); if ui.small_button(tr("Open")).clicked() { open_path(&p); } if ui.small_button(tr("Show in folder")).clicked() { show_in_folder(&p); }
+                                #[cfg(not(any(target_os = "android", target_os = "ios")))] self.extract_button(ui, &p); });
                         }
                         _ => {
                             if let Some((got, total)) = node.file_progress(&a.offer.id) {
