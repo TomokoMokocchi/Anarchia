@@ -63,15 +63,16 @@ impl App {
             match r { Ok(dir) => crate::ui_chat::open_path(&dir), Err(e) => self.toast(e) }
         }
         if self.files.job.is_some() { ctx.request_repaint_after(std::time::Duration::from_millis(200)); }
+        let mut raise = false;
         let ask = ASK.lock().unwrap().take();
         if let Some(p) = ask {
             if p.is_dir() { self.files.go(&p); } else if let Some(d) = p.parent() { self.files.go(d); self.files.picked = Some(p.clone()); self.files.jump = true; }
-            self.files.open = true;
+            self.files.open = true; raise = true;
         }
         if !self.files.open { return; }
         let mut open = true;
         let (mut go, mut act): (Option<PathBuf>, Option<(PathBuf, bool)>) = (None, None);
-        egui::Window::new(tr("Files")).open(&mut open).collapsible(false).default_size([680.0, 460.0]).show(ctx, |ui| {
+        let shown = egui::Window::new(tr("Files")).open(&mut open).collapsible(false).default_size([680.0, 460.0]).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if let Some(up) = self.files.dir.parent() { if ui.button("⬆").on_hover_text(tr("Up one folder")).clicked() { go = Some(up.to_path_buf()); } }
                 if ui.button("⟳").on_hover_text(tr("Refresh")).clicked() { go = Some(self.files.dir.clone()); }
@@ -115,6 +116,7 @@ impl App {
                 } else { ui.label(egui::RichText::new(tr("Choose a file or folder.")).small().color(MUTED)); }
             });
         });
+        if let (true, Some(w)) = (raise, &shown) { ctx.move_to_top(w.response.layer_id); }
         if let Some(d) = go { self.files.go(&d); }
         match act {
             Some((p, true)) => { if let Err(e) = std::fs::remove_file(&p) { self.toast(e.to_string()); } let d = self.files.dir.clone(); self.files.go(&d); }
