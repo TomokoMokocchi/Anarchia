@@ -73,6 +73,8 @@ PKGS=(
   # PipeWire + WirePlumber route app and embeds through one sink; pactl/wpctl let us pick the output.
   pipewire pipewire-pulse pipewire-alsa wireplumber pulseaudio-utils rtkit
   fonts-noto-core fonts-noto-color-emoji xdg-utils
+  # Java for hosting a Minecraft world (26.2 needs 25).
+  openjdk-25-jre-headless
 )
 
 echo "== debian ($SUITE) rootfs"
@@ -84,7 +86,9 @@ SLIM=(--aptopt='APT::Install-Recommends "false"'
   --dpkgopt='path-exclude=/usr/share/doc/*' --dpkgopt='path-include=/usr/share/doc/*/copyright'
   --dpkgopt='path-exclude=/usr/share/man/*' --dpkgopt='path-exclude=/usr/share/info/*'
   --dpkgopt='path-exclude=/usr/share/locale/*' --dpkgopt='path-include=/usr/share/locale/en*'
-  --dpkgopt='path-exclude=/usr/share/lintian/*')
+  --dpkgopt='path-exclude=/usr/share/lintian/*'
+  # (Java's installer links its manual page into this folder, and fails if it's missing.)
+  --setup-hook='mkdir -p "$1/usr/share/man/man1"')
 mmdebstrap "${SLIM[@]}" --keyring="$KEYRING" --variant=minbase \
   --components=main,contrib,non-free-firmware --include="$(IFS=,; echo "${PKGS[*]}")" \
   "$SUITE" "$RFS" "$MIRROR"

@@ -125,3 +125,23 @@ impl Inner {
         self.gif_tick(now()).await;
     }
 }
+
+/// The app's own settings that aren't in `Settings` (the desktop app's translation choices and such),
+/// as it writes them, with when they changed. Kept in the account, so they come along to the copy in
+/// my cloud, an account file and a new device.
+const APP_PREFS: &str = "app_prefs";
+impl Node {
+    pub fn app_prefs(&self) -> Option<(u64, String)> { self.inner.st().ext7.get(APP_PREFS) }
+    /// Returns when they changed (now, or earlier if they didn't).
+    pub fn set_app_prefs(&self, prefs: &str) -> u64 {
+        let at = {
+            let mut st = self.inner.st();
+            match st.ext7.get::<(u64, String)>(APP_PREFS) {
+                Some((at, p)) if p == prefs => return at,
+                _ => { let at = now(); st.ext7.set(APP_PREFS, &(at, prefs.to_string())); at }
+            }
+        };
+        self.inner.save();
+        at
+    }
+}

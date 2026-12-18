@@ -147,12 +147,13 @@ async fn nobody_has_to_pass_anything_on() {
     wait_until("Ray sees both", || n[1].social_posts().len() == 2).await;
     wait_until("Kim gets Ray's own", || n[2].social_posts().len() == 1).await;
     tokio::time::sleep(Duration::from_secs(4)).await;
-    // Tomoko's went no further, and its picture isn't on Ray's device until Ray looks at it.
+    // Tomoko's went no further. Its picture comes to Ray's device anyway, with the feed closed, for Ray
+    // alone: it isn't handed on.
     assert!(n[2].social_posts().len() == 1 && n[2].social_posts()[0].text == "from Ray");
     let other = n[1].social_posts().into_iter().find(|p| p.text == "from Tomoko").unwrap();
-    assert!(n[1].social_path(&other.media).is_none());
-    n[1].social_get(&other.media);
-    wait_until("looked at", || n[1].social_path(&other.media).is_some()).await;
+    wait_until("fetched before Ray looks", || n[1].social_path(&other.media).is_some()).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(n[2].social_posts().len() == 1);
     // A heart still counts.
     n[1].social_heart(other.id, true).unwrap();
     wait_until("Ray's heart", || n[0].social_posts().iter().any(|p| p.id == other.id && p.hearts == 1)).await;

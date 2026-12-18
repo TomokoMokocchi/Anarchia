@@ -380,6 +380,10 @@ async fn sign_in_with_the_cloud() {
     let gid = a.import_gif("dance", &gif).unwrap();
     wait_until("the GIF is in the cloud", || a.gifs().iter().all(|g| g.in_cloud)).await;
     let club = a.create_server("Club", None, None).unwrap();
+    let media = reaper_node::social::SocialCfg { on: true, share: true, hide_tab: true, daily_mb: 321, disk_mb: 654 };
+    a.set_social_cfg(media.clone());
+    a.social_hide_author(bid, "Bob", true);
+    a.set_app_prefs("{\"translate\":false}");
     assert!(a.set_cloud_signin(true, Some("wrong one")).is_err(), "needs the account passphrase");
     a.set_cloud_signin(true, Some("passphrase1")).unwrap();
     wait_until("the account is in Ann's cloud", || a.cloud_signin_updated() > 0).await;
@@ -399,6 +403,9 @@ async fn sign_in_with_the_cloud() {
     assert_eq!(n2.my_profile().bio, "about me text", "About Me");
     assert!(n2.servers().iter().any(|s| s.id == club), "my servers");
     assert!(n2.contacts().iter().any(|c| c.id == bid && c.avatar_key.is_some()), "friends' pictures");
+    assert_eq!(n2.social_cfg(), media, "Media as I had it");
+    assert_eq!(n2.social_info().hidden_authors, vec![(bid, "Bob".to_string())]);
+    assert_eq!(n2.app_prefs().map(|p| p.1).as_deref(), Some("{\"translate\":false}"), "the app's own settings");
     wait_until("my saved GIFs, files and all", || n2.gifs().iter().any(|g| g.id == gid && g.path.is_some())).await;
     let g = n2.gifs().into_iter().find(|g| g.id == gid).unwrap();
     assert_eq!(std::fs::read(g.path.unwrap()).unwrap(), gif);

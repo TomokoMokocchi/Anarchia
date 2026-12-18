@@ -15,8 +15,8 @@
 //!
 //! Nobody has to take part. Media is off until it's switched on: an app with it off asks for nothing,
 //! keeps nothing and answers nobody. Passing on what OTHERS post is a choice of its own
-//! (`SocialCfg::share`): without it this device hands out only what its user posted by name, fetches
-//! only what they look at, and never fetches anything for somebody else.
+//! (`SocialCfg::share`): without it this device hands out only what its user posted by name, and
+//! never fetches anything for somebody else.
 //!
 //! A heart is signed with a key only its giver can work out, a different one for every post: it counts
 //! once per person and can be taken back, but says nothing about who gave it.
@@ -413,6 +413,7 @@ impl Node {
             if drop_files { for x in st.items.values().filter(|x| x.secret.is_none() && x.body.key != me) { if let What::Post { media, .. } = &x.body.what { let _ = std::fs::remove_file(self.inner.social_file(media)); } } }
             st.s.cfg = cfg;
             st.dirty = true; }
+        self.inner.social_settings_out();
         self.inner.social_sweep();
         self.inner.social_changed();
         self.inner.social_save();
@@ -527,6 +528,7 @@ impl Node {
     /// Never show this post again, and don't hand it on.
     pub fn social_hide(&self, id: PostId) {
         { let mut st = self.inner.social.st.lock().unwrap(); st.s.hidden.insert(id); st.remove(&id); st.dirty = true; }
+        self.inner.social_settings_out();
         self.inner.social_sweep(); self.inner.social_changed(); self.inner.social_save();
     }
     /// Nothing from this author any more (`on` = false: allow them again).
@@ -544,7 +546,7 @@ impl Node {
             }
             st.dirty = true;
         }
-        self.inner.social_sweep(); self.inner.social_changed(); self.inner.social_save();
+        self.inner.social_settings_out(); self.inner.social_sweep(); self.inner.social_changed(); self.inner.social_save();
     }
     /// The post's picture or video, if it's on this device.
     pub fn social_path(&self, m: &MediaInfo) -> Option<PathBuf> { let p = self.inner.social_file(m); p.is_file().then_some(p) }
@@ -557,7 +559,19 @@ impl Node {
     pub fn social_fetching(&self, m: &MediaInfo) -> Option<Fetch> { self.inner.social.fetches.lock().unwrap().get(&m.hash).cloned() }
 }
 
+/// Media's settings, kept in the account too (ext7), so they come along to the copy in my cloud, an
+/// account file and a new device. (The rest of Media stays in its own file, on this device only.)
+const SETTINGS: &str = "media_settings";
+#[derive(Serialize, Deserialize)]
+struct Settings { cfg: SocialCfg, phone: bool, hidden: HashSet<PostId>, hidden_authors: HashMap<PublicId, String> }
+
 impl Inner {
+    /// Copy Media's settings into the account (saved with it).
+    fn social_settings_out(&self) {
+        let v = { let st = self.social.st.lock().unwrap(); Settings { cfg: st.s.cfg.clone(), phone: PHONE, hidden: st.s.hidden.clone(), hidden_authors: st.s.hidden_authors.clone() } };
+        let changed = { let mut st = self.st(); let old = st.ext7.kv.get(SETTINGS).cloned(); st.ext7.set(SETTINGS, &v); old != st.ext7.kv.get(SETTINGS).cloned() };
+        if changed { self.save(); }
+    }
     fn social_dir(&self) -> PathBuf { self.dir.join("media") }
     fn social_file(&self, m: &MediaInfo) -> PathBuf { self.social_dir().join(format!("{}.{}", blake3::Hash::from(m.hash).to_hex(), m.kind.ext())) }
     fn social_index(&self) -> PathBuf { self.dir.join("media.dat") }
@@ -580,6 +594,15 @@ impl Inner {
             }
             st.trim();
             st.release();
+        } else if let Some(v) = self.st().ext7.get::<Settings>(SETTINGS) {
+            // A new device of this account (from my cloud, an account file or another device): Media
+            // as I had it. How much room and data it may use belongs to the kind of device.
+            let own = SocialCfg::default();
+            let same = v.phone == PHONE;
+            st.s.cfg = SocialCfg { daily_mb: if same { v.cfg.daily_mb } else { own.daily_mb }, disk_mb: if same { v.cfg.disk_mb } else { own.disk_mb }, ..v.cfg };
+            st.s.hidden = v.hidden;
+            st.s.hidden_authors = v.hidden_authors;
+            st.dirty = true;
         }
         *self.social.st.lock().unwrap() = st;
     }
@@ -674,7 +697,9 @@ impl Inner {
     pub(crate) async fn social_tick(self: &Arc<Self>, t: u64) {
         if self.social.st.lock().unwrap().release() { self.social_changed(); }
         if t.saturating_sub(self.social.saved_at.load(SeqCst)) >= 15 { self.social_save(); }
-        if !self.social.st.lock().unwrap().s.cfg.on || self.transport.onion().is_empty() || !crate::node::in_foreground() { self.social.there.lock().unwrap().clear(); return; }
+        // (Also while the app is in the background or the feed is closed: what's new keeps coming, and
+        // mine keeps going out, within the allowance.)
+        if !self.social.st.lock().unwrap().s.cfg.on || self.transport.onion().is_empty() { self.social.there.lock().unwrap().clear(); return; }
         let mut peers = self.social_peers();
         // Somebody came online (or I did): catch up with them now, whatever happened before.
         let there: HashSet<String> = peers.iter().filter(|p| p.known && !p.onions.is_empty()).map(|p| p.key.clone()).collect();
@@ -686,7 +711,7 @@ impl Inner {
         }
         self.social_tell(&peers);
         let open = self.social.watching.load(SeqCst);
-        let every = if self.fast() { 1 } else if open { 20 } else { 75 };
+        let every = if self.fast() { 1 } else if open { 20 } else if crate::node::in_foreground() { 75 } else { 180 };
         // (Right after starting there's the most to catch up with.)
         let first = t.saturating_sub(self.started_at) < 180;
         if t.saturating_sub(self.social.last.load(SeqCst)) < if first { every.min(15) } else { every } { return; }
@@ -895,22 +920,32 @@ impl Inner {
         *c <= if heart { HEARTS_PER_PEER } else { NAMELESS_PER_PEER }
     }
 
-    /// Fetch files before they're looked at, so the feed is quick and posts outlive their author being
-    /// online: pictures and videos on computers, only pictures (while the feed is open) on phones, with
-    /// up to half of the day's allowance.
-    async fn social_ahead(self: &Arc<Self>, open: bool) {
+    /// Fetch files before they're looked at, newest first, so the feed is quick and posts outlive their
+    /// author being online. Whether the feed is open or not, as long as today's allowance and the room
+    /// on this device last: a tenth of each is kept for what I open myself.
+    async fn social_ahead(self: &Arc<Self>, _open: bool) {
         let t = now();
-        let mut v: Vec<(u64, MediaInfo)> = {
+        let me = self.identity.public();
+        let (mut v, room) = {
             let mut st = self.social.st.lock().unwrap();
-            if !st.s.cfg.share || st.today() * 2 > st.s.cfg.daily_mb as u64 * 1024 * 1024 { return; }
-            st.items.values().filter_map(|x| match &x.body.what { What::Post { media, .. } => Some((x.body.at, media.clone())), _ => None }).collect()
+            if !st.s.cfg.on || st.today() > st.s.cfg.daily_mb as u64 * 1024 * 1024 / 10 * 9 { return; }
+            let v: Vec<(u64, MediaInfo)> = st.items.values().filter(|x| x.body.key != me).filter_map(|x| match &x.body.what { What::Post { media, .. } => Some((x.body.at, media.clone())), _ => None }).collect();
+            (v, st.s.cfg.disk_mb as u64 * 1024 * 1024 / 10 * 9)
         };
         v.sort_by_key(|x| std::cmp::Reverse(x.0));
         let miss = self.social.missing.lock().unwrap().clone();
-        v.truncate(60);
-        v.retain(|(_, m)| (!PHONE || (open && !m.kind.is_video())) && miss.get(&m.hash).map_or(true, |at| *at <= t) && !self.social_file(m).is_file());
+        let mut used: u64 = std::fs::read_dir(self.social_dir()).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum();
+        let mut want = vec![];
+        for (_, m) in v {
+            if self.social_file(&m).is_file() || miss.get(&m.hash).map_or(false, |at| *at > t) { continue; }
+            // (Room for it, or the oldest ones would be thrown out to make room for older still.)
+            if used + m.size as u64 > room { break; }
+            used += m.size as u64;
+            want.push(m);
+            if want.len() == 4 { break; }
+        }
         let mut set = tokio::task::JoinSet::new();
-        for (_, m) in v.into_iter().take(4) { let i = self.clone(); set.spawn(async move { i.social_fetch(m.hash, MAX_HOPS, false).await; }); }
+        for m in want { let i = self.clone(); set.spawn(async move { i.social_fetch(m.hash, MAX_HOPS, false).await; }); }
         while set.join_next().await.is_some() {}
     }
 

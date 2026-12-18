@@ -41,6 +41,8 @@ PKGS=(
   libgtk-3-0t64 libwebkit2gtk-4.1-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-alsa ffmpeg
   libasound2t64 alsa-utils libv4l-0t64 libxdo3 libpipewire-0.3-0t64 libdbus-1-3 libxkbcommon0 libxkbcommon-x11-0
   fonts-noto-core fonts-noto-color-emoji xdg-utils pcmanfm
+  # Java for hosting a Minecraft world (26.2 needs 25).
+  openjdk-25-jre-headless
 )
 
 echo "== disk"
@@ -69,7 +71,9 @@ SLIM=(--aptopt='APT::Install-Recommends "false"'
   --dpkgopt='path-exclude=/usr/share/doc/*' --dpkgopt='path-include=/usr/share/doc/*/copyright'
   --dpkgopt='path-exclude=/usr/share/man/*' --dpkgopt='path-exclude=/usr/share/info/*'
   --dpkgopt='path-exclude=/usr/share/locale/*' --dpkgopt='path-include=/usr/share/locale/en*'
-  --dpkgopt='path-exclude=/usr/share/lintian/*')
+  --dpkgopt='path-exclude=/usr/share/lintian/*'
+  # (Java's installer links its manual page into this folder, and fails if it's missing.)
+  --setup-hook='mkdir -p "$1/usr/share/man/man1"')
 mmdebstrap "${SLIM[@]}" --keyring="$KEYRING" --variant=minbase --components=main,contrib,non-free-firmware --include="$(IFS=,; echo "${PKGS[*]}")" "$SUITE" "$MNT" "$MIRROR"
 
 echo "== system setup"

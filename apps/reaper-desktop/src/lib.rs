@@ -196,7 +196,7 @@ pub struct App {
     pub jump_to: Option<[u8; 16]>, pub highlight: Option<([u8; 16], Instant)>,
     pub last_channel: Option<(ServerId, ChannelId)>,
     pub search_open: bool, pub search_q: String, pub search_all: bool, pub search_hits: Vec<reaper_node::SearchHit>, pub search_ran: String,
-    pub translator: Option<translate::Translator>, pub prefs_saved_translate: (bool, Option<String>), pub shown_original: std::collections::HashSet<[u8; 16]>,
+    pub translator: Option<translate::Translator>, pub prefs_saved_translate: (bool, Option<String>), pub prefs_pushed: String, pub shown_original: std::collections::HashSet<[u8; 16]>,
     pub typing: HashMap<PublicId, Instant>,
     pub my_name: String, pub my_bio: String, pub my_pronouns: String, pub my_tag: String, pub my_status: Status, pub profile_msg: String,
     pub my_card: reaper_core::protocol::CardInfo, pub my_card_edit: reaper_core::protocol::CardInfo, pub my_avatar_key: Option<u64>, pub my_banner_key: Option<u64>,
@@ -624,7 +624,7 @@ impl App {
             view: View::Friends, tab: Tab::Online, search: String::new(), input: String::new(),
             contacts: vec![], servers: vec![], chat: vec![], dirty: true, last_refresh: Instant::now(),
             cards: HashMap::new(), images: Default::default(), videos: HashMap::new(), fullscreen: None, group_pick: Default::default(), group_name: String::new(), open_thread: None, thread_title: String::new(), thread_body: String::new(), new_thread: false, srv_community: false, srv_anarchy: false, srv_limit: String::new(), new_channel_thread: false, new_channel_repo: false, web_player: None, web_rect: None, web_seen: Instant::now(), web_request: None, msg_window: MSG_PAGE, scroll_fix: None, pending_offset: None, jump_to: None, highlight: None,
-            last_channel: None, search_open: false, search_q: String::new(), search_all: false, search_hits: vec![], search_ran: String::new(), translator: None, prefs_saved_translate: (true, None), shown_original: Default::default(), typing: HashMap::new(),
+            last_channel: None, search_open: false, search_q: String::new(), search_all: false, search_hits: vec![], search_ran: String::new(), translator: None, prefs_saved_translate: (true, None), prefs_pushed: String::new(), shown_original: Default::default(), typing: HashMap::new(),
             my_name: String::new(), my_bio: String::new(), my_pronouns: String::new(), my_tag: String::new(), my_status: Status::Online, profile_msg: String::new(),
             my_card: Default::default(), my_card_edit: Default::default(), my_avatar_key: None, my_banner_key: None, pics: HashMap::new(), pop: None,
             settings_snapshot: format!("{settings:?}"), settings, show_settings: false, settings_tab: ui_settings::STab::Account,
@@ -852,6 +852,13 @@ impl App {
         self.my_card = node.my_card(); self.my_card_edit = self.my_card.clone();
         self.refresh_my_pics(&node);
         self.settings = node.settings(); self.my_status = self.settings.status;
+        // The app's own settings as this account last had them (on another device, or before this
+        // device was set up from my cloud), if they're newer than this device's.
+        if let Some((at, shared)) = node.app_prefs() {
+            if at > self.prefs.synced_at { self.prefs.take_shared(&shared); self.prefs.synced_at = at; self.prefs.save(&self.data_dir); }
+        }
+        self.prefs_saved_translate = (self.prefs.translate, self.prefs.translate_to.clone());
+        self.prefs_pushed.clear();
         // The pre-unlock language/appearance (prefs file) wins if the vault has defaults.
         if self.settings.language != self.prefs.language && self.settings.language == "en" { self.settings.language = self.prefs.language.clone(); }
         self.settings_snapshot = String::new();
@@ -1734,6 +1741,13 @@ impl App {
 
     /// Keep the plain prefs file (language/appearance, readable before unlock) in step with settings.
     fn save_settings(&mut self, node: &Node) {
+        // The account's copy of the app's own settings (they go to my cloud with it).
+        let shared = self.prefs.shared();
+        if shared != self.prefs_pushed {
+            let at = node.set_app_prefs(&shared);
+            if at != self.prefs.synced_at { self.prefs.synced_at = at; self.prefs.save(&self.data_dir); }
+            self.prefs_pushed = shared;
+        }
         let now = format!("{:?}", self.settings);
         if now == self.settings_snapshot { return; }
         node.set_settings(self.settings.clone());
