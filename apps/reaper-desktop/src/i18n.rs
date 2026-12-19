@@ -82,9 +82,9 @@ pub fn display(s: &str) -> Cow<'_, str> {
     if beng { out = fix_bengali(&out); }
     if arabic {
         out = out.split('\n').map(|l| visual_rtl(&ar_reshaper::reshape_line(l))).collect::<Vec<_>>().join("\n");
-        // The zero-width non-joiner (common in Persian) has done its job once the letters are
+        // The zero-width non-joiner (common in Persian) and the direction marks have done their job once the letters are
         // shaped; some fonts would draw it as a box.
-        out.retain(|c| c != '\u{200C}');
+        out.retain(|c| !matches!(c, '\u{200C}' | '\u{200E}' | '\u{200F}'));
     }
     Cow::Owned(out)
 }
