@@ -731,7 +731,7 @@ pub const T: &[(&str, &str)] = &[
     ("Open app settings", "เปิดการตั้งค่าแอป"),
     ("Open folder", "เปิดโฟลเดอร์"),
     ("Open in browser", "เปิดในเบราว์เซอร์"),
-    ("Open its chat", "เปิดแชตของโลกนี้"),
+    ("Open its chat", "เปิดแชตของช่องนี้"),
     ("Open link", "เปิดลิงก์"),
     ("Open my account", "เปิดบัญชีของฉัน"),
     ("Open my profile card", "เปิดการ์ดโปรไฟล์ของฉัน"),
