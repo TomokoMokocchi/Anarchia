@@ -313,6 +313,8 @@ fn note_renderer(cc: &eframe::CreationContext) {
     applog::push_level(applog::Source::App, applog::Level::Info, format!("Graphics: {r}"));
     let _ = RENDERER.set(r);
 }
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn note_renderer(_: &eframe::CreationContext) {}
 
 /// Live USB display control (via `xrandr`). The live X session (xsession.sh) reads the saved choice
 /// from `~/.anarchia-display` at start and re-applies it; these let the in-app Settings change it
